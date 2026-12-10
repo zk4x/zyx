@@ -860,15 +860,20 @@ fn deq_tq2_0(blocks: &Tensor) -> Result<Tensor, ZyxError> {
 /// `block_pq2_0`: F16 scale, 32 bytes of 2-bit codes, values `(q - 1) * d`.
 ///
 /// Prism 2-bit at group 128: one scale per 128 weights, four codes per byte in
-/// element order (bits 0-1, 2-3, 4-5, 6-7).
+/// element order (bits 0-1, 2-3, 4-5, 6-7). The code of an element is the
+/// field at bit `2 * (element % 4)` of the byte holding it: a shift by an
+/// amount the element index carries, not a concatenation of pre-shifted
+/// copies. That is the extraction llama.cpp's dequantizer runs per element.
 fn deq_pq2_0(blocks: &Tensor) -> Result<Tensor, ZyxError> {
     let d = f16le(blocks, 0)?;
     let qs = col(blocks, 2, 32)?;
-    let lanes: Vec<Tensor> = [0u8, 2, 4, 6]
-        .into_iter()
-        .map(|shift| Ok(((qs.clone() >> shift) & 3u8).unsqueeze(2)?))
-        .collect::<Result<_, ZyxError>>()?;
-    let vals = Tensor::cat(lanes.iter(), 2)?.reshape([-1i64, 128])?.cast(DType::F32) - 1f32;
+    // The four field shifts over the byte axis: element `4 * b + f` reads byte
+    // `b` shifted by `2 * f`. The byte axis is broadcast, so the load is
+    // shared by the four fields and the shift is the only per-element term.
+    let shift = Tensor::arange(0i64, 4i64, 1i64)?.cast(DType::U8) * 2u8;
+    let shift = shift.reshape([1i64, 1i64, 4i64])?;
+    let field = (qs.reshape([-1i64, 32, 1])? >> shift) & 3u8;
+    let vals = field.reshape([-1i64, 128])?.cast(DType::F32) - 1f32;
     Ok(vals * d)
 }
 

@@ -17,6 +17,14 @@ warnings.filterwarnings('ignore')
 
 BENCH_DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'bench.db')
 
+# Raw `Kernel::features` columns a row must carry to train the current model.
+# Rows measured before a column existed are dropped, never zero-filled (see
+# `load_bench`).
+REQUIRED_FEATURES = [
+    'wi_wmma_ops', 'wi_wmma_mnk', 'wi_vldmatrix_ops', 'wi_vldmatrix_words',
+    'wi_local_load_ops', 'wi_local_store_ops',
+]
+
 
 def load_bench():
     """Measurements as a DataFrame: flat `Kernel::features` columns, one row per
@@ -56,6 +64,26 @@ def load_bench():
         sys.exit(f"{BENCH_DB} has no measured rows")
     features = pd.json_normalize(df.pop('features').map(json.loads))
     df = pd.concat([df.reset_index(drop=True), features.reset_index(drop=True)], axis=1)
+    # The tensor-core counters were added after the first rows were measured.
+    # A row that predates them has an *unknown* count, not zero: training it as
+    # zero teaches the model that a fast kernel does no matrix work, which is
+    # the opposite of what these columns are for. Drop those rows.
+    # `ZYX_TRAIN_PARTIAL=1` zero-fills them instead, so a model can be emitted
+    # (and the tree compiled) before the bench has been re-run.
+    for name in REQUIRED_FEATURES:
+        if name not in df.columns:
+            df[name] = np.nan
+    stale = df[REQUIRED_FEATURES].isna().any(axis=1)
+    if stale.any():
+        if os.environ.get('ZYX_TRAIN_PARTIAL') == '1':
+            print(f"ZYX_TRAIN_PARTIAL: zero-filling {int(stale.sum())} rows that predate the tensor-core features")
+            for name in REQUIRED_FEATURES:
+                df[name] = df[name].fillna(0)
+        else:
+            print(f"Dropped {int(stale.sum())} rows that predate the tensor-core features")
+            df = df[~stale].reset_index(drop=True)
+            if df.empty:
+                sys.exit("no measured rows carry the tensor-core features: run `cargo run --release --bin zyx-bench -- <folder> <test>` again")
     df['variant_hash'] = df['seed']
     df['time_us'] = df['nanos'] / 1000.0
     return df
@@ -219,6 +247,31 @@ def register_all_features():
     register_feature('log_lane*lcop', lambda df: np.log(df['lane_product'] + 1) * np.log(df['wi_compute_ops']))
     register_feature('log_lane*barr', lambda df: np.log(df['lane_product'] + 1) * df['wi_barriers'])
 
+    # Tensor-core work and the shared-memory instructions that feed it. The
+    # raw counts are per work-item, like every other `wi_` column; `wmma_mnk`
+    # is what separates a tensorized kernel from a scalar one of the same
+    # instruction count, and the ratios tie it to the rest of the cost.
+    register_feature('log_wmma', lambda df: np.log1p(df['wi_wmma_ops']))
+    register_feature('log_wmma_mnk', lambda df: np.log1p(df['wi_wmma_mnk']))
+    register_feature('log_ldm_ops', lambda df: np.log1p(df['wi_vldmatrix_ops']))
+    register_feature('log_ldm_words', lambda df: np.log1p(df['wi_vldmatrix_words']))
+    register_feature('log_shmem_ops', lambda df: np.log1p(df['wi_local_load_ops'] + df['wi_local_store_ops']))
+    register_feature('tc_density', lambda df: df['wi_wmma_mnk'] / np.maximum(df['wi_compute_ops'], 1))
+    register_feature('wmma_per_compute', lambda df: df['wi_wmma_ops'] / np.maximum(df['wi_compute_ops'], 1))
+    register_feature('ldm_per_wmma', lambda df: df['wi_vldmatrix_words'] / np.maximum(df['wi_wmma_ops'], 1))
+    register_feature('log_wmma*lops', lambda df: np.log1p(df['wi_wmma_ops']) * np.log(df['wi_ops']))
+    register_feature('log_wmma*lcop', lambda df: np.log1p(df['wi_wmma_ops']) * np.log(df['wi_compute_ops']))
+    register_feature('log_wmma_mnk*lcop', lambda df: np.log1p(df['wi_wmma_mnk']) * np.log(df['wi_compute_ops']))
+    register_feature('log_wmma*barr', lambda df: np.log1p(df['wi_wmma_ops']) * df['wi_barriers'])
+    register_feature('log_wmma*lng', lambda df: np.log1p(df['wi_wmma_ops']) * np.log(df['num_groups']))
+    register_feature('log_wmma*log_lane', lambda df: np.log1p(df['wi_wmma_ops']) * np.log(df['lane_product'] + 1))
+    register_feature('log_ldm_words*lops', lambda df: np.log1p(df['wi_vldmatrix_words']) * np.log(df['wi_ops']))
+    register_feature('log_ldm_words*barr', lambda df: np.log1p(df['wi_vldmatrix_words']) * df['wi_barriers'])
+    register_feature('log_shmem_ops*lops', lambda df: np.log1p(df['wi_local_load_ops'] + df['wi_local_store_ops']) * np.log(df['wi_ops']))
+    register_feature('tc_density*lgmem',
+                     lambda df: (df['wi_wmma_mnk'] / np.maximum(df['wi_compute_ops'], 1))
+                     * np.log(df['wi_global_load_bits'] + df['wi_global_store_bits'] + 1))
+
 
 def build_feature_matrix(df):
     X = pd.DataFrame(index=df.index)
@@ -348,6 +401,14 @@ def _feature_to_rust(name):
         'ci*lops': 'ci * lops',
         'ci*lcop': 'ci * lcop',
         'log_lane': '(lane_product + 1.0).ln()',
+        'log_wmma': '(wi_wmma_ops + 1.0).ln()',
+        'log_wmma_mnk': '(wi_wmma_mnk + 1.0).ln()',
+        'log_ldm_ops': '(wi_vldmatrix_ops + 1.0).ln()',
+        'log_ldm_words': '(wi_vldmatrix_words + 1.0).ln()',
+        'log_shmem_ops': '(wi_local_load_ops + wi_local_store_ops + 1.0).ln()',
+        'tc_density': 'wi_wmma_mnk / wi_compute_ops.max(1.0)',
+        'wmma_per_compute': 'wi_wmma_ops / wi_compute_ops.max(1.0)',
+        'ldm_per_wmma': 'wi_vldmatrix_words / wi_wmma_ops.max(1.0)',
         'ci*lng': 'ci * lng',
         'ci*lwpg': 'ci * lwpg',
         'ci*barr': 'ci * barr',
@@ -453,6 +514,9 @@ def main():
         f.write("    max_loop_depth: u32,\n")
         f.write("    preferred_vector_size: u32, local_mem_size: u32,\n")
         f.write("    lane_product: u32,\n")
+        f.write("    wi_wmma_ops: u32, wi_wmma_mnk: u32,\n")
+        f.write("    wi_vldmatrix_ops: u32, wi_vldmatrix_words: u32,\n")
+        f.write("    wi_local_load_ops: u32, wi_local_store_ops: u32,\n")
         f.write(") -> f64 {\n")
         PARAMS = ['num_groups', 'wi_per_group', 'wi_ops', 'wi_compute_ops', 'wi_barriers',
                   'wi_global_load_bits', 'wi_global_store_bits', 'wi_local_load_bits',
@@ -462,7 +526,9 @@ def main():
                   'warp_size', 'max_local_threads', 'max_register_bytes',
                   'wi_register_load_bits', 'wi_register_store_bits',
                   'gws0', 'gws1', 'gws2', 'lws0', 'lws1', 'lws2', 'max_loop_depth',
-                  'preferred_vector_size', 'local_mem_size', 'lane_product']
+                  'preferred_vector_size', 'local_mem_size', 'lane_product',
+                  'wi_wmma_ops', 'wi_wmma_mnk', 'wi_vldmatrix_ops',
+                  'wi_vldmatrix_words', 'wi_local_load_ops', 'wi_local_store_ops']
         for var in PARAMS:
             f.write(f"    let {var} = {var} as f64;\n")
         f.write("    let lng = num_groups.ln();\n")

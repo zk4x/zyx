@@ -54,7 +54,7 @@ impl Kernel {
         let dev_info = self.dev_info();
 
         // Dtypes, shapes and reference counts: the canonical single pass.
-        // `Self::shape` walks an op's entire dependency cone, so calling it
+        // `Self::shape` walks an op's entire dependency closure, so calling it
         // per op here (as this pass used to) made the feature pass quadratic
         // in the IR size and duplicated `compute_dtypes_and_rcs`.
         let (dtypes, rcs) = self.compute_dtypes_and_rcs();
@@ -65,10 +65,25 @@ impl Kernel {
         let mut n_scoped_load_bits = [0i64; 3];
         let mut n_scoped_store_bits = [0i64; 3];
         let mut wi_barriers = 0i64;
+        // Tensor-core work and its operand movement, both per work-item like
+        // every other `wi_` counter. `wmma_ops` is the number of matrix
+        // instructions, `wmma_mnk` the m*n*k elements they multiply; the two
+        // separate a tensorized kernel from a scalar one of the same op count.
+        // `VLdMatrix` is the pre-lowering fragment load (`LdMatrix` only exists
+        // after `device_epilogue`, which the cost model never sees), with
+        // `words` the destination words per lane (`x1`/`x2`/`x4`).
+        let mut wi_wmma_ops = 0i64;
+        let mut wi_wmma_mnk = 0i64;
+        let mut wi_vldmatrix_ops = 0i64;
+        let mut wi_vldmatrix_words = 0i64;
+        // Shared/local memory instruction counts: the bit counters below say
+        // how much traffic there is, these say how many instructions move it.
+        let mut wi_local_load_ops = 0i64;
+        let mut wi_local_store_ops = 0i64;
         let mut gws = [1i64; 3];
         let mut lws = [1u32; 3];
         let mut loop_mult = 1i64;
-        // Unroll lanes in an op's cone: one vector op is one scalar op per lane
+        // Unroll lanes in an op's operand closure: one vector op is one scalar op per lane
         // after devectorization, so cost scales with this.
         let mut lane_lens: Map<OpId, i64> = Map::default();
         let mut latest_loop_lengths: Vec<Dim> = Vec::new();
@@ -197,7 +212,7 @@ impl Kernel {
             // Lane multiplicity: a vector op expands into one scalar op per
             // lane when the device epilogue unfolds the unroll lanes, so its
             // cost is the vector cost times the product of the lane lengths in
-            // its operand cone. Applied by scaling `loop_mult` around the
+            // its operand closure. Applied by scaling `loop_mult` around the
             // accounting below and dividing it back out, which keeps the
             // loop-nesting updates in that block untouched.
             let lane_mult: i64 = op
@@ -210,8 +225,8 @@ impl Kernel {
                 _ => lane_mult,
             };
             lane_lens.insert(op_id, own_lanes.max(1));
-            // The lane factors compound along an op chain (each op's cone is
-            // its operands' cones combined), so a long elementwise chain
+            // The lane factors compound along an op chain (each op's closure
+            // is its operands' closures combined), so a long elementwise chain
             // overflows `i64` in debug builds. The product is a cost
             // multiplier, not an allocation, so saturate instead of wrapping:
             // any kernel this large ranks last, which is the point.
@@ -316,6 +331,7 @@ impl Kernel {
                         MemScope::Local | MemScope::Circular => {
                             let n_bits = total_elements * dtypes[&op_id].0.bit_size() as i64;
                             n_scoped_load_bits[1] += n_bits;
+                            wi_local_load_ops += loop_mult;
                             let strides = self.get_strides(index).unwrap_or_default();
                             let stride = strides
                                 .iter()
@@ -405,6 +421,7 @@ impl Kernel {
                         MemScope::Local | MemScope::Circular => {
                             let n_bits = traffic_mult * n_elements * dtypes[&op_id].0.bit_size() as i64;
                             n_scoped_store_bits[1] += n_bits;
+                            wi_local_store_ops += loop_mult;
                             let strides = self.get_strides(index).unwrap_or_default();
                             let stride = strides
                                 .iter()
@@ -515,6 +532,8 @@ impl Kernel {
                     let warp = u64::from(dev_info.warp_size);
                     let cost = (m * n * k) / warp;
                     wi_ops += loop_mult * cost as Dim;
+                    wi_wmma_ops += loop_mult;
+                    wi_wmma_mnk += loop_mult * (m * n * k) as Dim;
                     if !indexing_ops.contains(&op_id) {
                         // TODO multiply by some constant
                         wi_compute_ops += loop_mult * cost as Dim;
@@ -527,9 +546,11 @@ impl Kernel {
                 Op::PTX(ref p) => match p.as_ref() {
                     PTXOp::Bytes(_) => todo!(),
                     // One shared-memory instruction per fragment bundle.
-                    PTXOp::VLdMatrix { .. } => {
+                    PTXOp::VLdMatrix { num, .. } => {
                         wi_ops += loop_mult;
                         wi_compute_ops += loop_mult;
+                        wi_vldmatrix_ops += loop_mult;
+                        wi_vldmatrix_words += loop_mult * i64::from(num.words());
                     }
                     // A warp-level barrier: one instruction, and a stall.
                     PTXOp::WarpSync => {
@@ -649,6 +670,12 @@ impl Kernel {
             preferred_vector_size: dev_info.preferred_vector_size as u32,
             local_mem_size: dev_info.local_mem_size as u32,
             lane_product,
+            wi_wmma_ops: wi_wmma_ops as u32,
+            wi_wmma_mnk: wi_wmma_mnk as u32,
+            wi_vldmatrix_ops: wi_vldmatrix_ops as u32,
+            wi_vldmatrix_words: wi_vldmatrix_words as u32,
+            wi_local_load_ops: wi_local_load_ops as u32,
+            wi_local_store_ops: wi_local_store_ops as u32,
         }
     }
 
@@ -737,12 +764,24 @@ pub struct Features {
     /// that runs. A candidate with 128 lanes and 61 ops lowers to ~7.8k scalar
     /// ops; without this feature the model cannot see that cost.
     pub lane_product: u32,
+    /// Matrix-multiply instructions per work-item (`Op::Wmma`).
+    pub wi_wmma_ops: u32,
+    /// m*n*k elements multiplied by those instructions, per work-item.
+    pub wi_wmma_mnk: u32,
+    /// Shared-to-register fragment loads per work-item (`PTXOp::VLdMatrix`).
+    pub wi_vldmatrix_ops: u32,
+    /// Destination words those fragment loads write per lane, per work-item.
+    pub wi_vldmatrix_words: u32,
+    /// Shared/local memory load instructions per work-item.
+    pub wi_local_load_ops: u32,
+    /// Shared/local memory store instructions per work-item.
+    pub wi_local_store_ops: u32,
 }
 
 impl Features {
     /// Field names, in [`Features::values`] order. The collector's record keys
     /// and the trainer's columns are both derived from this list.
-    pub const NAMES: [&'static str; 30] = [
+    pub const NAMES: [&'static str; 36] = [
         "num_groups",
         "wi_per_group",
         "wi_ops",
@@ -773,10 +812,16 @@ impl Features {
         "preferred_vector_size",
         "local_mem_size",
         "lane_product",
+        "wi_wmma_ops",
+        "wi_wmma_mnk",
+        "wi_vldmatrix_ops",
+        "wi_vldmatrix_words",
+        "wi_local_load_ops",
+        "wi_local_store_ops",
     ];
 
     /// The raw values, in model order.
-    pub fn values(&self) -> [u32; 30] {
+    pub fn values(&self) -> [u32; 36] {
         [
             self.num_groups,
             self.wi_per_group,
@@ -808,6 +853,12 @@ impl Features {
             self.preferred_vector_size,
             self.local_mem_size,
             self.lane_product,
+            self.wi_wmma_ops,
+            self.wi_wmma_mnk,
+            self.wi_vldmatrix_ops,
+            self.wi_vldmatrix_words,
+            self.wi_local_load_ops,
+            self.wi_local_store_ops,
         ]
     }
 
@@ -844,6 +895,12 @@ impl Features {
             preferred_vector_size,
             local_mem_size,
             lane_product,
+            wi_wmma_ops,
+            wi_wmma_mnk,
+            wi_vldmatrix_ops,
+            wi_vldmatrix_words,
+            wi_local_load_ops,
+            wi_local_store_ops,
         ] = self.values();
         predict_time_us(
             num_groups,
@@ -876,6 +933,12 @@ impl Features {
             preferred_vector_size,
             local_mem_size,
             lane_product,
+            wi_wmma_ops,
+            wi_wmma_mnk,
+            wi_vldmatrix_ops,
+            wi_vldmatrix_words,
+            wi_local_load_ops,
+            wi_local_store_ops,
         )
     }
 }

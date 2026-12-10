@@ -307,7 +307,7 @@ fn quantize_q8_1(dev: Dev, k: i64) -> Kernel {
     let av = kk.abs(vals);
     let amax = kk.reduce_max(av, l32);
     // The group sum is the `half2`'s high half. It is its own lane so the two
-    // reduce cones do not nest (the devectorizer unfolds one axis at a time).
+    // reduce chains do not nest (the devectorizer unfolds one axis at a time).
     let l32s = kk.unroll(2, 32);
     let sidx = kk.add(base, l32s);
     let svals = kk.load(x, sidx);

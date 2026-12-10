@@ -329,6 +329,10 @@ impl Kernel {
                 groups.push(pair);
             }
         }
+        // A chain shorter than two is not a merge: two sibling top-level loops
+        // close a group of one. Such a group is not a config — an applied
+        // optimization never fails.
+        groups.retain(|chain| chain.len() >= 2);
         Box::new(Merge { groups })
     }
 

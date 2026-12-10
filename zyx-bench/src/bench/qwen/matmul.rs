@@ -6,15 +6,19 @@
 //! single token plus the lm_head.
 //!
 //! One bench entry per phase, all ten projections of the two block types and
-//! the output projection: this is the graph the port builds (`QWeight.dequantize`
-//! is part of the traced step), so the measured kernel is the one the model
-//! runs. Weights are `[rows*cols/128, 34]` U8 super-blocks, the checkpoint's
-//! own layout.
+//! the output projection: this is the graph the port builds — the activation's
+//! `q8_1` quantize ([`quantize_q8_1`], llama.cpp's `quantize_q8_1` pre-pass)
+//! and `QWeight.dequantize` are part of the traced step — so the measured
+//! kernel is the one the model runs. Weights are `[rows*cols/128, 34]` U8
+//! super-blocks, the checkpoint's own layout; the activation is f32 and is
+//! quantized to its int8 code and per-group scale inside the traced step, so
+//! the product is an int8 code times an f16 scale on the tensor core's int8
+//! cell, as llama.cpp's `mul_mat` runs it.
 //!
 //! Each projection is traced on its own [`Tape`], promoted exactly like the
-//! port's `forward`: activation and weight are tape leaves and the fused
-//! dequantize-matmul is one traced step, realized before the next shape. The
-//! kernel that runs is therefore the graph kernel, not an eager one.
+//! port's `forward`: the activation and the weight blocks are tape leaves and
+//! the quantize-dequantize-matmul is one traced step, realized before the next
+//! shape. The kernel that runs is therefore the graph kernel, not an eager one.
 
 use zyx::{DType, Dev, QDType, Tape, Tensor, ZyxError};
 
@@ -56,18 +60,37 @@ fn pq2(dev: Dev, rows: i64, cols: i64) -> Result<Tensor, ZyxError> {
     Tensor::rand([rows * cols / PQ2_BLOCK, PQ2_ROW], DType::U8)?.to(dev)
 }
 
+/// llama.cpp's activation pre-pass (`ggml-cuda/quantize.cu`, `quantize_q8_1`)
+/// in tensor arithmetic, the chain the port traces: one scale per 32-element
+/// group of the contraction axis, `d = amax / 127`, and the code `round(x / d)`
+/// as `i8`. A group whose amax is zero has zero codes, so the clamped scale it
+/// divides by changes nothing. The projection multiplies the code and the
+/// scale, so the activation operand stays int8.
+fn quantize_q8_1(x: &Tensor, k: i64) -> Result<(Tensor, Tensor), ZyxError> {
+    /// Elements per q8_1 group.
+    const GROUP: i64 = 32;
+    let groups = x.reshape([-1i64, k / GROUP, GROUP])?;
+    let amax = groups.abs().max_keepdim([2])?;
+    let d = (&amax / 127f32).maximum(1e-30f32)?;
+    let code = (groups / d.clone()).round().cast(DType::I8);
+    Ok((code, d))
+}
+
 fn gemms(sizes: &[i64]) -> Result<(), ZyxError> {
     let dev = bench_dev();
     for &seq in sizes {
         for (name, k, n) in PROJS {
             eprintln!("[mark] {name}: rand");
-            let x = Tensor::rand([seq, k], DType::F16)?.to(dev)?;
+            let x = Tensor::rand([seq, k], DType::F32)?.to(dev)?;
             let w = pq2(dev, n, k)?;
             eprintln!("[mark] {name}: built");
             println!("qwen matmul {name} [{seq}x{k}]x[{k}x{n}]");
             // One tape per timed kernel: leaves promoted as the port promotes
-            // them, the dequantize a traced op, then realized.
+            // them, the quantize and the weight's dequantize traced ops, then
+            // realized.
             let tape = Tape::new([&x, &w])?;
+            let (code, d) = quantize_q8_1(&x, k)?;
+            let x = (code.cast(DType::F16) * d.cast(DType::F16)).reshape([-1i64, k])?;
             let w = w.dequantize(QDType::PQ2_0, DType::F16)?.reshape([n, k])?;
             let out = x.dot_dtype_output(w.t(), DType::F32, DType::F32)?;
             tape.realize([&out])?;
@@ -80,10 +103,12 @@ fn gemms(sizes: &[i64]) -> Result<(), ZyxError> {
 /// lm_head only ever runs at decode length: one token, the whole table.
 fn lm_head() -> Result<(), ZyxError> {
     let dev = bench_dev();
-    let x = Tensor::rand([1i64, HIDDEN], DType::F16)?.to(dev)?;
+    let x = Tensor::rand([1i64, HIDDEN], DType::F32)?.to(dev)?;
     let w = pq2(dev, VOCAB, HIDDEN)?;
     println!("qwen matmul lm_head [1x{HIDDEN}]x[{HIDDEN}x{VOCAB}]");
     let tape = Tape::new([&x, &w])?;
+    let (code, d) = quantize_q8_1(&x, HIDDEN)?;
+    let x = (code.cast(DType::F16) * d.cast(DType::F16)).reshape([-1i64, HIDDEN])?;
     let w = w
         .dequantize(QDType::PQ2_0, DType::F16)?
         .reshape([VOCAB, HIDDEN])?;

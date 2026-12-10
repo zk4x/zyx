@@ -329,7 +329,7 @@ impl BeamSearch {
     pub const fn new() -> Self {
         Self {
             n_added_per_step: 200,
-            n_launches: 1,
+            n_launches: 20,
             n_removed_per_step: 0,
             n_seeds: 200,
             n_total_opts: 1000,

@@ -45,15 +45,16 @@ impl Kernel {
         let mut rest = Vec::new();
 
         // A tiled device keeps its params' shapes, and a shape is an operand
-        // of its param: its cone must stay before the params, even though the
-        // schedule groups the params first. Empty on every other device.
+        // of its param: its dependencies must stay before the params, even
+        // though the schedule groups the params first. Empty on every other
+        // device.
         let mut shape_meta: Vec<OpId> = Vec::new();
-        let mut shape_cone: crate::Set<OpId> = crate::Set::default();
+        let mut shape_deps: crate::Set<OpId> = crate::Set::default();
         for (_, node) in self.iter_unordered() {
             if let Op::Param { shape, .. } = node {
                 let mut stack = vec![*shape];
                 while let Some(id) = stack.pop() {
-                    if id.is_null() || !shape_cone.insert(id) {
+                    if id.is_null() || !shape_deps.insert(id) {
                         continue;
                     }
                     stack.extend(self.ops[id].op.parameters());
@@ -64,7 +65,7 @@ impl Kernel {
         let mut op_id = self.head;
         while !op_id.is_null() {
             let next = self.next_op(op_id);
-            if shape_cone.contains(&op_id) {
+            if shape_deps.contains(&op_id) {
                 shape_meta.push(op_id);
                 op_id = next;
                 continue;
@@ -614,18 +615,18 @@ impl Kernel {
         // The ranges' own length computations are exempt. A length may be
         // placed after its range by an earlier pass, and pinning it after the
         // range as well would close `range -> len -> range` into a cycle; the
-        // cone is downward-closed along the operand edges, so exempting all
-        // of it is exactly the set of ops a later op can reach the range
-        // through.
+        // dependency set is downward-closed along the operand edges, so
+        // exempting all of it is exactly the set of ops a later op can reach
+        // the range through.
         let range_positions: Vec<usize> = (0..n).filter(|&i| matches!(self.at(rest[i]), Op::Range { .. })).collect();
-        let mut range_cone = vec![false; n];
+        let mut range_deps = vec![false; n];
         {
             let mut stack: Vec<usize> = range_positions.clone();
             while let Some(i) = stack.pop() {
-                if range_cone[i] {
+                if range_deps[i] {
                     continue;
                 }
-                range_cone[i] = true;
+                range_deps[i] = true;
                 for p in self.at(rest[i]).parameters() {
                     if !p.is_null() {
                         let j = idx[p.0 as usize];
@@ -638,7 +639,7 @@ impl Kernel {
         }
         for &i in &range_positions {
             for j in (i + 1)..n {
-                if range_cone[j] {
+                if range_deps[j] {
                     continue;
                 }
                 edges.push((i, j));

@@ -405,8 +405,9 @@ impl Kernel {
                 params.extend(self.ops[parent].op.parameters());
             }
         }
-        // The cone is hoisted out of the body before the loop's end. An op that
-        // already sits before the loop is loop-invariant by position; an op
+        // The invariant chain is hoisted out of the body before the loop's
+        // end. An op that already sits before the loop is loop-invariant by
+        // position; an op
         // inside the body is only invariant while it reads no storage the body
         // declares or writes. A load of such a storage is written by the loop
         // itself (an inner accumulator, whose own loop folds separately), so

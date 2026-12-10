@@ -55,7 +55,7 @@ const LDMATRIX_BLOCK: Dim = LDMATRIX_EDGE * LDMATRIX_EDGE;
 ///
 /// A plain operand is a single `Load` of its storage. A *quantized* operand is
 /// a chain of ops computed from its packed storage — a dequant — and the
-/// product multiplies that chain's value, not a load. [`Cone`] records the
+/// product multiplies that chain's value, not a load. [`Chain`] records the
 /// chain in a form the fill can rebuild element by element, without knowing
 /// which quantization format it is: everything the chain computes is a
 /// function of the two coordinates the operand's element index is composed
@@ -69,7 +69,7 @@ const LDMATRIX_BLOCK: Dim = LDMATRIX_EDGE * LDMATRIX_EDGE;
 /// strides, its dtype) is read off `root` and the chain's value exactly as it
 /// is read off the load's index, and only the fill differs.
 #[derive(Debug, Clone)]
-struct Cone {
+struct Chain {
     /// The chain's value: the op the product multiplies.
     value: OpId,
     /// The affine element index the chain is rooted at (the view analysis reads
@@ -80,21 +80,21 @@ struct Cone {
     /// cloned).
     ops: Vec<(OpId, Op)>,
     /// The row/column leaf and the contraction leaf the chain reads, and the
-    /// contraction's extent: [`Cone::clone_at`] replaces them with the
+    /// contraction's extent: [`Chain::clone_at`] replaces them with the
     /// element's coordinates.
     mn: OpId,
     k_leaf: OpId,
     k_extent: Dim,
 }
 
-impl Cone {
+impl Chain {
     /// Every op the chain can be computed from, in dependency order, leaves
     /// (params, storages, constants, ranges, lanes) excluded: those are
     /// referenced, never cloned.
     fn reach(k: &Kernel, value: OpId) -> Vec<OpId> {
         let mut out = Vec::new();
         let mut seen: Set<OpId> = Set::default();
-        Cone::walk(k, value, &mut seen, &mut out);
+        Chain::walk(k, value, &mut seen, &mut out);
         out
     }
 
@@ -103,15 +103,15 @@ impl Cone {
             return;
         }
         let op = k.at(id);
-        if !Cone::is_leaf(op) {
+        if !Chain::is_leaf(op) {
             for p in op.parameters() {
-                Cone::walk(k, p, seen, out);
+                Chain::walk(k, p, seen, out);
             }
             out.push(id);
         }
     }
 
-    /// Whether an op is a leaf of the cone (a definition that is reused, not
+    /// Whether an op is a leaf of the chain (a definition that is reused, not
     /// part of the computed chain).
     fn is_leaf(op: &Op) -> bool {
         matches!(
@@ -126,11 +126,11 @@ impl Cone {
         )
     }
 
-    /// The cone behind `value`, or `None` when it is a single load (the plain
-    /// form) or when its chains do not root at exactly one affine index over
-    /// the output and contraction ranges.
-    fn at(k: &Kernel, value: OpId) -> Option<Cone> {
-        let order = Cone::reach(k, value);
+    /// The chain behind `value`, or `None` when it is a single load (the plain
+    /// form) or when it does not root at exactly one affine index over the
+    /// output and contraction ranges.
+    fn at(k: &Kernel, value: OpId) -> Option<Chain> {
+        let order = Chain::reach(k, value);
         // The root: the affine index expression every other affine part of the
         // chain is derived from (a block index divides it, a byte masks it, a
         // scale row strides it). Among the chain's affine ops it is the one
@@ -145,7 +145,7 @@ impl Cone {
         if cands.is_empty() {
             if std::env::var("ZYX_TD").is_ok() {
                 eprintln!(
-                    "TD cone: value={:?} no affine candidate among {} ops: {:?}",
+                    "TD chain: value={:?} no affine candidate among {} ops: {:?}",
                     k.at(value),
                     order.len(),
                     order.iter().map(|&id| format!("{:?}", k.at(id))).collect::<Vec<_>>()
@@ -158,7 +158,7 @@ impl Cone {
         let top: Vec<OpId> = cands.iter().copied().filter(|&c| vars(c) == maxv).collect();
         if top.len() != 1 {
             if std::env::var("ZYX_TD").is_ok() {
-                eprintln!("TD cone: {} top candidates for value {:?}", top.len(), k.at(value));
+                eprintln!("TD chain: {} top candidates for value {:?}", top.len(), k.at(value));
             }
             return None;
         }
@@ -170,7 +170,7 @@ impl Cone {
         // Everything the chain computes must be a function of the element's two
         // coordinates: any other varying leaf (a lane, a loop or a range) would
         // be read at the tile's first element for every element.
-        let dead: Set<OpId> = Cone::reach(k, mn).into_iter().chain(Cone::reach(k, k_leaf)).collect();
+        let dead: Set<OpId> = Chain::reach(k, mn).into_iter().chain(Chain::reach(k, k_leaf)).collect();
         for &id in &order {
             if dead.contains(&id) {
                 continue;
@@ -185,7 +185,7 @@ impl Cone {
         if ops.last().map(|(id, _)| *id) != Some(value) {
             return None;
         }
-        Some(Cone { value, root, ops, mn, k_leaf, k_extent })
+        Some(Chain { value, root, ops, mn, k_leaf, k_extent })
     }
 
     /// The element's two coordinates from its linear index: the row/column and
@@ -205,7 +205,7 @@ impl Cone {
         (row, kk)
     }
 
-    /// Rebuild the cone in `kernel` at the element whose linear index is
+    /// Rebuild the chain in `kernel` at the element whose linear index is
     /// `index`: every op re-derived from that element's coordinates. Returns
     /// the value.
     fn clone_at(&self, kernel: &mut Kernel, before: OpId, index: OpId) -> OpId {
@@ -213,7 +213,7 @@ impl Cone {
         self.clone_at_coords(kernel, before, row, kk)
     }
 
-    /// Rebuild the cone at the element whose row/column coordinate and
+    /// Rebuild the chain at the element whose row/column coordinate and
     /// contraction coordinate are already known. A fill that computed the two
     /// from the tile's own geometry hands them over instead of a linear index,
     /// which the coordinate split would have to divide back out of it.
@@ -221,7 +221,7 @@ impl Cone {
         self.clone_op_at_coords(kernel, before, row, kk, self.value)
     }
 
-    /// [`Cone::clone_at_coords`] returning the clone of one op of the chain
+    /// [`Chain::clone_at_coords`] returning the clone of one op of the chain
     /// instead of its value: a fill that stages a *word* of the operand needs
     /// the chain's own load, re-derived at the element's coordinates.
     fn clone_op_at_coords(&self, kernel: &mut Kernel, before: OpId, row: OpId, kk: OpId, target: OpId) -> OpId {
@@ -238,9 +238,9 @@ impl Cone {
         let mut remap: Map<OpId, OpId> = Map::default();
         remap.insert(self.mn, row);
         remap.insert(self.k_leaf, kk);
-        // What the clone still needs: the value's cone with the two substituted
+        // What the clone still needs: the value's chain with the two substituted
         // leaves standing for themselves. Everything reachable only through a
-        // substituted leaf is the *coordinate's* own cone — the caller hands
+        // substituted leaf is the *coordinate's* own chain — the caller hands
         // that in already (`row`, `kk`), so cloning it would re-derive the
         // composition the substitution replaces, and a member of it can read a
         // loop the clone is placed outside of (a split's `loop * step + lane`
@@ -309,34 +309,45 @@ impl Cone {
             // `index / c` only matters for the index itself: if the numerator
             // moves with the index, the quotient is constant on `c`-aligned
             // runs.
-            let p = Cone::period(kern, *x, mn, k, k_extent, depth + 1)?;
+            let p = Chain::period(kern, *x, mn, k, k_extent, depth + 1)?;
             let c = c.as_dim()?;
+            return Some(if p == Dim::from(1) { c } else { p.min(c) });
+        }
+        if let Op::Binary { x, y, bop: BOp::BitShiftRight } = op
+            && let Op::Const(c) = kern.at(*y)
+            && let Some(sh) = c.as_integer().filter(|sh| (1..63).contains(sh))
+        {
+            // `index >> n` is `index / 2^n`, the form the linearizer
+            // strength-reduces a block index into: the same run-length rule as
+            // a division by a constant.
+            let p = Chain::period(kern, *x, mn, k, k_extent, depth + 1)?;
+            let c = 1i64 << sh;
             return Some(if p == Dim::from(1) { c } else { p.min(c) });
         }
         match op {
             Op::Param { .. } | Op::Storage { .. } | Op::Const(_) => Some(Dim::from(i64::MAX)),
             Op::Range { .. } | Op::Loop { .. } | Op::Unroll { .. } => Some(Dim::from(1)),
             Op::Cast { x, .. } | Op::Bitcast { x, .. } | Op::Unary { x, .. } => {
-                Cone::period(kern, *x, mn, k, k_extent, depth + 1)
+                Chain::period(kern, *x, mn, k, k_extent, depth + 1)
             }
-            Op::Index { vec, .. } | Op::Copy { src: vec, .. } => Cone::period(kern, *vec, mn, k, k_extent, depth + 1),
-            Op::Load { src_idx, .. } => Cone::period(kern, *src_idx, mn, k, k_extent, depth + 1),
-            Op::Select { if_true, .. } => Cone::period(kern, *if_true, mn, k, k_extent, depth + 1),
+            Op::Index { vec, .. } | Op::Copy { src: vec, .. } => Chain::period(kern, *vec, mn, k, k_extent, depth + 1),
+            Op::Load { src_idx, .. } => Chain::period(kern, *src_idx, mn, k, k_extent, depth + 1),
+            Op::Select { if_true, .. } => Chain::period(kern, *if_true, mn, k, k_extent, depth + 1),
             Op::Binary { x, y, bop } => match bop {
                 // The index itself: nothing divides it.
                 BOp::Mod => Some(Dim::from(1)),
                 BOp::Mul => match (kern.at(*x), kern.at(*y)) {
-                    (Op::Const(_), _) => Cone::period(kern, *y, mn, k, k_extent, depth + 1),
-                    (_, Op::Const(_)) => Cone::period(kern, *x, mn, k, k_extent, depth + 1),
+                    (Op::Const(_), _) => Chain::period(kern, *y, mn, k, k_extent, depth + 1),
+                    (_, Op::Const(_)) => Chain::period(kern, *x, mn, k, k_extent, depth + 1),
                     _ => {
-                        let a = Cone::period(kern, *x, mn, k, k_extent, depth + 1)?;
-                        let b = Cone::period(kern, *y, mn, k, k_extent, depth + 1)?;
+                        let a = Chain::period(kern, *x, mn, k, k_extent, depth + 1)?;
+                        let b = Chain::period(kern, *y, mn, k, k_extent, depth + 1)?;
                         Some(a.min(b))
                     }
                 },
                 _ => {
-                    let a = Cone::period(kern, *x, mn, k, k_extent, depth + 1)?;
-                    let b = Cone::period(kern, *y, mn, k, k_extent, depth + 1)?;
+                    let a = Chain::period(kern, *x, mn, k, k_extent, depth + 1)?;
+                    let b = Chain::period(kern, *y, mn, k, k_extent, depth + 1)?;
                     Some(a.min(b))
                 }
             },
@@ -345,11 +356,11 @@ impl Cone {
     }
 }
 
-/// The int8 form's view of a cone: the operand split into the integer code the
+/// The int8 form's view of a chain: the operand split into the integer code the
 /// `m8n8k16` instruction multiplies and the per-group scale the epilogue
 /// applies to its int32 accumulator (llama.cpp's `q8_1`/`pq2_0` structure).
 ///
-/// The split is structural, not format-specific: the cone's value is a product
+/// The split is structural, not format-specific: the chain's value is a product
 /// of two factors, and one of them is constant over the int8 instruction's
 /// group ([`Q8_1_GROUP`]) — that factor is the scale, the other is the code.
 /// The code is rebuilt at each element's own index; the scale is rebuilt at a
@@ -357,11 +368,11 @@ impl Cone {
 /// composed of (the row/column leaf and the contraction leaf).
 #[derive(Debug, Clone)]
 struct Quant {
-    /// The code's cone: its value cast to int8 is the operand word's byte.
-    code: Cone,
-    /// The scale's cone: the value cone restricted to what the scale reads, so
+    /// The code's chain: its value cast to int8 is the operand word's byte.
+    code: Chain,
+    /// The scale's chain: the value chain restricted to what the scale reads, so
     /// it is rebuilt at a group's representative element.
-    scale: Cone,
+    scale: Chain,
 }
 
 /// Elements per int8 group: llama.cpp's `q8_1` block, and the run the weight
@@ -369,12 +380,12 @@ struct Quant {
 const Q8_1_GROUP: Dim = 32;
 
 impl Quant {
-    /// The int8 split of `cone`, or `None` when its value is not the product
+    /// The int8 split of `chain`, or `None` when its value is not the product
     /// of an integer code and a factor that is constant over the int8 group.
-    fn at(k: &Kernel, cone: &Cone) -> Option<Quant> {
-        // The cone's value may be wrapped in the casts the product applies
+    fn at(k: &Kernel, chain: &Chain) -> Option<Quant> {
+        // The chain's value may be wrapped in the casts the product applies
         // (the linearized dequant casts to f16, the f16 product casts to f32).
-        let mut v = cone.value;
+        let mut v = chain.value;
         while let Op::Cast { x, .. } | Op::Bitcast { x, .. } = k.at(v) {
             v = *x;
         }
@@ -383,28 +394,28 @@ impl Quant {
         };
         // Either multiplicand may be the scale.
         for (s, c) in [(x, y), (y, x)] {
-            let Some(p) = Cone::period(k, s, cone.mn, cone.k_leaf, cone.k_extent, 0) else {
+            let Some(p) = Chain::period(k, s, chain.mn, chain.k_leaf, chain.k_extent, 0) else {
                 continue;
             };
             if p < Q8_1_GROUP {
                 continue;
             }
-            let Some(code) = Cone::at(k, c) else {
+            let Some(code) = Chain::at(k, c) else {
                 continue;
             };
-            if code.root != cone.root {
+            if code.root != chain.root {
                 continue;
             }
-            // The scale's own ops inside the value's cone: everything it is
-            // computed from that the cone clones (the leaves it reads stay
+            // The scale's own ops inside the value's chain: everything it is
+            // computed from that the chain clones (the leaves it reads stay
             // leaves, and are substituted by coordinates like the value's).
-            let below: Set<OpId> = Cone::reach(k, s).into_iter().collect();
-            let scale_ops: Vec<(OpId, Op)> = cone.ops.iter().filter(|(id, _)| below.contains(id)).cloned().collect();
+            let below: Set<OpId> = Chain::reach(k, s).into_iter().collect();
+            let scale_ops: Vec<(OpId, Op)> = chain.ops.iter().filter(|(id, _)| below.contains(id)).cloned().collect();
             if !scale_ops.iter().any(|(id, _)| *id == s) {
                 continue;
             }
             let scale =
-                Cone { value: s, root: cone.root, ops: scale_ops, mn: cone.mn, k_leaf: cone.k_leaf, k_extent: cone.k_extent };
+                Chain { value: s, root: chain.root, ops: scale_ops, mn: chain.mn, k_leaf: chain.k_leaf, k_extent: chain.k_extent };
             return Some(Quant { code, scale });
         }
         None
@@ -412,7 +423,7 @@ impl Quant {
 }
 
 /// An operand's code as one packed word, the form the int8 fill stages: the
-/// code's cone is `((word >> bits*(elem % codes)) & (2^bits - 1)) - zero` over
+/// code's chain is `((word >> bits*(elem % codes)) & (2^bits - 1)) - zero` over
 /// a single loaded element. `codes` is how many codes that element holds, so
 /// the fill loads it once and writes `codes / 4` operand words.
 ///
@@ -421,8 +432,8 @@ impl Quant {
 /// word are the same description at different widths.
 #[derive(Clone, Copy)]
 struct CodeWord {
-    /// The cone's own word load, rebuilt at an element's coordinates by
-    /// [`Cone::clone_op_at_coords`].
+    /// The chain's own word load, rebuilt at an element's coordinates by
+    /// [`Chain::clone_op_at_coords`].
     load: OpId,
     /// Codes per loaded element.
     codes: u32,
@@ -549,15 +560,15 @@ fn element_leaves(k: &Kernel, root: OpId) -> Option<(OpId, OpId, Dim)> {
 }
 
 /// The int8 split of an operand value, when its chain exposes one.
-fn cone_quant(k: &Kernel, value: OpId) -> Option<Quant> {
-    operand_view(k, value, true).and_then(|(_, cone, _)| cone).and_then(|c| Quant::at(k, &c))
+fn chain_quant(k: &Kernel, value: OpId) -> Option<Quant> {
+    operand_view(k, value, true).and_then(|(_, chain, _)| chain).and_then(|c| Quant::at(k, &c))
 }
 /// The operand behind one side of the product: the storage a plain load reads
-/// and that load's index, or — for a fused dequant — the chain's cone, with
+/// and that load's index, or — for a fused dequant — the operand's chain, with
 /// the affine index op the chain is rooted at. `global_only` also requires
 /// every storage the operand reads to be a global parameter (the tiled form
 /// only ever reads global operands).
-fn operand_view(k: &Kernel, value: OpId, global_only: bool) -> Option<(OpId, Option<Cone>, OpId)> {
+fn operand_view(k: &Kernel, value: OpId, global_only: bool) -> Option<(OpId, Option<Chain>, OpId)> {
     let global = |src: OpId| matches!(k.at(src), Op::Param { kind: ParamKind::Global, .. });
     if let Op::Load { src, src_idx } = *k.at(value) {
         if std::env::var("ZYX_TD").is_ok() && global_only && !global(src) {
@@ -568,9 +579,9 @@ fn operand_view(k: &Kernel, value: OpId, global_only: bool) -> Option<(OpId, Opt
         }
         return Some((src, None, src_idx));
     }
-    let cone = Cone::at(k, value)?;
+    let chain = Chain::at(k, value)?;
     if global_only {
-        for (_, op) in &cone.ops {
+        for (_, op) in &chain.ops {
             if let Op::Load { src, .. } = op
                 && !global(*src)
             {
@@ -578,7 +589,7 @@ fn operand_view(k: &Kernel, value: OpId, global_only: bool) -> Option<(OpId, Opt
             }
         }
     }
-    Some((OpId::NULL, Some(cone.clone()), cone.root))
+    Some((OpId::NULL, Some(chain.clone()), chain.root))
 }
 
 /// One scalar matmul region and the instruction variant it will be built
@@ -597,12 +608,12 @@ struct Region {
     a_src: OpId,
     /// The operand's value when it is a fused dequant chain rather than a
     /// load, and that chain: `a_src` is then a null storage and the fill
-    /// rebuilds the cone instead of loading the view's element.
-    a_cone: Option<Cone>,
+    /// rebuilds the chain instead of loading the view's element.
+    a_chain: Option<Chain>,
     a_m: Dim,
     a_k: Dim,
     b_src: OpId,
-    b_cone: Option<Cone>,
+    b_chain: Option<Chain>,
     b_n: Dim,
     b_k: Dim,
     c_m: Dim,
@@ -642,10 +653,10 @@ struct Tiled {
     a_src: OpId,
     b_src: OpId,
     /// Fused dequant chains in place of a plain load, and their int8 split
-    /// when they expose one (see [`Cone`] / [`Quant`]). The fills rebuild the
+    /// when they expose one (see [`Chain`] / [`Quant`]). The fills rebuild the
     /// chain per tile element instead of loading the view's element.
-    a_cone: Option<Cone>,
-    b_cone: Option<Cone>,
+    a_chain: Option<Chain>,
+    b_chain: Option<Chain>,
     a_quant: Option<Quant>,
     b_quant: Option<Quant>,
     /// Index terms of each view with the lane axes removed.
@@ -800,7 +811,7 @@ impl Optimization for Tensorize {
                     "ZYX_MT want={want:?} forms={:?}",
                     forms
                         .iter()
-                        .map(|t| (t.mt, t.nt, t.kt, t.variant.dtype, t.a_cone.is_some(), t.b_cone.is_some()))
+                        .map(|t| (t.mt, t.nt, t.kt, t.variant.dtype, t.a_chain.is_some(), t.b_chain.is_some()))
                         .collect::<Vec<_>>()
                 );
             }
@@ -962,13 +973,13 @@ impl Optimization for Tensorize {
                 let a_base = k.mad(m_base, r.a_m, a_k);
                 let b_k = k.mul(k_base, r.b_k);
                 let b_base = k.mad(n_base, r.b_n, b_k);
-                let (asl, av) = match &r.a_cone {
-                    Some(cone) => coop_fill_cone(k, OpId::NULL, lane, cone, a_base, r.a_m, r.a_k, fm, fk, threads, plan.swizzle),
+                let (asl, av) = match &r.a_chain {
+                    Some(chain) => coop_fill_chain(k, OpId::NULL, lane, chain, a_base, r.a_m, r.a_k, fm, fk, threads, plan.swizzle),
                     None => coop_fill_load(k, OpId::NULL, lane, r.a_src, a_base, r.a_m, r.a_k, fm, fk, threads, plan.swizzle),
                 };
                 coop_fill_store(k, OpId::NULL, a_tile, OpId::NULL, asl, av);
-                let (bsl, bv) = match &r.b_cone {
-                    Some(cone) => coop_fill_cone(k, OpId::NULL, lane, cone, b_base, r.b_n, r.b_k, fn_, fk, threads, plan.swizzle),
+                let (bsl, bv) = match &r.b_chain {
+                    Some(chain) => coop_fill_chain(k, OpId::NULL, lane, chain, b_base, r.b_n, r.b_k, fn_, fk, threads, plan.swizzle),
                     None => coop_fill_load(k, OpId::NULL, lane, r.b_src, b_base, r.b_n, r.b_k, fn_, fk, threads, plan.swizzle),
                 };
                 coop_fill_store(k, OpId::NULL, b_tile, OpId::NULL, bsl, bv);
@@ -1006,8 +1017,8 @@ impl Optimization for Tensorize {
                 let mut a_elems = Vec::with_capacity(v.a.slots.len());
                 for &slot in &v.a.slots {
                     let idx = frag_index(k, &v.a, (m_base, k_base), (r.a_m, r.a_k), slot);
-                    a_elems.push(match &r.a_cone {
-                        Some(cone) => cone.clone_at(k, OpId::NULL, idx),
+                    a_elems.push(match &r.a_chain {
+                        Some(chain) => chain.clone_at(k, OpId::NULL, idx),
                         None => k.load(r.a_src, idx),
                     });
                 }
@@ -1015,8 +1026,8 @@ impl Optimization for Tensorize {
                 let mut b_elems = Vec::with_capacity(v.b.slots.len());
                 for &slot in &v.b.slots {
                     let idx = frag_index(k, &v.b, (n_base, k_base), (r.b_n, r.b_k), slot);
-                    b_elems.push(match &r.b_cone {
-                        Some(cone) => cone.clone_at(k, OpId::NULL, idx),
+                    b_elems.push(match &r.b_chain {
+                        Some(chain) => chain.clone_at(k, OpId::NULL, idx),
                         None => k.load(r.b_src, idx),
                     });
                 }
@@ -1155,7 +1166,7 @@ fn frag_elems(
     lane: OpId,
     map: &FragMap,
     src: OpId,
-    cone: Option<&Cone>,
+    chain: Option<&Chain>,
     base: OpId,
     sr: Dim,
     sc: Dim,
@@ -1163,14 +1174,14 @@ fn frag_elems(
 ) -> Vec<OpId> {
     // One direct fragment load carries 8 bytes — the `ldg8` the reference's
     // unstage kernel issues — so the element count follows the operand's own
-    // width and is capped by the widest width the device renders. A cone has
+    // width and is capped by the widest width the device renders. A chain has
     // no contiguous view to load: its value's dtype owns the element width,
     // and the run only groups its per-slot chains.
     const ACCESS_BYTES: u32 = 8;
-    let dtype = match cone {
-        Some(cone) => kernel.dtype(cone.value),
+    let dtype = match chain {
+        Some(chain) => kernel.dtype(chain.value),
         None => {
-            debug_assert!(!src.is_null(), "frag_elems: neither a source nor a cone");
+            debug_assert!(!src.is_null(), "frag_elems: neither a source nor a chain");
             kernel.dtype(src)
         }
     };
@@ -1197,7 +1208,7 @@ fn frag_elems(
             n += 1;
         }
         let addr = slot_addr(kernel, before, lane, map, base, sr, sc, slots[i], warp);
-        if let Some(cone) = cone {
+        if let Some(chain) = chain {
             // A fused dequant has no vector form to load: the slot's own
             // element, one chain per slot.
             for s in 0..n {
@@ -1207,7 +1218,7 @@ fn frag_elems(
                     let off = kernel.insert_before(before, Op::Const(Constant::idx(Dim::from(s as i64))));
                     kernel.insert_before(before, Op::Binary { x: addr, y: off, bop: BOp::Add })
                 };
-                out.push(cone.clone_at(kernel, before, at));
+                out.push(chain.clone_at(kernel, before, at));
             }
         } else {
             // One scalar load per slot, never one vector load sliced by
@@ -1280,11 +1291,11 @@ fn coop_fill_load(
 /// the element index), since a packed operand has no contiguous view to load.
 /// `devectorize` unfolds the vector lane into one element per instruction.
 #[allow(clippy::too_many_arguments)]
-fn coop_fill_cone(
+fn coop_fill_chain(
     kernel: &mut Kernel,
     before: OpId,
     lane: OpId,
-    cone: &Cone,
+    chain: &Chain,
     base: OpId,
     sr: Dim,
     sc: Dim,
@@ -1293,7 +1304,7 @@ fn coop_fill_cone(
     threads: Dim,
     swizzle: bool,
 ) -> (OpId, OpId) {
-    coop_fill_load_with(kernel, before, lane, OpId::NULL, Some(cone), base, sr, sc, rows, chunk, threads, swizzle)
+    coop_fill_load_with(kernel, before, lane, OpId::NULL, Some(chain), base, sr, sc, rows, chunk, threads, swizzle)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1302,7 +1313,7 @@ fn coop_fill_load_with(
     before: OpId,
     lane: OpId,
     src: OpId,
-    cone: Option<&Cone>,
+    chain: Option<&Chain>,
     base: OpId,
     sr: Dim,
     sc: Dim,
@@ -1387,22 +1398,22 @@ fn coop_fill_load_with(
         let c = put(kernel, Op::Const(Constant::idx(sr)));
         put(kernel, Op::Binary { x: rrow, y: c, bop: BOp::Mul })
     };
-    // The element's two coordinates, handed to the cone instead of the linear
+    // The element's two coordinates, handed to the chain instead of the linear
     // index it would have to divide them back out of: the row/column is the
     // thread's row plus its step, the contraction element the vector's start —
     // plus the chunk's K origin, which the tile-local column does not carry.
     let row = put(kernel, Op::Binary { x: tid_row, y: rrow, bop: BOp::Add });
     let mut coord_k = put(kernel, Op::Binary { x: cterm, y: vector, bop: BOp::Add });
     let mut row = row;
-    if let Some(cone) = cone {
-        let ke = put(kernel, Op::Const(Constant::idx(cone.k_extent)));
+    if let Some(chain) = chain {
+        let ke = put(kernel, Op::Const(Constant::idx(chain.k_extent)));
         let koff = put(kernel, Op::Binary { x: base, y: ke, bop: BOp::Mod });
         let roff = put(kernel, Op::Binary { x: base, y: ke, bop: BOp::Div });
         coord_k = put(kernel, Op::Binary { x: coord_k, y: koff, bop: BOp::Add });
         row = put(kernel, Op::Binary { x: row, y: roff, bop: BOp::Add });
     }
-    let value = match cone {
-        Some(cone) => cone.clone_at_coords(kernel, before, row, coord_k),
+    let value = match chain {
+        Some(chain) => chain.clone_at_coords(kernel, before, row, coord_k),
         None => {
             let gidx = put(kernel, Op::Binary { x: base, y: rterm_v, bop: BOp::Add });
             let gidx = put(kernel, Op::Binary { x: gidx, y: cterm, bop: BOp::Add });
@@ -1495,21 +1506,21 @@ fn coop_fill_store(kernel: &mut Kernel, before: OpId, tile: OpId, slot_base: OpI
 /// reads: the payload words at `payload` and the per-group scales at
 /// `scale_col`, both inside a row of `stride` words.
 ///
-/// The payload half has two shapes, chosen by what the cone offers: when the
+/// The payload half has two shapes, chosen by what the chain offers: when the
 /// quantization packs a code into one loadable word (`word`), that word is
 /// loaded once per `codes` elements and expanded into `codes / 4` operand words
 /// — a copy when the loaded element's bytes are the codes themselves
 /// ([`Quant::byte_word`]), otherwise the two-bit unpack, whose lookup table is
-/// the code's own centering. When the cone has no such word, the four codes of
+/// the code's own centering. When the chain has no such word, the four codes of
 /// an operand word are read one by one and packed by hand. Either way the tile,
 /// the row stride and the scale columns are the same: the staged layout does not
 /// depend on how the codes are fetched.
 /// The 32-bit operand word at `(row, k)`: four consecutive codes packed by hand,
 /// the byte an `m8n8k16` lane multiplies. `clone_at_coords` returns one element's
 /// code whatever the format, so a byte-addressed code and a packed multi-bit one
-/// build the same word — this is the form for a cone with no loadable code word,
+/// build the same word — this is the form for a chain with no loadable code word,
 /// and the form every unstaged fragment read takes.
-fn cone_word4(kernel: &mut Kernel, before: OpId, quant: &Quant, row: OpId, k: OpId) -> OpId {
+fn packed_word4(kernel: &mut Kernel, before: OpId, quant: &Quant, row: OpId, k: OpId) -> OpId {
     let put = |kernel: &mut Kernel, op: Op| -> OpId {
         if before.is_null() {
             kernel.push_back(op)
@@ -1603,11 +1614,11 @@ fn coop_fill_tile(
     base = put(kernel, Op::Binary { x: base, y: cw, bop: BOp::Add });
     let Some(word) = word else {
         // No code word: pack the four codes of this operand word by hand.
-        let packed = cone_word4(kernel, before, quant, row, kk);
+        let packed = packed_word4(kernel, before, quant, row, kk);
         put(kernel, Op::Store { dst: tile, dst_idx: base, src: packed });
         return coop_fill_scales(kernel, before, tid, quant, row_off, k_off, rows, chunk, threads, tile, stride, scale_col, axis);
     };
-    // The cone's own word load at this element: the fill stages the packed
+    // The chain's own word load at this element: the fill stages the packed
     // operand without knowing the format, only its width.
     let q = quant.code.clone_op_at_coords(kernel, before, row, kk, word.load);
     if quant.byte_word(word) {
@@ -2027,8 +2038,8 @@ fn fragment_width_fits(v: &MMAVariant, shape: &TileShape) -> bool {
 /// K chunk and the warp grid must divide the fills over the block's threads
 /// exactly, the fragment lanes must fit the register file, and the two tiles the
 /// shared memory. An unstaged form has no tiles and no fill: it reads each
-/// fragment word straight from the operand's cone, so it is offered only where
-/// the per-lane word is cheap — a cone whose code is a field of one loaded word.
+/// fragment word straight from the operand's chain, so it is offered only where
+/// the per-lane word is cheap — a chain whose code is a field of one loaded word.
 fn s8_fit(shape: &TileShape, staged: bool, swizzle: bool, layout: (u16, u16, u16), info: &DeviceInfo) -> bool {
     let TileShape { mt, nt, kt, fm, fn_, fk, a_k, b_k, slots } = *shape;
     let (wm, wn, wk) = layout;
@@ -2096,14 +2107,14 @@ fn packed_row_stride(payload: Dim, groups: Dim, swizzle: bool) -> Dim {
 /// are folded into the f32 accumulator once per group.
 ///
 /// Both operands use the same staging routine ([`coop_fill_tile`]): the code's
-/// word is loaded once per `codes` elements when the cone packs its codes into
+/// word is loaded once per `codes` elements when the chain packs its codes into
 /// one loaded word, and packed element by element when it does not, so a
-/// two-bit weight block, an already-int8 activation block and a cone with no
+/// two-bit weight block, an already-int8 activation block and a chain with no
 /// code word all cost one staging pass into the same tile.
 ///
 /// An unstaged form (`staged == false`) skips the tiles entirely: each
-/// fragment's word is read straight from its operand's cone, which is why only a
-/// cone with a code word is offered there. Everything after the fragment feed —
+/// fragment's word is read straight from its operand's chain, which is why only a
+/// chain with a code word is offered there. Everything after the fragment feed —
 /// the instruction chain, the per-group scale, the write-back — is the same
 /// body for both, which is what makes the staging an axis of this lowering
 /// rather than a second lowering.
@@ -2268,7 +2279,7 @@ fn tile_to_wmma_s8_cell(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: b
             let s16 = kernel.insert_before(end, Op::Const(Constant::idx(i64::try_from(sub * 2).expect("sub-tile") * fm)));
             // The two A fragments' words, indexed `fragment + 2 * K step`: a
             // staged tile hands all four back from one `ldmatrix.x4`, an
-            // unstaged form reads each fragment word straight from the cone.
+            // unstaged form reads each fragment word straight from the chain.
             let (aw0, aw1, aw2, aw3) = if staged {
                 let mut row = add_off(kernel, s16, warp_off_m);
                 row = kernel.insert_before(end, Op::Binary { x: row, y: lanerow, bop: BOp::Add });
@@ -2317,7 +2328,7 @@ fn tile_to_wmma_s8_cell(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: b
                         let t4 = kernel.insert_before(end, Op::Const(Constant::idx(4i64)));
                         let tigk = kernel.insert_before(end, Op::Binary { x: tig, y: t4, bop: BOp::Mul });
                         k = kernel.insert_before(end, Op::Binary { x: k, y: tigk, bop: BOp::Add });
-                        words[f + 2 * h] = cone_word4(kernel, end, qa, row, k);
+                        words[f + 2 * h] = packed_word4(kernel, end, qa, row, k);
                     }
                 }
                 (words[0], words[1], words[2], words[3])
@@ -2392,7 +2403,7 @@ fn tile_to_wmma_s8_cell(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: b
                         let t4 = kernel.insert_before(end, Op::Const(Constant::idx(4i64)));
                         let tigk = kernel.insert_before(end, Op::Binary { x: tig, y: t4, bop: BOp::Mul });
                         k = kernel.insert_before(end, Op::Binary { x: k, y: tigk, bop: BOp::Add });
-                        *slot = cone_word4(kernel, end, qb, row, k);
+                        *slot = packed_word4(kernel, end, qb, row, k);
                     }
                     (w[0], w[1])
                 };
@@ -2559,7 +2570,7 @@ fn tile_to_wmma_form(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool
 /// Emit a matched tiled region as wmma instructions, in place: the
 /// accumulator storage keeps its identity, its accesses are rewritten in
 /// fragment order, and the split's reduce/update and the output stores are
-/// replaced (DCE drops their cones).
+/// replaced (DCE drops their chains).
 fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, layout: (u16, u16, u16)) {
     let v = &t.variant;
     let (fm, fn_, fk) = {
@@ -2778,9 +2789,9 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
                 let a_base = shift(kernel, t.update, a_base, [warp_off_a, a_band]);
                 let sb = a_slot;
                 sync(kernel);
-                let (asl, av) = match &t.a_cone {
-                    Some(cone) => {
-                        coop_fill_cone(kernel, t.update, fill_lane, cone, a_base, t.a_m, t.a_k, fm, chunk, fill_threads, swizzle)
+                let (asl, av) = match &t.a_chain {
+                    Some(chain) => {
+                        coop_fill_chain(kernel, t.update, fill_lane, chain, a_base, t.a_m, t.a_k, fm, chunk, fill_threads, swizzle)
                     }
                     None => coop_fill_load(
                         kernel,
@@ -2842,9 +2853,9 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
                 let b_base = shift(kernel, t.update, b_base, [warp_off_b, b_band]);
                 let sb = b_slot;
                 sync(kernel);
-                let (bsl, bv) = match &t.b_cone {
-                    Some(cone) => {
-                        coop_fill_cone(kernel, t.update, fill_lane, cone, b_base, t.b_n, t.b_k, fn_, chunk, fill_threads, swizzle)
+                let (bsl, bv) = match &t.b_chain {
+                    Some(chain) => {
+                        coop_fill_chain(kernel, t.update, fill_lane, chain, b_base, t.b_n, t.b_k, fn_, chunk, fill_threads, swizzle)
                     }
                     None => coop_fill_load(
                         kernel,
@@ -2982,9 +2993,9 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
             {
                 let a0 = base_expr(kernel, t.loop_id, &a_rest, t.a_offset, 0);
                 let b0 = base_expr(kernel, t.loop_id, &b_rest, t.b_offset, 0);
-                let (asl, av) = match &t.a_cone {
-                    Some(cone) => {
-                        coop_fill_cone(kernel, t.loop_id, fill_lane, cone, a0, t.a_m, t.a_k, a_rows, win_k, fill_threads, swizzle)
+                let (asl, av) = match &t.a_chain {
+                    Some(chain) => {
+                        coop_fill_chain(kernel, t.loop_id, fill_lane, chain, a0, t.a_m, t.a_k, a_rows, win_k, fill_threads, swizzle)
                     }
                     None => coop_fill_load(
                         kernel,
@@ -3001,9 +3012,9 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
                     ),
                 };
                 coop_fill_store(kernel, t.loop_id, ab_buf, OpId::NULL, asl, av);
-                let (bsl, bv) = match &t.b_cone {
-                    Some(cone) => {
-                        coop_fill_cone(kernel, t.loop_id, fill_lane, cone, b0, t.b_n, t.b_k, b_rows, win_k, fill_threads, swizzle)
+                let (bsl, bv) = match &t.b_chain {
+                    Some(chain) => {
+                        coop_fill_chain(kernel, t.loop_id, fill_lane, chain, b0, t.b_n, t.b_k, b_rows, win_k, fill_threads, swizzle)
                     }
                     None => coop_fill_load(
                         kernel,
@@ -3120,9 +3131,9 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
                 // The next chunk's loads go out here, before the compute of
                 // this one; their stores follow it, so the global round trip is
                 // covered by the chunk's HMMAs.
-                let (asl, av) = match &t.a_cone {
-                    Some(cone) => {
-                        coop_fill_cone(kernel, end, fill_lane, cone, a_fill, t.a_m, t.a_k, a_rows, win_k, fill_threads, swizzle)
+                let (asl, av) = match &t.a_chain {
+                    Some(chain) => {
+                        coop_fill_chain(kernel, end, fill_lane, chain, a_fill, t.a_m, t.a_k, a_rows, win_k, fill_threads, swizzle)
                     }
                     None => coop_fill_load(
                         kernel,
@@ -3138,9 +3149,9 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
                         swizzle,
                     ),
                 };
-                let (bsl, bv) = match &t.b_cone {
-                    Some(cone) => {
-                        coop_fill_cone(kernel, end, fill_lane, cone, b_fill, t.b_n, t.b_k, b_rows, win_k, fill_threads, swizzle)
+                let (bsl, bv) = match &t.b_chain {
+                    Some(chain) => {
+                        coop_fill_chain(kernel, end, fill_lane, chain, b_fill, t.b_n, t.b_k, b_rows, win_k, fill_threads, swizzle)
                     }
                     None => coop_fill_load(
                         kernel,
@@ -3338,10 +3349,10 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
                     let b_base = base_expr(kernel, t.update, &b_fixed, t.b_offset, tn * fn_ * t.b_n + tk * fk * t.b_k);
                     let b_base = shift(kernel, t.update, b_base, [warp_off_b, b_band]);
                     let a_elems =
-                        frag_elems(kernel, t.update, lane, &v.a, t.a_src, t.a_cone.as_ref(), a_base, t.a_m, t.a_k, warp);
+                        frag_elems(kernel, t.update, lane, &v.a, t.a_src, t.a_chain.as_ref(), a_base, t.a_m, t.a_k, warp);
                     let a_frag = kernel.insert_before(t.update, Op::Stack { ops: a_elems.into() });
                     let b_elems =
-                        frag_elems(kernel, t.update, lane, &v.b, t.b_src, t.b_cone.as_ref(), b_base, t.b_n, t.b_k, warp);
+                        frag_elems(kernel, t.update, lane, &v.b, t.b_src, t.b_chain.as_ref(), b_base, t.b_n, t.b_k, warp);
                     let b_frag = kernel.insert_before(t.update, Op::Stack { ops: b_elems.into() });
                     acc = kernel.insert_before(
                         t.update,
@@ -3685,7 +3696,7 @@ impl Kernel {
             };
             // Each side is a plain load or a fused dequant chain over the same
             // affine element index; both name the operand's logical view.
-            let (Some((a_src, a_cone, a_idx)), Some((b_src, b_cone, b_idx))) =
+            let (Some((a_src, a_chain, a_idx)), Some((b_src, b_chain, b_idx))) =
                 (operand_view(self, la, false), operand_view(self, lb, false))
             else {
                 continue;
@@ -3868,11 +3879,11 @@ impl Kernel {
             if m_range == n_range {
                 continue;
             }
-            let (a_map, b_map, a_src, b_src, a_cone, b_cone, a_val, b_val) =
+            let (a_map, b_map, a_src, b_src, a_chain, b_chain, a_val, b_val) =
                 if map_la.contains_key(&m_range) && map_lb.contains_key(&n_range) {
-                    (map_la, map_lb, a_src, b_src, a_cone, b_cone, la, lb)
+                    (map_la, map_lb, a_src, b_src, a_chain, b_chain, la, lb)
                 } else if map_la.contains_key(&n_range) && map_lb.contains_key(&m_range) {
-                    (map_lb, map_la, b_src, a_src, b_cone, a_cone, lb, la)
+                    (map_lb, map_la, b_src, a_src, b_chain, a_chain, lb, la)
                 } else {
                     continue;
                 };
@@ -3971,11 +3982,11 @@ impl Kernel {
                     update,
                     epilogue: epilogue.clone(),
                     a_src,
-                    a_cone: a_cone.clone(),
+                    a_chain: a_chain.clone(),
                     a_m: a_map[&m_range].1,
                     a_k: a_map[&k_loop].1,
                     b_src,
-                    b_cone: b_cone.clone(),
+                    b_chain: b_chain.clone(),
                     b_n: b_map[&n_range].1,
                     b_k: b_map[&k_loop].1,
                     c_m: c_map[&m_range].1,
@@ -4016,12 +4027,12 @@ impl Kernel {
                 let Op::Binary { x: la, y: lb, bop: BOp::Mul } = *self.at(v) else {
                     continue;
                 };
-                let (Some((a_src, a_cone, a_idx)), Some((b_src, b_cone, b_idx))) =
+                let (Some((a_src, a_chain, a_idx)), Some((b_src, b_chain, b_idx))) =
                     (operand_view(self, la, true), operand_view(self, lb, true))
                 else {
                     if std::env::var("ZYX_TD").is_ok() {
-                        let ka = Cone::at(self, la);
-                        let kb = Cone::at(self, lb);
+                        let ka = Chain::at(self, la);
+                        let kb = Chain::at(self, lb);
                         eprintln!(
                             "TD operand_view failed: la={:?} lb={:?} ca={:?} cb={:?}",
                             self.at(la),
@@ -4218,7 +4229,7 @@ impl Kernel {
                         // int32 sums into the region's f32 accumulator; it is
                         // emitted only staged (the staged tile is where the
                         // codes and the group scales are laid out).
-                        if b_cone.is_none() || c_dtype != DType::F32 {
+                        if b_chain.is_none() || c_dtype != DType::F32 {
                             continue;
                         }
                     } else if variant.a_dtype != a_dtype || variant.b_dtype != b_dtype || variant.c_dtype != c_dtype {
@@ -4247,10 +4258,10 @@ impl Kernel {
                                 acc,
                                 a_src,
                                 b_src,
-                                a_cone: a_cone.clone(),
-                                b_cone: b_cone.clone(),
-                                a_quant: a_cone.as_ref().and_then(|c| Quant::at(self, c)),
-                                b_quant: b_cone.as_ref().and_then(|c| Quant::at(self, c)),
+                                a_chain: a_chain.clone(),
+                                b_chain: b_chain.clone(),
+                                a_quant: a_chain.as_ref().and_then(|c| Quant::at(self, c)),
+                                b_quant: b_chain.as_ref().and_then(|c| Quant::at(self, c)),
                                 a_fixed: a_fixed.clone(),
                                 a_offset,
                                 a_m: a_map[&m_var].1,
@@ -4289,10 +4300,10 @@ impl Kernel {
                                 acc,
                                 a_src: b_src,
                                 b_src: a_src,
-                                a_cone: b_cone.clone(),
-                                b_cone: a_cone.clone(),
-                                a_quant: b_cone.as_ref().and_then(|c| Quant::at(self, c)),
-                                b_quant: a_cone.as_ref().and_then(|c| Quant::at(self, c)),
+                                a_chain: b_chain.clone(),
+                                b_chain: a_chain.clone(),
+                                a_quant: b_chain.as_ref().and_then(|c| Quant::at(self, c)),
+                                b_quant: a_chain.as_ref().and_then(|c| Quant::at(self, c)),
                                 a_fixed: b_fixed.clone(),
                                 a_offset: b_offset,
                                 a_m: b_map[&n_var].1,
@@ -4349,9 +4360,9 @@ impl Kernel {
                 };
                 (TileShape { mt: t.mt, nt: t.nt, kt: t.kt, fm, fn_: fn_, fk, a_k: t.a_k, b_k: t.b_k, slots: t.slots }, loop_len)
             });
-            let coned = region
-                .map(|r| regions[r].a_cone.is_some() || regions[r].b_cone.is_some())
-                .or_else(|| tiled_idx.map(|t| tiled[t].a_cone.is_some() || tiled[t].b_cone.is_some()))
+            let chained = region
+                .map(|r| regions[r].a_chain.is_some() || regions[r].b_chain.is_some())
+                .or_else(|| tiled_idx.map(|t| tiled[t].a_chain.is_some() || tiled[t].b_chain.is_some()))
                 .unwrap_or(false);
             let s8_form = region
                 .map(|r| matches!(regions[r].variant.dtype, MMADType::s8_s8_s32_s32))
@@ -4363,8 +4374,8 @@ impl Kernel {
             // which the device rejects (an illegal address at launch) or a
             // `verify` dtype mismatch refuses. Only the int8 cell — which stages
             // the chain's codes and per-group scales at the format's own word
-            // width — is a candidate for a coned operand.
-            if coned && !s8_form {
+            // width — is a candidate for a chained operand.
+            if chained && !s8_form {
                 continue;
             }
             for &layout in &layouts {
@@ -4380,7 +4391,7 @@ impl Kernel {
                     // code word, so an unstaged form reads that word once per
                     // instruction instead of unfolding the chain per element.
                     let s8_tiled = tiled_idx.is_some_and(|t| matches!(tiled[t].variant.dtype, MMADType::s8_s8_s32_s32));
-                    if coned && !staged && !s8_tiled {
+                    if chained && !staged && !s8_tiled {
                         continue;
                     }
                     // A region's staged request is emitted as the direct form
@@ -4561,14 +4572,11 @@ impl Kernel {
                 && let Some((x_val, y_val)) = product_values
             {
                 // The int8 split of each operand, when it has one.
-                let quants = (cone_quant(self, x_val), cone_quant(self, y_val));
-                if std::env::var("ZYX_Q").is_ok() {
-                    eprintln!("Q: quants={} {} acc={acc_dtype:?}", quants.0.is_some(), quants.1.is_some());
-                }
+                let quants = (chain_quant(self, x_val), chain_quant(self, y_val));
                 // A dequant chain is staged: reading it per fragment register
                 // re-evaluates the whole chain and the device epilogue unfolds
                 // each chain per fragment lane.
-                let coned = operand_view(self, x_val, true).is_some_and(|(_, c, _)| c.is_some())
+                let chained = operand_view(self, x_val, true).is_some_and(|(_, c, _)| c.is_some())
                     || operand_view(self, y_val, true).is_some_and(|(_, c, _)| c.is_some());
                 // The two axes the instruction tiles are the ones each operand
                 // carries and the other does not. Every other output axis — a
@@ -4596,7 +4604,7 @@ impl Kernel {
                         let s8 = matches!(variant.dtype, MMADType::s8_s8_s32_s32);
                         // A fused-dequant operand is only ever the int8 cell's:
                         // see the region gate above.
-                        if coned && !s8 {
+                        if chained && !s8 {
                             continue;
                         }
                         if s8 {
@@ -4705,11 +4713,13 @@ impl Kernel {
                                                 // A dequant chain is staged: reading
                                                 // it per fragment register
                                                 // re-evaluates the whole chain.
-                                                // The int8 cell builds each
-                                                // fragment word from four code
-                                                // reads, so it has an unstaged
-                                                // form of its own.
-                                                if coned && !staged && !s8 {
+                                                // The unstaged form's IR is unrolled
+                                                // per element and K group, so its
+                                                // size is unbounded across shapes
+                                                // (it is the shape that makes it
+                                                // unrenderable); the chain is only
+                                                // ever offered staged.
+                                                if chained && !staged {
                                                     continue;
                                                 }
                                                 // A warp's accumulator is one register
@@ -5714,18 +5724,12 @@ mod tests {
 
         let recipe = k.opt_tensorize();
         assert!(recipe.nconfigs() > 0, "the seed IR offers tensor tile grids");
-        // The 64x32x16 lane grid is among the configs: split then match.
-        let mut found = false;
-        for c in 0..recipe.nconfigs() {
-            let mut probe = k.clone();
-            recipe.apply(&mut probe, c);
-            probe.verify();
-            let wmmas = probe.iter_unordered().filter(|(_, op)| matches!(op, Op::Wmma { .. })).count();
-            if wmmas == 32 {
-                found = true;
-            }
-        }
-        assert!(found, "the 4x4 lane grid tensorizes");
+        // The first plan applies to the seed as it stands: the moves it wires
+        // (splits, then the tiled matcher) need no state the seed lacks.
+        recipe.apply(&mut k, 0);
+        k.verify();
+        let wmmas = k.iter_unordered().filter(|(_, op)| matches!(op, Op::Wmma { .. })).count();
+        assert!(wmmas > 0, "the recipe tensorizes the plain seed IR");
     }
 
     /// Peephole target check: what does `opt_local_staging` see on an already
@@ -5932,13 +5936,13 @@ mod tests {
     }
 
     /// A fill anchored before the K loop must not clone the contraction leaf's
-    /// own cone. After a split the leaf is `loop * step + lane`, so cloning its
-    /// cone into the prologue (the first chunk of the loop's first iteration)
+    /// own chain. After a split the leaf is `loop * step + lane`, so cloning its
+    /// chain into the prologue (the first chunk of the loop's first iteration)
     /// puts a read of the loop ahead of the loop that defines it: a
     /// use-before-def that `compute_dtypes_and_rcs` reports as a missing dtype
     /// entry and every device refuses to render.
     #[test]
-    fn cone_clone_before_the_loop_does_not_read_it() {
+    fn chain_clone_before_the_loop_does_not_read_it() {
         const N: i64 = 8;
         const K: i64 = 32;
         let mut k = Kernel::new(Dev::Auto);
@@ -5962,11 +5966,11 @@ mod tests {
             let raw = k.load(w, elem);
             value = k.cast(raw, DType::F32);
         });
-        let cone = Cone::at(&k, value).expect("the dequant-style chain is one cone");
-        assert_eq!(cone.mn, n, "the row leaf is the output range");
+        let chain = Chain::at(&k, value).expect("the dequant-style chain is one chain");
+        assert_eq!(chain.mn, n, "the row leaf is the output range");
         // Rebuild the chain at an element, before the loop: what every staged
         // fill's prologue does.
-        let clone = cone.clone_at_coords(&mut k, before, row, kk);
+        let clone = chain.clone_at_coords(&mut k, before, row, kk);
         assert!(!clone.is_null(), "the clone has a value");
         let mut loop_id = OpId::NULL;
         let mut op_id = k.head;

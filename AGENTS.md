@@ -27,6 +27,23 @@
 - An inspection test added for the user is reported with its file and
   name; ask whether it stays.
 
+## Never run a wrong thing, never let one keep running
+- Prove the path before spending the run. A question about what the
+  search does, which plans exist, or whether a change worked is answered
+  on the cheapest harness (a dry run, one kernel, one bench entry, a
+  test), never by a full bench or sweep. The full run is spent only on a
+  path whose output can be the thing being measured.
+- A job whose own output disproves it is stopped in that turn: zero
+  fast-kernel rows, no enumerated plans, a panic, a count that cannot be
+  right, rows in the database that already show the wrong answer. Never
+  leave it burning the GPU while working on something else, and never
+  report its completion.
+- A run is killed before the fix that supersedes it is built. A run
+  started before the fix measures code already known wrong; its rows are
+  unusable and its time is gone.
+- Never start a run whose code path is suspect "to get data anyway". If
+  the path is not proven, the answer is the proof, not the run.
+
 ## Session start
 - FIRST tool call: `rust_analyzer_rust_analyzer_set_workspace`
   (workspace: `/home/x/Dev/rust/zyx/zyx`).
@@ -248,6 +265,10 @@ suite after every edit; never make a commit wait for the push gate.
   default config dir is the warm kernel cache (compiled kernels live in
   `$XDG_CONFIG_HOME/zyx/cache/`), and a fresh dir makes every run recompile
   every kernel — several times slower for no signal.
+- `ZYX_NO_CACHE=1` disables every on-disk cache (autotune winners and the C
+  backend objects) for that run. Use it when a run must search again;
+  NEVER delete cache files by hand (`~/.config/zyx/cache/...`) — a warm
+  cache is the default and clearing it only slows the next run down.
 - `08_graph`-style failures when no `ZYX_DEV` is pinned are autotune/device
   selection, not necessarily the change under test; re-run pinned first.
 - A pre-existing red suite is reported, not folded into the current change.

@@ -68,7 +68,7 @@ const PROJS: [(&str, i64, i64); 10] = [
 /// shapes admit the larger ones admit too — so the one index names the block in
 /// each. `qwen_prefill_tensorize_shape` re-derives the shape it builds and
 /// fails if the index stops naming it.
-const TILE_CFG: u64 = 717;
+const TILE_CFG: u64 = 414;
 
 fn kgroup(k: i64) -> i64 {
     k / QG

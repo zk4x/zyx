@@ -71,11 +71,11 @@ struct StagedLoad {
     src: OpId,
     /// The original load op, re-emitted in the fill.
     load: OpId,
-    /// The value the consumers read: the last cone op, or `load` itself.
+    /// The value the consumers read: the last chain op, or `load` itself.
     root: OpId,
     /// Ops between `load` and `root`, in program order.
-    cone: Vec<OpId>,
-    /// Const-only sub-cone the cone reads, in program order: re-created in
+    chain: Vec<OpId>,
+    /// Const-only sub-chain the chain reads, in program order: re-created in
     /// the fill, because the originals are defined in the loop body.
     consts: Vec<OpId>,
     /// The loop the tile is refilled by.
@@ -236,14 +236,14 @@ impl Optimization for LocalStaging {
             slot = kernel.insert_before(inner, Op::Binary { x: slot, y: term, bop: BOp::Add });
         }
 
-        // The staged value: the load plus the single-source cone above it.
-        // Constants the cone reads are re-created in the fill, since their
+        // The staged value: the load plus the single-source chain above it.
+        // Constants the chain reads are re-created in the fill, since their
         // originals are defined in the loop body, after the fill.
         let mut value = kernel.insert_before(inner, Op::Load { src: p.src, src_idx: addr });
         let mut clones: Map<OpId, OpId> = Map::default();
         clones.insert(p.load, value);
-        for &cone_op in p.consts.iter().chain(p.cone.iter()) {
-            let cloned = match *kernel.at(cone_op) {
+        for &chain_op in p.consts.iter().chain(p.chain.iter()) {
+            let cloned = match *kernel.at(chain_op) {
                 Op::Const(c) => kernel.insert_before(inner, Op::Const(c)),
                 Op::Cast { x, dtype } => {
                     let x = *clones.get(&x).unwrap_or(&x);
@@ -262,9 +262,9 @@ impl Optimization for LocalStaging {
                     let y = *clones.get(&y).unwrap_or(&y);
                     kernel.insert_before(inner, Op::Binary { x, y, bop })
                 }
-                _ => unreachable!("local staging: the cone is const/cast/unary/binary only"),
+                _ => unreachable!("local staging: the chain is const/cast/unary/binary only"),
             };
-            clones.insert(cone_op, cloned);
+            clones.insert(chain_op, cloned);
             value = cloned;
         }
         kernel.insert_before(inner, Op::Store { dst: smem, dst_idx: slot, src: value });
@@ -509,9 +509,9 @@ impl Kernel {
                     tile.sort_by_key(|&(var, _, _)| var);
                     let loop_stride = map[&loop_id].1;
 
-                    // The single-source cone: cast/unary/binary above the
+                    // The single-source chain: cast/unary/binary above the
                     // load, ending at the first op that takes another load.
-                    let mut cone: Vec<OpId> = Vec::new();
+                    let mut chain: Vec<OpId> = Vec::new();
                     let mut root = op_id;
                     let mut consumable = true;
                     loop {
@@ -529,14 +529,14 @@ impl Kernel {
                         }
                         let advanced = match *self.at(c) {
                             Op::Cast { x, .. } | Op::Bitcast { x, .. } | Op::Unary { x, .. } if x == root => {
-                                cone.push(c);
+                                chain.push(c);
                                 root = c;
                                 true
                             }
                             Op::Binary { x, y, .. } if (x == root) != (y == root) => {
                                 let other = if x == root { y } else { x };
                                 if is_const_expr(other) {
-                                    cone.push(c);
+                                    chain.push(c);
                                     root = c;
                                     true
                                 } else {
@@ -566,13 +566,13 @@ impl Kernel {
 
                     let dtype = self.dtype(root);
 
-                    // Const-only sub-cone of the cone's operands, in program
+                    // Const-only sub-chain of the chain's operands, in program
                     // order: the fill re-creates it next to the load.
                     let mut const_set: crate::Set<OpId> = crate::Set::default();
                     let mut stack: Vec<OpId> = Vec::new();
-                    for &c in &cone {
+                    for &c in &chain {
                         for p in self.at(c).parameters() {
-                            if p.is_null() || p == op_id || cone.contains(&p) {
+                            if p.is_null() || p == op_id || chain.contains(&p) {
                                 continue;
                             }
                             stack.push(p);
@@ -583,7 +583,7 @@ impl Kernel {
                             continue;
                         }
                         for p in self.at(x).parameters() {
-                            if !p.is_null() && p != op_id && !cone.contains(&p) {
+                            if !p.is_null() && p != op_id && !chain.contains(&p) {
                                 stack.push(p);
                             }
                         }
@@ -624,7 +624,7 @@ impl Kernel {
                             src,
                             load: op_id,
                             root,
-                            cone: cone.clone(),
+                            chain: chain.clone(),
                             consts: consts.clone(),
                             loop_id,
                             strip: factor,
@@ -948,10 +948,10 @@ mod tests {
         assert_eq!(k.opt_local_staging().nconfigs(), 0, "no lane, no sharing");
     }
 
-    /// The staged value's cone ends at the first op that takes another load:
+    /// The staged value's chain ends at the first op that takes another load:
     /// the multiply of the two operands stays outside the tile.
     #[test]
-    fn cone_ends_at_a_second_load() {
+    fn chain_ends_at_a_second_load() {
         let mut k = Kernel::new(Dev::Auto);
         k.dev_info = Some(Arc::new(cpu()));
         let a = k.param(DType::F32);
@@ -989,7 +989,7 @@ mod tests {
                 _ => None,
             })
             .expect("the fill stores one value");
-        assert!(matches!(k.at(stored), Op::Load { .. }), "the second load ends the cone, so the tile holds the raw element");
+        assert!(matches!(k.at(stored), Op::Load { .. }), "the second load ends the chain, so the tile holds the raw element");
     }
 
     /// A symbolic loop bound leaves no constant tile extent.

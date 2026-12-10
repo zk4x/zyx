@@ -254,10 +254,10 @@ impl Kernel {
         //
         // `Stack` is also the shape-vector constructor. On a tiled device a
         // param keeps its shape, and that shape is a (viewless) `Stack` of
-        // dims — metadata, not a movement value. Such a Stack (and its cone)
-        // is exempt from the "no movement op survived" rule; a Stack that was
-        // a value had a view and was unfolded above.
-        let mut shape_cone: Set<OpId> = Set::default();
+        // dims — metadata, not a movement value. Such a Stack (and its
+        // dependencies) is exempt from the "no movement op survived" rule; a
+        // Stack that was a value had a view and was unfolded above.
+        let mut shape_deps: Set<OpId> = Set::default();
         {
             let mut stack: Vec<OpId> = self
                 .iter_unordered()
@@ -267,7 +267,7 @@ impl Kernel {
                 })
                 .collect();
             while let Some(id) = stack.pop() {
-                if id.is_null() || !shape_cone.insert(id) {
+                if id.is_null() || !shape_deps.insert(id) {
                     continue;
                 }
                 stack.extend(self.ops[id].op.parameters());
@@ -281,7 +281,7 @@ impl Kernel {
                 | Op::Expand { .. }
                 | Op::Flip { .. }
                 | Op::Narrow { .. } => false,
-                Op::Stack { .. } => shape_cone.contains(&id),
+                Op::Stack { .. } => shape_deps.contains(&id),
                 _ => true,
             }),
             "linearize left a movement operation, or a value stack, in the kernel"
@@ -1508,10 +1508,10 @@ impl Kernel {
         // A param's shape is an IR value and has to be declared before the
         // param that names it (every program-order walk requires def before
         // use). Params are hoisted to the front for argument order, so hoist
-        // their shape cones ahead of them, in the Kahn order so the cone keeps
-        // its own dependency order. Only a tiled device keeps param shapes, so
-        // this prefix is empty everywhere else.
-        let mut shape_cone: Set<OpId> = Set::default();
+        // their shape dependencies ahead of them, in the Kahn order so those
+        // keep their own dependency order. Only a tiled device keeps param
+        // shapes, so this prefix is empty everywhere else.
+        let mut shape_deps: Set<OpId> = Set::default();
         {
             let mut stack: Vec<OpId> = Vec::new();
             for &p in ro_params.iter().chain(rw_params.iter()) {
@@ -1522,14 +1522,14 @@ impl Kernel {
                 }
             }
             while let Some(id) = stack.pop() {
-                if id.is_null() || !shape_cone.insert(id) {
+                if id.is_null() || !shape_deps.insert(id) {
                     continue;
                 }
                 stack.extend(self.ops[id].op.parameters());
             }
         }
-        let shape_order: Vec<OpId> = order.iter().copied().filter(|op| shape_cone.contains(op)).collect();
-        order.retain(|op| !shape_cone.contains(op));
+        let shape_order: Vec<OpId> = order.iter().copied().filter(|op| shape_deps.contains(op)).collect();
+        order.retain(|op| !shape_deps.contains(op));
 
         // Move the params to the front: read-only (Variable + Global) first,
         // then writable (GlobalMut), each in linked-list order. Unused

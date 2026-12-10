@@ -733,9 +733,9 @@ impl Kernel {
     ///
     /// A make function uses this to enumerate variants without cloning or
     /// mutating the kernel. Every `return OpId::NULL` in `split` has a
-    /// matching `return false` here, so a plan this admits is a split `split`
-    /// applies; the converse is not claimed — `split` refuses configs a make
-    /// function may still offer, and its callers ignore `OpId::NULL`.
+    /// matching `return false` here, so a config this admits is a config
+    /// `split` applies; a config it refuses is not enumerated at all, because
+    /// an applied optimization never fails.
     pub(crate) fn can_split(&self, axis_id: OpId, split_mode: SplitMode, factor: u16) -> bool {
         // The render ceiling: a split multiplies the IR it renders.
         if self.ops.len().0.saturating_mul(u32::from(factor)) > crate::kernel::MAX_OPS {
@@ -1153,6 +1153,11 @@ impl Kernel {
             }
             op_id = self.next_op(op_id);
         }
+        // A config this constructor can spell but the split itself would refuse
+        // is not a config: an applied optimization never fails, so the refusal
+        // belongs at enumeration. `can_split` mirrors every refusal in
+        // `split`, so what is left is exactly what applies.
+        configs.retain(|&(axis_id, mode, factor)| self.can_split(axis_id, mode, factor));
         Box::new(OptSplit { configs })
     }
 }

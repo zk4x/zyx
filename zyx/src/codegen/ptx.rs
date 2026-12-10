@@ -872,13 +872,12 @@ impl Kernel {
                             for i in 0..len {
                                 let dst = reg + i as u16;
                                 let src = base + at + i as u16;
-                                // A predicate register moves as `mov.pred`:
-                                // `mov.b8` is not an instruction ptxas takes.
-                                if dtype == DType::Bool {
-                                    _ = writeln!(comp.body, "{}mov.pred %r{dst}, %r{src};", comp.indent);
-                                } else {
-                                    _ = writeln!(comp.body, "{}mov.b{} %r{dst}, %r{src};", comp.indent, dtype.bit_size());
-                                }
+                                // A register moves as the type it was *declared*
+                                // with (`reg_ptx`): `mov.b32` between `.f32`
+                                // registers is an argument mismatch ptxas
+                                // refuses, and `mov.b8` is not an instruction at
+                                // all (a predicate moves as `mov.pred`).
+                                _ = writeln!(comp.body, "{}mov.{} %r{dst}, %r{src};", comp.indent, dtype.reg_ptx());
                             }
                         }
                     }
@@ -1624,7 +1623,7 @@ impl Kernel {
                 }
                 // A kept lane is the vector width: the access covers its
                 // lanes, so the address is the lane-0 base and the value's
-                // shape (from `Op::Unroll` in the cone) is the access width.
+                // shape (from `Op::Unroll` in the operand chain) is the access width.
                 Op::Unroll { .. } => {
                     // A lane marker read by every access of the vector: its
                     // value is always zero and it is never released, so it

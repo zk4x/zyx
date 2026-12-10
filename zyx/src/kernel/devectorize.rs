@@ -77,8 +77,24 @@ impl Kernel {
         // consume the later lanes too, so a decision taken before them would
         // miss the clones. The lane ids themselves are stable — the unfolding
         // never inserts an `Unroll`, and only a lane's own round removes it.
-        let lanes: Vec<OpId> =
+        let mut lanes: Vec<OpId> =
             self.iter_unordered().filter_map(|(id, op)| matches!(op, Op::Unroll { .. }).then_some(id)).collect();
+        // A register storage is a run of slots, and a store whose index is the
+        // lane's own run writes one value element per slot. Unfolding that lane
+        // hands each clone one slot, so its value is the lane's element: the
+        // run must name a scalar of the value, which it does only once the
+        // lanes the same store addresses by a stride are gone — those lanes
+        // are the value's leading dimensions. So they unfold first, and the
+        // lane the store addresses one element per lane unfolds last.
+        let run_lane = |lane: OpId| {
+            self.iter_unordered().any(|(_, op)| match op {
+                Op::Store { dst, dst_idx, .. } => {
+                    matches!(self.at(*dst), Op::Storage { scope: MemScope::Register, .. }) && self.unit_lane_term(*dst_idx, lane)
+                }
+                _ => false,
+            })
+        };
+        lanes.sort_by_key(|&lane| run_lane(lane));
         for lane in lanes {
             self.check_op_limit()?;
             let dup = self.lane_expansion(lane);
@@ -87,6 +103,12 @@ impl Kernel {
             }
             self.devectorize_unroll_one(lane, &dup);
         }
+        // The check above runs *before* each expansion, so the last one can
+        // still land past the ceiling. The folding below is superlinear and
+        // its `verify` treats an oversized kernel as a hard invariant, so the
+        // overshoot is reported here as the candidate's own property — the
+        // search rejects it — instead of panicking there.
+        self.check_op_limit()?;
         self.constant_folding();
         self.forward_register_stores();
         self.common_subexpression_elimination();
@@ -202,10 +224,10 @@ impl Kernel {
                         op_id = next;
                         continue;
                     };
-                    // Each element is forwarded to the value that stored it: a
-                    // fragment can span two staging results, so the elements are
-                    // gathered one by one and only the single-value case uses the
-                    // stored value directly.
+                    // One value behind every element of the run is a rename.
+                    // A run that spans several values is not: the load stays a
+                    // vector read of the storage, which the device renders as
+                    // the vector it is (a load vectorizes exactly like a store).
                     let mut from: Vec<(OpId, usize)> = Vec::with_capacity(len as usize);
                     for k in 0..len {
                         match origin.get(&(src, base + k)) {
@@ -224,20 +246,30 @@ impl Kernel {
                     let contiguous = from.iter().enumerate().all(|(k, &(v, off))| v == first && off == start + k);
                     let scalar = self.shape(first).iter().product::<i64>() == 1 && from.iter().all(|&(v, _)| v == first);
                     let whole = contiguous && start == 0 && self.shape(first).iter().product::<i64>() == len;
+                    // A load is vectorizable exactly as a store is: the run is
+                    // contiguous and the device reads it as one vector. Only a
+                    // load that names one value (the whole run, a broadcast
+                    // scalar, or a single slot) is a rename; a run that spans
+                    // several values stays a load, which the register storage
+                    // renders as the vector it is.
                     let replacement = if whole || scalar {
                         // A broadcast scalar names every slot it was stored in;
                         // an `Index` would need a vector to index.
-                        first
+                        Some(first)
                     } else if len == 1 {
-                        self.insert_before(op_id, Op::Index { vec: first, idx: start })
+                        // A value that is one element already is not indexed:
+                        // it is the element.
+                        Some(if start == 0 && self.value_elements(first) == Dim::from(1) {
+                            first
+                        } else {
+                            self.insert_before(op_id, Op::Index { vec: first, idx: start })
+                        })
                     } else {
-                        let mut ops = Vec::with_capacity(from.len());
-                        for &(v, off) in &from {
-                            ops.push(self.insert_before(op_id, Op::Index { vec: v, idx: off }));
-                        }
-                        self.insert_before(op_id, Op::Stack { ops: ops.into() })
+                        None
                     };
-                    self.remap(op_id, replacement);
+                    if let Some(replacement) = replacement {
+                        self.remap(op_id, replacement);
+                    }
                 }
                 _ => {}
             }
@@ -264,7 +296,7 @@ impl Kernel {
         };
 
         // The reduce spaces: every unroll node mentioned by the axis
-        // expression, axis-ascending. The axis cone may only compose
+        // expression, axis-ascending. The axis expression may only compose
         // unroll nodes with binary arithmetic and constants (e.g.
         // `unroll(axis0) * 4 + unroll(axis1)`); anything else is not a
         // lane space this pass reduces.
@@ -363,6 +395,62 @@ impl Kernel {
             debug_assert_eq!(space.len(), 1, "devectorize: an unroll round splits one node");
         }
 
+        // The stores that write one value element per slot of a register
+        // storage this round: the lane is the index's innermost unit-stride
+        // term, the value is exactly as wide as the lane's run, and the value
+        // carries no lane of its own (its address names no other `Unroll`), so
+        // the element at each slot is the lane's own ordinal. Unfolding hands
+        // each clone one slot, and its value is that one element — never the
+        // whole fragment the lane selects from. A broadcast value or an access
+        // that is not a run keeps the value whole (its own lanes carry it).
+        let sliced: Set<OpId> = if unroll.is_some() {
+            let lane = space[0].0;
+            let width: Dim = Dim::from(i64::try_from(total).expect("devectorize: lane count exceeds Dim"));
+            let mut sliced = Set::default();
+            if width > Dim::from(1) {
+                for (id, op) in self.iter_unordered() {
+                    let Op::Store { dst, dst_idx, src } = op else {
+                        continue;
+                    };
+                    if !matches!(self.at(*dst), Op::Storage { scope: MemScope::Register, .. })
+                        || !self.unit_lane_term(*dst_idx, lane)
+                        || self.value_elements(*src) != width
+                    {
+                        continue;
+                    }
+                    let addr = match self.at(*src) {
+                        Op::PTX(p) => match p.as_ref() {
+                            PTXOp::VLdMatrix { addr, .. } | PTXOp::LdMatrix { addr, .. } => Some(*addr),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let rank_one = addr.is_some_and(|addr| {
+                        let mut stack = vec![addr];
+                        let mut seen = Set::default();
+                        while let Some(x) = stack.pop() {
+                            if !seen.insert(x) {
+                                continue;
+                            }
+                            match self.at(x) {
+                                // Any lane in the address is a dimension of the
+                                // value in front of its words.
+                                Op::Unroll { .. } => return false,
+                                _ => stack.extend(self.at(x).parameters().filter(|p| !p.is_null())),
+                            }
+                        }
+                        true
+                    });
+                    if rank_one {
+                        sliced.insert(id);
+                    }
+                }
+            }
+            sliced
+        } else {
+            Set::default()
+        };
+
         // The per-op clones for lanes `1..total` (lane 0 rewrites the original).
         let mut remaps: Map<OpId, Vec<OpId>> = Map::default();
         // Lane extracts replaced by the lane's own copy.
@@ -386,7 +474,7 @@ impl Kernel {
         while !walk_id.is_null() {
             let next = self.next_op(walk_id);
             if walk_id == reduce_id {
-                // Another reduce in the cone expands on its own round.
+                // Another reduce in the chain expands on its own round.
                 walk_id = next;
                 continue;
             }
@@ -429,7 +517,7 @@ impl Kernel {
                         .parameters()
                         .any(|p| space.iter().any(|&(node, _)| node == p) || remaps.contains_key(&p));
                     if lane_cond {
-                        todo!("devectorize: reduce cone containing another reduce {walk_id}");
+                        todo!("devectorize: reduce chain containing another reduce {walk_id}");
                     }
                 }
                 ref op => {
@@ -511,6 +599,10 @@ impl Kernel {
                         walk_id = next;
                         continue;
                     }
+                    // A store in `sliced` writes one value element per slot of
+                    // a register storage this round; its clone's value is that
+                    // element.
+                    let run = sliced.contains(&walk_id);
                     let mut ids = Vec::with_capacity(total as usize - 1);
                     let mut at_id = walk_id;
                     for flat in 1..total {
@@ -523,6 +615,14 @@ impl Kernel {
                                 *param = remap[flat as usize - 1];
                             }
                         }
+                        if run {
+                            let Op::Store { src, .. } = &mut lane_op else {
+                                unreachable!("devectorize: the run is a store")
+                            };
+                            let elem = self.insert_after(at_id, Op::Index { vec: *src, idx: flat as usize });
+                            *src = elem;
+                            at_id = elem;
+                        }
                         at_id = self.insert_after(at_id, lane_op);
                         ids.push(at_id);
                     }
@@ -533,6 +633,16 @@ impl Kernel {
                         } else if let Some(&target) = aliases.get(param) {
                             *param = target;
                         }
+                    }
+                    if run {
+                        let Op::Store { src, .. } = self.ops[walk_id].op else {
+                            unreachable!("devectorize: the run is a store")
+                        };
+                        let elem = self.insert_before(walk_id, Op::Index { vec: src, idx: 0 });
+                        let Op::Store { src, .. } = &mut self.ops[walk_id].op else {
+                            unreachable!("devectorize: the run is a store")
+                        };
+                        *src = elem;
                     }
                     // Store which remaps will be used in the future.
                     remaps.insert(walk_id, ids);

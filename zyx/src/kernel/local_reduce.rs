@@ -489,7 +489,7 @@ impl Kernel {
             return None;
         };
         let _ = w_scale;
-        // The row index: the weight code word's index cone names a group range.
+        // The row index: the weight code word's index expression names a group range.
         let Op::Load { src_idx, .. } = self.ops[w_code].op else {
             return None;
         };

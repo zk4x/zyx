@@ -188,15 +188,15 @@ impl Kernel {
             let mut phase = Phase::GlobalRo;
             // A tiled device keeps its params' shapes past linearize, and a
             // shape is an operand of its param: it must be declared before it,
-            // which puts the shape cone ahead of the params. That prefix is
-            // metadata, not kernel preamble, so it does not close the RO-param
-            // phase.
-            let mut shape_cone: Set<OpId> = Set::default();
+            // which puts the shape's dependencies ahead of the params. That
+            // prefix is metadata, not kernel preamble, so it does not close
+            // the RO-param phase.
+            let mut shape_deps: Set<OpId> = Set::default();
             for (_op_id, node) in self.iter_unordered() {
                 if let Op::Param { shape, .. } = node {
                     let mut stack = vec![*shape];
                     while let Some(id) = stack.pop() {
-                        if id.is_null() || !shape_cone.insert(id) {
+                        if id.is_null() || !shape_deps.insert(id) {
                             continue;
                         }
                         stack.extend(self.ops[id].op.parameters());
@@ -206,8 +206,9 @@ impl Kernel {
             let mut scan = self.head;
             while !scan.is_null() {
                 // A pure scalar constant is not a buffer argument: it may sit
-                // in front of the params (the shape cone is one such prefix).
-                if shape_cone.contains(&scan) || matches!(self.at(scan), Op::Const(_)) {
+                // in front of the params (a shape's dependencies are one such
+                // prefix).
+                if shape_deps.contains(&scan) || matches!(self.at(scan), Op::Const(_)) {
                     scan = self.next_op(scan);
                     continue;
                 }
@@ -324,8 +325,8 @@ impl Kernel {
                             // lanes are a subset of the access lanes is a
                             // broadcast (one value written to every lane
                             // address sharing its lanes): every unroll
-                            // node in the src cone must appear in the
-                            // index cone, and (both dim lists sorted
+                            // node in the source's dependency set must appear
+                            // in the index's, and (both dim lists sorted
                             // ascending by axis) the src dims must form a
                             // subsequence of the access dims.
                             let src_shape = shapes[&x].1.clone();
@@ -646,8 +647,8 @@ impl Kernel {
                         // ordered after the param, which is the first thing in
                         // the kernel by the argument-order rule above. It is
                         // not a value the kernel computes, so it is exempt
-                        // from the declared-before-use check; its own cone is
-                        // still checked in its own order.
+                        // from the declared-before-use check; its own
+                        // dependencies are still checked in their own order.
                         debug_assert!(self.ops.contains_id(shape), "param {op_id} names a deleted shape {shape}");
                     }
                 }

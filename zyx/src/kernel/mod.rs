@@ -1407,8 +1407,8 @@ impl Kernel {
     /// op order (a `Variable` load has no buffer and is skipped on both
     /// sides). Two `Global` params merge when their dtype and key agree.
     /// `Variable` and `GlobalMut` params are never touched. Whatever only the
-    /// removed params referenced (their shape cone) is dropped in the same
-    /// sweep.
+    /// removed params referenced (their shape's dependencies) is dropped in the
+    /// same sweep.
     ///
     /// Returns the removed shards, for the caller to release.
     pub(crate) fn dedup_params<T: Copy, K: Eq>(&mut self, loads: &mut Vec<T>, load_keys: &[K]) -> Vec<T> {
@@ -1473,8 +1473,8 @@ impl Kernel {
         for &op in &removed {
             self.remove_op(op);
         }
-        // Whatever only the removed params referenced (their shape cone) is
-        // unreachable from any root now.
+        // Whatever only the removed params referenced (their shape's
+        // dependencies) is unreachable from any root now.
         self.dead_code_elimination();
 
         let mut dropped: Vec<T> = Vec::new();
@@ -1877,8 +1877,8 @@ impl Kernel {
                         // unroll nodes the axis expression names; dim/axis
                         // attribution rides the axes map. A legacy
                         // pre-linearize reduce (its axis is the loop being
-                        // collapsed, no unroll nodes in the cone) keeps the
-                        // old trailing-dim semantics: it drops the last
+                        // collapsed, no unroll nodes in the expression) keeps
+                        // the old trailing-dim semantics: it drops the last
                         // value dim.
                         let mut reduce_axes: Vec<u32> = Vec::new();
                         let mut axis_stack = vec![reduce_axis];

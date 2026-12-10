@@ -10,7 +10,7 @@
 //!
 //! Row-stationary reuse (v2): each A tile is pushed once per (mt, kt)
 //! and shared across the whole output row (`NT_PER_CORE` matmuls, one
-//! live acc cone each) instead of re-streamed per output tile.
+//! live accumulator chain each) instead of re-streamed per output tile.
 //!
 //! Inputs are uniform rand in a small range; correctness is checked against
 //! a reference matmul on CUDA (C when CUDA is absent). The best of

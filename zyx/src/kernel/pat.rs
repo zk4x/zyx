@@ -353,8 +353,8 @@ pub enum Pat {
         /// Pattern for the stored value.
         x: Box<Pat>,
     },
-    /// Reduce over a `bop` spine of vector lanes. Matches when the cone is a
-    /// chain of `bop` links (either operand order per link, `bop` being
+    /// Reduce over a `bop` spine of vector lanes. Matches when the expression
+    /// is a chain of `bop` links (either operand order per link, `bop` being
     /// commutative) whose leaves are all `leaf`-matched lanes of ONE
     /// vector covering lanes `0..n` exactly, with `n` in `widths`.
     /// Self-validating: a match IS the whole reduction, no follow-up
@@ -1226,13 +1226,13 @@ impl Kernel {
         }
         out
     }
-    /// Match the IR cone above `root` against `pat`. Takes anything borrowing
+    /// Match the IR above `root` against `pat`. Takes anything borrowing
     /// a pattern: a fresh owned temporary (`match_pat(id, Pat::bind("x") / n)`)
     /// or a shared reference to a reused pattern (`match_pat(id, &pat)`).
     ///
     /// Returns the bound subexpression ids on success. A repeated [`Pat::Bind`]
     /// name asserts `OpId` equality; commutative [`BOp`]s try both operand
-    /// orders with full binding backtracking. Only the cone *above* `root`
+    /// orders with full binding backtracking. Only the IR *above* `root`
     /// (definitions, never uses) is inspected — use-counts, shapes and
     /// bounds stay in the calling pass.
     ///
