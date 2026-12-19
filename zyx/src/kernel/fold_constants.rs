@@ -764,8 +764,7 @@ impl Kernel {
             // raw byte ops read or write memory exactly like `Store`/`Copy`:
             // `Op::is_effect` is the single classification. A plain `Op::Load`
             // is excluded here because the arm below pools it.
-            let is_effect =
-                !matches!(self.ops[op_id].op, Op::Load { .. }) && self.ops[op_id].op.is_effect();
+            let is_effect = !matches!(self.ops[op_id].op, Op::Load { .. }) && self.ops[op_id].op.is_effect();
             match &mut self.ops[op_id].op {
                 Op::Storage { .. } => {} // storage ops can not be deduplicated
                 _ if is_sync => {

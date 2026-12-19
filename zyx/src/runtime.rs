@@ -1198,7 +1198,8 @@ impl Runtime {
             kernel: Kernel::new(dev),
         });
         let shape = self.replay_expr(kernel_id, shape_id);
-        let op_id = self.kernels[kernel_id].kernel.push_back(Op::Param { dtype, kind: ParamKind::Global, shape, id: x.0 + 1, bounds: 0 });
+        let op_id =
+            self.kernels[kernel_id].kernel.push_back(Op::Param { dtype, kind: ParamKind::Global, shape, id: x.0 + 1, bounds: 0 });
         self.kernels[kernel_id].loads.push(x);
         self.retain(x);
         (kernel_id, op_id)

@@ -464,11 +464,48 @@ impl Kernel {
                                 && mask > 0
                                 && mask & (mask + 1) == 0
                             {
-                                if bounds.get(&x).is_some_and(|&(lo, hi)| lo >= 0 && hi <= mask) {
+                                let pow = mask + 1;
+                                // Combine nested constant masks: `(t & c1) & c2`
+                                // keeps only the bits both masks keep.
+                                if let Op::Binary { x: inner_x, y: inner_y, bop: BOp::BitAnd } = *self.at(x) {
+                                    let inner_const = match (
+                                        self.resolve_const(inner_x).and_then(Constant::as_dim),
+                                        self.resolve_const(inner_y).and_then(Constant::as_dim),
+                                    ) {
+                                        (Some(c1), _) => Some((inner_y, c1)),
+                                        (_, Some(c1)) => Some((inner_x, c1)),
+                                        _ => None,
+                                    };
+                                    if let Some((inner_term, c1)) = inner_const
+                                        && self.dtype(op_id).is_int()
+                                    {
+                                        let combined = c1 & mask;
+                                        // A zero mask stays in place: fold_loops matches
+                                        // masked arange guards structurally before it can fold
+                                        // a direct `loop >= c` comparison.
+                                        if combined != 0 {
+                                            if combined == c1 {
+                                                record(&mut remaps, op_id, x);
+                                            } else if combined == mask {
+                                                self.ops[op_id].op = Op::Binary { x: inner_term, y, bop: BOp::BitAnd };
+                                                rewrites += 1;
+                                            } else {
+                                                let dtype = self.dtype(y);
+                                                let c = self.insert_before(
+                                                    op_id,
+                                                    Op::Const(Constant::from_le_bytes(&combined.to_le_bytes(), dtype)),
+                                                );
+                                                self.ops[op_id].op = Op::Binary { x: inner_term, y: c, bop: BOp::BitAnd };
+                                                rewrites += 1;
+                                            }
+                                            rewritten = true;
+                                        }
+                                    }
+                                }
+                                if !rewritten && bounds.get(&x).is_some_and(|&(lo, hi)| lo >= 0 && hi <= mask) {
                                     record(&mut remaps, op_id, x);
                                     rewritten = true;
                                 }
-                                let pow = mask + 1;
                                 let multiple = |k: &Self, o: OpId| {
                                     match *k.at(o) {
                                     Op::Const(c) => c.as_dim().is_some_and(|v| v.rem_euclid(pow) == 0),
@@ -495,18 +532,21 @@ impl Kernel {
                                 if !rewritten {
                                     let mut terms = Vec::new();
                                     let mut konst = 0i64;
-                                    if flatten_add(self, x, &mut terms, &mut konst)
-                                        && konst != 0
-                                        && !terms.is_empty()
-                                        && konst.rem_euclid(mask + 1) == 0
-                                    {
-                                        let mut sum = terms[0];
-                                        for &term in &terms[1..] {
-                                            sum = self.insert_before(op_id, Op::Binary { x: sum, y: term, bop: BOp::Add });
+                                    if flatten_add(self, x, &mut terms, &mut konst) && !terms.is_empty() {
+                                        let before = terms.len();
+                                        let kept: Vec<OpId> = terms.iter().copied().filter(|&t| !multiple(self, t)).collect();
+                                        let rk = konst.rem_euclid(pow);
+                                        let dropped_const = konst != 0 && rk == 0;
+                                        let dropped_term = kept.len() != before;
+                                        if !kept.is_empty() && (dropped_term || dropped_const) && (konst == 0 || dropped_const) {
+                                            let mut sum = kept[0];
+                                            for &term in &kept[1..] {
+                                                sum = self.insert_before(op_id, Op::Binary { x: sum, y: term, bop: BOp::Add });
+                                            }
+                                            self.ops[op_id].op = Op::Binary { x: sum, y, bop: BOp::BitAnd };
+                                            rewritten = true;
+                                            rewrites += 1;
                                         }
-                                        self.ops[op_id].op = Op::Binary { x: sum, y, bop: BOp::BitAnd };
-                                        rewritten = true;
-                                        rewrites += 1;
                                     }
                                 }
                             }
@@ -670,6 +710,17 @@ impl Kernel {
                             {
                                 record(&mut remaps, op_id, x);
                             }
+                        } else {
+                            self.fold_binary_const(op_id, bounds);
+                        }
+                    }
+                    BOp::Sub => {
+                        if self.dtype(op_id).is_int()
+                            && let Op::Binary { x: add_x, y: add_y, bop: BOp::Add } = *self.at(x)
+                            && (y == add_x || y == add_y)
+                        {
+                            let replacement = if y == add_x { add_y } else { add_x };
+                            record(&mut remaps, op_id, replacement);
                         } else {
                             self.fold_binary_const(op_id, bounds);
                         }
@@ -934,6 +985,23 @@ impl Kernel {
                                 record(&mut remaps, op_id, c);
                             }
                         }
+                    } else if {
+                        let zero_bits =
+                            |k: &Self, o: OpId| matches!(k.at(o), Op::Const(c) if c.to_le_bytes().iter().all(|&b| b == 0));
+                        zero_bits(self, if_false)
+                            && match *self.at(if_true) {
+                                Op::Unary { x: inner_x, uop: UOp::Trunc | UOp::Floor } => {
+                                    matches!(*self.at(inner_x), Op::Select { cond: c2, if_false: f2, .. }
+                                        if c2 == cond && f2 == if_false && zero_bits(self, f2))
+                                }
+                                Op::Cast { x: inner_x, .. } | Op::Bitcast { x: inner_x, .. } => {
+                                    matches!(*self.at(inner_x), Op::Select { cond: c2, if_false: f2, .. }
+                                        if c2 == cond && zero_bits(self, f2))
+                                }
+                                _ => false,
+                            }
+                    } {
+                        record(&mut remaps, op_id, if_true);
                     } else if let Op::Select { cond: c2, if_true: t2, .. } = self.at(if_true)
                         && *c2 == cond
                     {
@@ -1358,9 +1426,35 @@ impl Kernel {
                     // operand becomes the root for its residue digit.
                     (slices, constant)
                 }
+                Op::Binary { x, y, bop: BOp::BitAnd } if is_const(k, x) || is_const(k, y) => {
+                    let (term, cy) = if is_const(k, y) { (x, y) } else { (y, x) };
+                    let Some(mask) = const_u64(k, cy) else {
+                        return (vec![], Some(op_id));
+                    };
+                    if mask <= 0 {
+                        return (vec![], Some(op_id));
+                    }
+                    let Some(c) = mask.checked_add(1) else {
+                        return (vec![], Some(op_id));
+                    };
+                    // A low-bit mask `x & (2^k - 1)` is the residue modulo `2^k`.
+                    if mask & c != 0 {
+                        return (vec![], Some(op_id));
+                    }
+                    let (slices, constant) = collect_slices_inner(k, term);
+                    let carries_const = matches!(constant, Some(cc) if !is_zero_const(k, cc));
+                    if carries_const || slices.is_empty() {
+                        return (vec![root_slice(term, 1, c)], None);
+                    }
+                    let mut slices = slices;
+                    for s in &mut slices {
+                        s.width = s.width.min(c);
+                    }
+                    (slices, constant)
+                }
                 _ => {
                     if matches!(k.at(op_id), Op::Loop { .. }) {
-                        (vec![Slice { root: op_id, lo: 0, width: Dim::MAX, shift: 0 }], None)
+                        (vec![root_slice(op_id, 1, Dim::MAX)], None)
                     } else {
                         // Not a loop root — treat entire expression as constant
                         (vec![], Some(op_id))

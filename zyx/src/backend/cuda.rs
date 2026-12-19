@@ -1490,7 +1490,8 @@ fn initialize_backend() -> Result<(Vec<Mutex<CUDAMemoryPool>>, Vec<Mutex<CUDADev
         else {
             continue;
         };
-        let name: Box<str> = unsafe { std::ffi::CStr::from_ptr(device_name.as_ptr()) }.to_string_lossy().into_owned().into_boxed_str();
+        let name: Box<str> =
+            unsafe { std::ffi::CStr::from_ptr(device_name.as_ptr()) }.to_string_lossy().into_owned().into_boxed_str();
         if debug_dev {
             println!("[cuda] {name:?}, compute: {major}.{minor}");
         }

@@ -414,8 +414,14 @@ impl Quant {
             if !scale_ops.iter().any(|(id, _)| *id == s) {
                 continue;
             }
-            let scale =
-                Chain { value: s, root: chain.root, ops: scale_ops, mn: chain.mn, k_leaf: chain.k_leaf, k_extent: chain.k_extent };
+            let scale = Chain {
+                value: s,
+                root: chain.root,
+                ops: scale_ops,
+                mn: chain.mn,
+                k_leaf: chain.k_leaf,
+                k_extent: chain.k_extent,
+            };
             return Some(Quant { code, scale });
         }
         None
@@ -974,12 +980,16 @@ impl Optimization for Tensorize {
                 let b_k = k.mul(k_base, r.b_k);
                 let b_base = k.mad(n_base, r.b_n, b_k);
                 let (asl, av) = match &r.a_chain {
-                    Some(chain) => coop_fill_chain(k, OpId::NULL, lane, chain, a_base, r.a_m, r.a_k, fm, fk, threads, plan.swizzle),
+                    Some(chain) => {
+                        coop_fill_chain(k, OpId::NULL, lane, chain, a_base, r.a_m, r.a_k, fm, fk, threads, plan.swizzle)
+                    }
                     None => coop_fill_load(k, OpId::NULL, lane, r.a_src, a_base, r.a_m, r.a_k, fm, fk, threads, plan.swizzle),
                 };
                 coop_fill_store(k, OpId::NULL, a_tile, OpId::NULL, asl, av);
                 let (bsl, bv) = match &r.b_chain {
-                    Some(chain) => coop_fill_chain(k, OpId::NULL, lane, chain, b_base, r.b_n, r.b_k, fn_, fk, threads, plan.swizzle),
+                    Some(chain) => {
+                        coop_fill_chain(k, OpId::NULL, lane, chain, b_base, r.b_n, r.b_k, fn_, fk, threads, plan.swizzle)
+                    }
                     None => coop_fill_load(k, OpId::NULL, lane, r.b_src, b_base, r.b_n, r.b_k, fn_, fk, threads, plan.swizzle),
                 };
                 coop_fill_store(k, OpId::NULL, b_tile, OpId::NULL, bsl, bv);
@@ -2024,8 +2034,8 @@ fn fragment_width_fits(v: &MMAVariant, shape: &TileShape) -> bool {
     // One step always; the pair (the emitter's `fk * 2` window) only exists
     // when the K step count is even and greater than one.
     let single = words(fm, fk) == a_words && words(fn_, fk) == b_words;
-    let paired = shape.kt < Dim::from(2)
-        || (words(fm, fk * Dim::from(2)) == a_words * 2 && words(fn_, fk * Dim::from(2)) == b_words * 2);
+    let paired =
+        shape.kt < Dim::from(2) || (words(fm, fk * Dim::from(2)) == a_words * 2 && words(fn_, fk * Dim::from(2)) == b_words * 2);
     single && paired
 }
 
@@ -2790,9 +2800,19 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
                 let sb = a_slot;
                 sync(kernel);
                 let (asl, av) = match &t.a_chain {
-                    Some(chain) => {
-                        coop_fill_chain(kernel, t.update, fill_lane, chain, a_base, t.a_m, t.a_k, fm, chunk, fill_threads, swizzle)
-                    }
+                    Some(chain) => coop_fill_chain(
+                        kernel,
+                        t.update,
+                        fill_lane,
+                        chain,
+                        a_base,
+                        t.a_m,
+                        t.a_k,
+                        fm,
+                        chunk,
+                        fill_threads,
+                        swizzle,
+                    ),
                     None => coop_fill_load(
                         kernel,
                         t.update,
@@ -2854,9 +2874,19 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
                 let sb = b_slot;
                 sync(kernel);
                 let (bsl, bv) = match &t.b_chain {
-                    Some(chain) => {
-                        coop_fill_chain(kernel, t.update, fill_lane, chain, b_base, t.b_n, t.b_k, fn_, chunk, fill_threads, swizzle)
-                    }
+                    Some(chain) => coop_fill_chain(
+                        kernel,
+                        t.update,
+                        fill_lane,
+                        chain,
+                        b_base,
+                        t.b_n,
+                        t.b_k,
+                        fn_,
+                        chunk,
+                        fill_threads,
+                        swizzle,
+                    ),
                     None => coop_fill_load(
                         kernel,
                         t.update,
@@ -2994,9 +3024,19 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
                 let a0 = base_expr(kernel, t.loop_id, &a_rest, t.a_offset, 0);
                 let b0 = base_expr(kernel, t.loop_id, &b_rest, t.b_offset, 0);
                 let (asl, av) = match &t.a_chain {
-                    Some(chain) => {
-                        coop_fill_chain(kernel, t.loop_id, fill_lane, chain, a0, t.a_m, t.a_k, a_rows, win_k, fill_threads, swizzle)
-                    }
+                    Some(chain) => coop_fill_chain(
+                        kernel,
+                        t.loop_id,
+                        fill_lane,
+                        chain,
+                        a0,
+                        t.a_m,
+                        t.a_k,
+                        a_rows,
+                        win_k,
+                        fill_threads,
+                        swizzle,
+                    ),
                     None => coop_fill_load(
                         kernel,
                         t.loop_id,
@@ -3013,9 +3053,19 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
                 };
                 coop_fill_store(kernel, t.loop_id, ab_buf, OpId::NULL, asl, av);
                 let (bsl, bv) = match &t.b_chain {
-                    Some(chain) => {
-                        coop_fill_chain(kernel, t.loop_id, fill_lane, chain, b0, t.b_n, t.b_k, b_rows, win_k, fill_threads, swizzle)
-                    }
+                    Some(chain) => coop_fill_chain(
+                        kernel,
+                        t.loop_id,
+                        fill_lane,
+                        chain,
+                        b0,
+                        t.b_n,
+                        t.b_k,
+                        b_rows,
+                        win_k,
+                        fill_threads,
+                        swizzle,
+                    ),
                     None => coop_fill_load(
                         kernel,
                         t.loop_id,

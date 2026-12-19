@@ -1097,13 +1097,11 @@ fn full_v_projection_cache_assign() -> Result<(), ZyxError> {
     k.kernel_prologue_passes();
     k.default_epilogue();
     k.default_epilogue();
+    k.default_epilogue();
+    k.default_epilogue();
     k.debug();
     let recipe = k.opt_tensorize();
-    assert!(
-        recipe.nconfigs() > 1,
-        "the tensorization space must contain more than one config: {} configs",
-        recipe.nconfigs()
-    );
+    assert!(recipe.nconfigs() > 1, "the tensorization space must contain more than one config: {} configs", recipe.nconfigs());
     recipe.apply(&mut k, 0);
     k.default_epilogue();
     k.verify();
@@ -1112,11 +1110,10 @@ fn full_v_projection_cache_assign() -> Result<(), ZyxError> {
     let (_winner, nanos) = BeamSearch::new().run([k], &all, &[], |_| {}, |_| 0)?;
     let compiled = values.compile()?;
     let out = compiled
-        .forward(&[&w, &act, &d_tensor, &pos, &real_t, &pos, &pos, &real_t], vec![[
-            Tensor::from(CACHE),
-            Tensor::from(N_KV),
-            Tensor::from(HEAD_DIM),
-        ]])?
+        .forward(
+            &[&w, &act, &d_tensor, &pos, &real_t, &pos, &pos, &real_t],
+            vec![[Tensor::from(CACHE), Tensor::from(N_KV), Tensor::from(HEAD_DIM)]],
+        )?
         .pop()
         .unwrap();
     let got: Vec<f32> = out.cast(DType::F32).try_into()?;
@@ -1148,10 +1145,7 @@ fn full_v_projection_cache_assign() -> Result<(), ZyxError> {
         }
         let want = round16(acc);
         let g = got[row + r];
-        assert!(
-            (g - want).abs() <= 5e-2 + 1e-2 * want.abs(),
-            "cache_v[{CACHE_POS},{r}]: zyx {g} != {want}"
-        );
+        assert!((g - want).abs() <= 5e-2 + 1e-2 * want.abs(), "cache_v[{CACHE_POS},{r}]: zyx {g} != {want}");
     }
     Ok(())
 }

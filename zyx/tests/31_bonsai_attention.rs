@@ -125,11 +125,7 @@ fn scores(q: &Tensor, k: &Tensor) -> Result<Tensor, ZyxError> {
 /// The GQA repeat `[kv, cache, hd] -> [heads, cache, hd]`, cache length
 /// symbolic so one kernel serves every position.
 fn repeat_kv(x: &Tensor, cache_len: &Tensor) -> Result<Tensor, ZyxError> {
-    x.unsqueeze(1)?.expand([-1i64, REP, -1, -1])?.reshape([
-        Tensor::from(N_HEAD),
-        cache_len.clone(),
-        Tensor::from(HEAD_DIM),
-    ])
+    x.unsqueeze(1)?.expand([-1i64, REP, -1, -1])?.reshape([Tensor::from(N_HEAD), cache_len.clone(), Tensor::from(HEAD_DIM)])
 }
 
 #[test]

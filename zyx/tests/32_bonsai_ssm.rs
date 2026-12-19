@@ -161,7 +161,9 @@ fn ssm_core_decode_zoo() -> Result<(), ZyxError> {
     let norm = Tensor::from_vec(norm_vals, [SSM_STATE])?;
     let pos = Tensor::variable(1i64);
 
-    let tape = Tape::new([&qkv, &history, &conv_w, &beta, &alpha, &ssm_dt, &ssm_a, &valid, &z, &state, &norm, &pos])?;
+    let tape = Tape::new([
+        &qkv, &history, &conv_w, &beta, &alpha, &ssm_dt, &ssm_a, &valid, &z, &state, &norm, &pos,
+    ])?;
 
     let (q, k, v, g, b, conv_state) = conv_and_gates(&qkv, &conv_w, &history, &beta, &alpha, &ssm_dt, &ssm_a, &valid, 1)?;
     let q = q.squeeze([0]);
@@ -217,7 +219,9 @@ fn ssm_core_prefill_zoo() -> Result<(), ZyxError> {
     let norm = Tensor::from_vec(norm_vals, [SSM_STATE])?;
     let pos = Tensor::variable(1i64);
 
-    let tape = Tape::new([&qkv, &history, &conv_w, &beta, &alpha, &ssm_dt, &ssm_a, &valid, &z, &state, &norm, &pos])?;
+    let tape = Tape::new([
+        &qkv, &history, &conv_w, &beta, &alpha, &ssm_dt, &ssm_a, &valid, &z, &state, &norm, &pos,
+    ])?;
 
     let (q, k, v, g, b, conv_state) = conv_and_gates(&qkv, &conv_w, &history, &beta, &alpha, &ssm_dt, &ssm_a, &valid, SEQ)?;
     println!("ssm_core_prefill: conv + delta_chunked + norm at seq {SEQ}");
@@ -351,10 +355,7 @@ fn delta_chunked(
 
     let a = k_b.matmul(&k.transpose(2, 3)?)? * &decay * &strict;
     let n = -a;
-    let identity = Tensor::eye(CHUNK, DType::F32)
-        .unsqueeze(0)?
-        .unsqueeze(0)?
-        .expand([h, chunks, CHUNK, CHUNK])?;
+    let identity = Tensor::eye(CHUNK, DType::F32).unsqueeze(0)?.unsqueeze(0)?.expand([h, chunks, CHUNK, CHUNK])?;
     let mut m = identity;
     let mut npow = n.clone();
     for _ in 0..6 {
@@ -860,20 +861,19 @@ fn delta_step_fast() -> Result<(), ZyxError> {
     let core_buf = Tensor::zeros([V_HEADS, SSM_STATE], DType::F32).to(dev)?;
     let state_buf = Tensor::zeros([V_HEADS * SSM_STATE, SSM_STATE], DType::F32).to(dev)?;
 
-    for (name, make) in [("one-read-split", fast_delta_shared as fn(Dev) -> Kernel), ("two-pass", fast_delta as fn(Dev) -> Kernel)] {
+    for (name, make) in [
+        ("one-read-split", fast_delta_shared as fn(Dev) -> Kernel),
+        ("two-pass", fast_delta as fn(Dev) -> Kernel),
+    ] {
         let compiled = make(dev).compile()?;
-        let out = compiled.forward(
-            &[state, q, kk, v, g, b],
-            vec![vec![V_HEADS, SSM_STATE], vec![V_HEADS * SSM_STATE, SSM_STATE]],
-        )?;
+        let out =
+            compiled.forward(&[state, q, kk, v, g, b], vec![vec![V_HEADS, SSM_STATE], vec![V_HEADS * SSM_STATE, SSM_STATE]])?;
         let got_core: Vec<f32> = out[0].clone().try_into()?;
         let got_state: Vec<f32> = out[1].clone().try_into()?;
         assert_close(&got_core, &want.0, 2e-5, 1e-6, name);
         assert_close(&got_state, &want.1, 2e-5, 1e-6, name);
 
-        let nanos = BeamSearch::new()
-            .run([make(dev)], &[state, q, kk, v, g, b, &core_buf, &state_buf], &[], |_| {}, |_| 0)?
-            .1;
+        let nanos = BeamSearch::new().run([make(dev)], &[state, q, kk, v, g, b, &core_buf, &state_buf], &[], |_| {}, |_| 0)?.1;
         let bytes = 2.0 * (V_HEADS * SSM_STATE * SSM_STATE) as f64 * 4.0;
         println!(
             "delta_step fast ({name}): {:.1} us, {:.1} GB/s state r+w, core+state match",
@@ -883,5 +883,3 @@ fn delta_step_fast() -> Result<(), ZyxError> {
     }
     Ok(())
 }
-
-
