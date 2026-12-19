@@ -440,6 +440,7 @@ impl Kernel {
                         UOp::Floor => format!("floor({arg})"),
                         UOp::Trunc => format!("trunc({arg})"),
                         UOp::Abs => format!("abs({arg})"),
+                        UOp::RoundNEven => format!("round({arg})"),
                         UOp::Reciprocal => format!("{} / {arg}", typed_one(&ty, dt.is_float(), true)),
                     };
                     let _ = writeln!(shader, "{ind}let v{op_id}: {ty} = {expr};");

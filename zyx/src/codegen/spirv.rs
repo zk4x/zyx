@@ -261,6 +261,7 @@ impl TryFrom<u16> for OpCode {
 // GLSL.std.450 extended instructions used
 #[allow(non_upper_case_globals)]
 mod glsl {
+    pub const RoundEven: u32 = 2;
     pub const Trunc: u32 = 3;
     pub const FAbs: u32 = 4;
     pub const Floor: u32 = 8;
@@ -1682,6 +1683,9 @@ impl Kernel {
                             }
                             UOp::Trunc => {
                                 asm.emit_typed(OpExtInst, result_type, rid, &[glsl_set, glsl::Trunc, src_id]);
+                            }
+                            UOp::RoundNEven => {
+                                asm.emit_typed(OpExtInst, result_type, rid, &[glsl_set, glsl::RoundEven, src_id]);
                             }
                             UOp::Abs => {
                                 if dt.is_float() {

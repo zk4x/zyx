@@ -16,7 +16,7 @@
 use crate::{
     DType, Map,
     dtype::Constant,
-    kernel::{BOp, Kernel, Op, OpId, Pat, RangeKind, UOp, VExpr},
+    kernel::{BOp, IDX_T, Kernel, Op, OpId, Pat, RangeKind, UOp, VExpr},
     shape::Dim,
 };
 
@@ -118,6 +118,46 @@ impl Kernel {
                 op_id = next;
                 continue;
             };
+            // A constant power-of-two multiplier distributes over an add
+            // chain's terms, exposing those scaled terms to CSE.
+            if bop == BOp::Mul && self.dtype(op_id) == IDX_T {
+                let const_side = match (self.at(x), self.at(y)) {
+                    (Op::Const(_), _) => Some((y, x)),
+                    (_, Op::Const(_)) => Some((x, y)),
+                    _ => None,
+                };
+                if let Some((other, const_op)) = const_side
+                    && let Some(c) = self.resolve_const(const_op).and_then(Constant::as_dim)
+                    && c > 0
+                    && c & (c - 1) == 0
+                    && matches!(self.at(other), Op::Binary { bop: BOp::Add, .. })
+                {
+                    let mut terms = Vec::new();
+                    let mut konst = 0i64;
+                    if flatten_add(self, other, &mut terms, &mut konst) && !terms.is_empty() {
+                        let mut parts: Vec<OpId> = terms
+                            .iter()
+                            .map(|&term| self.insert_before(op_id, Op::Binary { x: term, y: const_op, bop: BOp::Mul }))
+                            .collect();
+                        if konst != 0 {
+                            let scaled = self.insert_before(op_id, Op::Const(Constant::idx(konst.wrapping_mul(c))));
+                            parts.push(scaled);
+                        }
+                        if parts.len() == 1 {
+                            self.ops[op_id].op = Op::Binary { x: terms[0], y: const_op, bop: BOp::Mul };
+                        } else {
+                            let last = parts.pop().unwrap();
+                            let mut sum = parts[0];
+                            for &term in &parts[1..] {
+                                sum = self.insert_before(op_id, Op::Binary { x: sum, y: term, bop: BOp::Add });
+                            }
+                            self.ops[op_id].op = Op::Binary { x: sum, y: last, bop: BOp::Add };
+                        }
+                        op_id = next;
+                        continue;
+                    }
+                }
+            }
             // The scaling amount and its direction: `<< k` and `* 2^k` scale
             // up, `>> k` scales down.
             let (shift, right) = match bop {
@@ -230,6 +270,7 @@ impl Kernel {
         let pat_sub_ge = Pat::binary(BOp::Cmpge, Pat::bind('a').int() - Pat::bind('b').int(), 0);
         let pat_sub_gt = Pat::binary(BOp::Cmpgt, Pat::bind('a').int() - Pat::bind('b').int(), 0);
         let pat_sub_lt = Pat::binary(BOp::Cmplt, Pat::bind('a').int() - Pat::bind('b').int(), 0);
+        let zero_bits = |k: &Self, o: OpId| matches!(k.at(o), Op::Const(c) if c.to_le_bytes().iter().all(|&b| b == 0));
         let mut next = self.head;
         while !next.is_null() {
             let op_id = next;
@@ -255,9 +296,16 @@ impl Kernel {
                 let left_select = matches!(self.at(x), Op::Select { .. });
                 let right_select = !left_select && matches!(self.at(y), Op::Select { .. });
                 let simple = |k: &Self, o: OpId| matches!(k.at(o), Op::Const(_) | Op::Loop { .. });
-                let sel_and_other = if left_select && simple(self, y) {
+                let comparison = matches!(bop, BOp::Eq | BOp::NotEq | BOp::Cmplt | BOp::Cmpgt | BOp::Cmpge);
+                let can_distribute = |k: &Self, other: OpId, sel: OpId| {
+                    simple(k, other)
+                        || comparison
+                        || (matches!(bop, BOp::BitShiftLeft | BOp::BitShiftRight)
+                            && matches!(k.at(sel), Op::Select { if_false, .. } if zero_bits(k, *if_false)))
+                };
+                let sel_and_other = if left_select && can_distribute(self, y, x) {
                     Some((x, y, true))
-                } else if right_select && simple(self, x) {
+                } else if right_select && can_distribute(self, x, y) {
                     Some((y, x, false))
                 } else {
                     None
@@ -414,6 +462,36 @@ impl Kernel {
                 }
             }
             match self.ops[op_id].op {
+                Op::Unary { x, uop } => {
+                    if let Op::Select { cond, if_true, if_false } = *self.at(x)
+                        && zero_bits(self, if_false)
+                    {
+                        let t = self.insert_before(op_id, Op::Unary { x: if_true, uop });
+                        let f = self.insert_before(op_id, Op::Unary { x: if_false, uop });
+                        self.ops[op_id].op = Op::Select { cond, if_true: t, if_false: f };
+                        rewrites += 1;
+                    }
+                }
+                Op::Cast { x, dtype } => {
+                    if let Op::Select { cond, if_true, if_false } = *self.at(x)
+                        && zero_bits(self, if_false)
+                    {
+                        let t = self.insert_before(op_id, Op::Cast { x: if_true, dtype });
+                        let f = self.insert_before(op_id, Op::Cast { x: if_false, dtype });
+                        self.ops[op_id].op = Op::Select { cond, if_true: t, if_false: f };
+                        rewrites += 1;
+                    }
+                }
+                Op::Bitcast { x, dtype } => {
+                    if let Op::Select { cond, if_true, if_false } = *self.at(x)
+                        && zero_bits(self, if_false)
+                    {
+                        let t = self.insert_before(op_id, Op::Bitcast { x: if_true, dtype });
+                        let f = self.insert_before(op_id, Op::Bitcast { x: if_false, dtype });
+                        self.ops[op_id].op = Op::Select { cond, if_true: t, if_false: f };
+                        rewrites += 1;
+                    }
+                }
                 Op::Binary { x, y, bop } => match bop {
                     BOp::BitShiftRight => {
                         // shl_shr roundtrip: ((y << d) + rest) >> d -> y when
@@ -953,6 +1031,210 @@ impl Kernel {
                     _ => self.fold_binary_const(op_id, bounds),
                 },
                 Op::Select { cond, if_true, if_false } => {
+                    // Banker's rounding written as
+                    // `cond ? -floor(-(x - 0.5)) : floor(x + 0.5)` with
+                    // `cond = (x > 0) == (trunc(trunc(x) / 2) == trunc(x) / 2)`:
+                    // the parity condition flips the tie towards the even
+                    // integer, so the whole select is `round_neven(x)` (PTX
+                    // `cvt.rni`).
+                    let round_arg = {
+                        let const_is = |k: &Self, o: OpId, v: f64| {
+                            k.resolve_const(o).and_then(|c| c.as_float()) == Some(v)
+                        };
+                        let neg_of = |k: &Self, o: OpId| -> Option<OpId> {
+                            match *k.at(o) {
+                                Op::Unary { x, uop: UOp::Neg } => Some(x),
+                                Op::Binary { x, y, bop: BOp::Mul } => {
+                                    if const_is(k, y, -1.0) {
+                                        Some(x)
+                                    } else if const_is(k, x, -1.0) {
+                                        Some(y)
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            }
+                        };
+                        let floor_of = |k: &Self, o: OpId| -> Option<OpId> {
+                            match *k.at(o) {
+                                Op::Unary { x, uop: UOp::Floor } => Some(x),
+                                _ => None,
+                            }
+                        };
+                        let trunc_of = |k: &Self, o: OpId| -> Option<OpId> {
+                            match *k.at(o) {
+                                Op::Unary { x, uop: UOp::Trunc } => Some(x),
+                                _ => None,
+                            }
+                        };
+                        (|| -> Option<OpId> {
+                            let inner = neg_of(self, if_true)?;
+                            let arg = floor_of(self, inner)?;
+                            let sub = neg_of(self, arg)?;
+                            let x = match *self.at(sub) {
+                                Op::Binary { x, y, bop: BOp::Sub } if const_is(self, y, 0.5) => x,
+                                Op::Binary { x, y, bop: BOp::Add } if const_is(self, y, -0.5) => x,
+                                Op::Binary { x, y, bop: BOp::Add } if const_is(self, x, -0.5) => y,
+                                _ => return None,
+                            };
+                            let dtype = self.dtype(x);
+                            if !matches!(dtype, DType::F32 | DType::F64) || self.dtype(if_true) != dtype || self.dtype(if_false) != dtype {
+                                return None;
+                            }
+                            let add = floor_of(self, if_false)?;
+                            match *self.at(add) {
+                                Op::Binary { x: a, y: b, bop: BOp::Add }
+                                    if (a == x && const_is(self, b, 0.5))
+                                        || (b == x && const_is(self, a, 0.5)) => {}
+                                _ => return None,
+                            }
+                            let Op::Binary { x: ca, y: cb, bop: BOp::Eq } = *self.at(cond) else {
+                                return None;
+                            };
+                            let gt_zero = |o: OpId| -> bool {
+                                let Op::Binary { x: a, y: b, bop: BOp::Cmpgt } = *self.at(o) else {
+                                    return false;
+                                };
+                                (a == x && const_is(self, b, 0.0)) || (b == x && const_is(self, a, 0.0))
+                            };
+                            let parity = |o: OpId| -> bool {
+                                let Op::Binary { x: a, y: b, bop: BOp::Eq } = *self.at(o) else {
+                                    return false;
+                                };
+                                let check = |trunc_side: OpId, div_side: OpId| -> bool {
+                                    if trunc_of(self, trunc_side) != Some(div_side) {
+                                        return false;
+                                    }
+                                    let Op::Binary { x: dv, y: dc, bop: BOp::Div } = *self.at(div_side) else {
+                                        return false;
+                                    };
+                                    const_is(self, dc, 2.0) && trunc_of(self, dv) == Some(x)
+                                };
+                                check(a, b) || check(b, a)
+                            };
+                            ((gt_zero(ca) && parity(cb)) || (gt_zero(cb) && parity(ca))).then_some(x)
+                        })()
+                    };
+                    if let Some(x) = round_arg {
+                        self.ops[op_id].op = Op::Unary { x, uop: UOp::RoundNEven };
+                        rewrites += 1;
+                        continue;
+                    }
+                    let zero_bits =
+                        |k: &Self, o: OpId| matches!(k.at(o), Op::Const(c) if c.to_le_bytes().iter().all(|&b| b == 0));
+                    let implies = |k: &Self, outer: OpId, inner: OpId| -> bool {
+                        let mut stack = vec![outer];
+                        let mut steps = 0usize;
+                        while let Some(cur) = stack.pop() {
+                            steps += 1;
+                            if steps > 64 {
+                                return false;
+                            }
+                            if cur == inner {
+                                return true;
+                            }
+                            if let Op::Binary { x, y, bop: BOp::And } = *k.at(cur) {
+                                stack.push(x);
+                                stack.push(y);
+                            }
+                        }
+                        false
+                    };
+                    let propagate_true = |k: &mut Self, root: OpId, cond: OpId, anchor: OpId| -> Option<OpId> {
+                        let mut stack = vec![(root, false)];
+                        let mut memo: Map<OpId, OpId> = Map::default();
+                        let mut steps = 0usize;
+                        while let Some((o, visited)) = stack.pop() {
+                            steps += 1;
+                            if steps > 512 {
+                                return None;
+                            }
+                            if memo.contains_key(&o) {
+                                continue;
+                            }
+                            if !visited {
+                                let rebuildable = matches!(
+                                    *k.at(o),
+                                    Op::Unary { .. }
+                                        | Op::Cast { .. }
+                                        | Op::Bitcast { .. }
+                                        | Op::Binary { .. }
+                                        | Op::Select { .. }
+                                );
+                                if !rebuildable {
+                                    memo.insert(o, o);
+                                    continue;
+                                }
+                                stack.push((o, true));
+                                let params: Vec<OpId> = k.at(o).parameters().collect();
+                                for p in params.into_iter().rev() {
+                                    if !memo.contains_key(&p) {
+                                        stack.push((p, false));
+                                    }
+                                }
+                                continue;
+                            }
+                            if let Op::Select { cond: c2, if_true: t2, .. } = k.at(o).clone()
+                                && implies(k, cond, c2)
+                            {
+                                let repl = memo.get(&t2).copied().unwrap_or(t2);
+                                memo.insert(o, repl);
+                                continue;
+                            }
+                            let old = k.at(o).clone();
+                            let mut new_op = old.clone();
+                            for p in new_op.parameters_mut() {
+                                if let Some(&new) = memo.get(p) {
+                                    *p = new;
+                                }
+                            }
+                            if new_op == old {
+                                memo.insert(o, o);
+                            } else {
+                                let nid = k.insert_before(anchor, new_op);
+                                memo.insert(o, nid);
+                            }
+                        }
+                        let new_root = memo.get(&root).copied().unwrap_or(root);
+                        (new_root != root).then_some(new_root)
+                    };
+                    let zero_on_false = |k: &Self, root: OpId, cond: OpId| -> bool {
+                        let mut stack = vec![root];
+                        let mut steps = 0usize;
+                        while let Some(o) = stack.pop() {
+                            steps += 1;
+                            if steps > 64 {
+                                return false;
+                            }
+                            if zero_bits(k, o) {
+                                continue;
+                            }
+                            match *k.at(o) {
+                                Op::Select { cond: c2, if_false: f2, .. } => {
+                                    // With `cond` false, `c2 -> cond` forces the
+                                    // nested select into its false arm.
+                                    if implies(k, c2, cond) {
+                                        stack.push(f2);
+                                    } else {
+                                        return false;
+                                    }
+                                }
+                                Op::Unary { x, uop: UOp::Trunc | UOp::Floor } => stack.push(x),
+                                Op::Cast { x, .. } | Op::Bitcast { x, .. } => stack.push(x),
+                                Op::Binary { x, y, bop } => match bop {
+                                    BOp::Add | BOp::Sub | BOp::BitOr | BOp::BitXor | BOp::BitAnd | BOp::And => {
+                                        stack.push(x);
+                                        stack.push(y);
+                                    }
+                                    BOp::BitShiftLeft | BOp::BitShiftRight => stack.push(x),
+                                    _ => return false,
+                                },
+                                _ => return false,
+                            }
+                        }
+                        true
+                    };
                     // A predicate provably constant by bounds takes its arm
                     // outright (remap, never a guard). Bool bounds are 0/1:
                     // (0,0) is false, (1,1) is true. This collapses
@@ -985,30 +1267,15 @@ impl Kernel {
                                 record(&mut remaps, op_id, c);
                             }
                         }
-                    } else if {
-                        let zero_bits =
-                            |k: &Self, o: OpId| matches!(k.at(o), Op::Const(c) if c.to_le_bytes().iter().all(|&b| b == 0));
-                        zero_bits(self, if_false)
-                            && match *self.at(if_true) {
-                                Op::Unary { x: inner_x, uop: UOp::Trunc | UOp::Floor } => {
-                                    matches!(*self.at(inner_x), Op::Select { cond: c2, if_false: f2, .. }
-                                        if c2 == cond && f2 == if_false && zero_bits(self, f2))
-                                }
-                                Op::Cast { x: inner_x, .. } | Op::Bitcast { x: inner_x, .. } => {
-                                    matches!(*self.at(inner_x), Op::Select { cond: c2, if_false: f2, .. }
-                                        if c2 == cond && zero_bits(self, f2))
-                                }
-                                _ => false,
-                            }
-                    } {
+                    } else if zero_bits(self, if_false) && zero_on_false(self, if_true, cond) {
                         record(&mut remaps, op_id, if_true);
                     } else if let Op::Select { cond: c2, if_true: t2, .. } = self.at(if_true)
-                        && *c2 == cond
+                        && implies(self, cond, *c2)
                     {
                         self.ops[op_id].op = Op::Select { cond, if_true: *t2, if_false };
                         rewrites += 1;
                     } else if let Op::Select { cond: c2, if_false: f2, .. } = self.at(if_false)
-                        && *c2 == cond
+                        && implies(self, *c2, cond)
                     {
                         self.ops[op_id].op = Op::Select { cond, if_true, if_false: *f2 };
                         rewrites += 1;
@@ -1025,6 +1292,57 @@ impl Kernel {
                         let (c2, f2) = (*c2, *f2);
                         let c = self.insert_before(op_id, Op::Binary { x: cond, y: c2, bop: BOp::Or });
                         self.ops[op_id].op = Op::Select { cond: c, if_true, if_false: f2 };
+                        rewrites += 1;
+                    } else if let Some(new_true) = match *self.at(if_true) {
+                        Op::Unary { x: inner, uop } => match *self.at(inner) {
+                            Op::Select { cond: c2, if_true: t2, .. } if implies(self, cond, c2) => {
+                                Some(Op::Unary { x: t2, uop })
+                            }
+                            _ => None,
+                        },
+                        Op::Cast { x: inner, dtype } => match *self.at(inner) {
+                            Op::Select { cond: c2, if_true: t2, .. } if implies(self, cond, c2) => {
+                                Some(Op::Cast { x: t2, dtype })
+                            }
+                            _ => None,
+                        },
+                        Op::Bitcast { x: inner, dtype } => match *self.at(inner) {
+                            Op::Select { cond: c2, if_true: t2, .. } if implies(self, cond, c2) => {
+                                Some(Op::Bitcast { x: t2, dtype })
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    } {
+                        let repl = self.insert_before(op_id, new_true);
+                        self.ops[op_id].op = Op::Select { cond, if_true: repl, if_false };
+                        rewrites += 1;
+                    } else if let Some(new_false) = match *self.at(if_false) {
+                        Op::Unary { x: inner, uop } => match *self.at(inner) {
+                            Op::Select { cond: c2, if_false: f2, .. } if implies(self, c2, cond) => {
+                                Some(Op::Unary { x: f2, uop })
+                            }
+                            _ => None,
+                        },
+                        Op::Cast { x: inner, dtype } => match *self.at(inner) {
+                            Op::Select { cond: c2, if_false: f2, .. } if implies(self, c2, cond) => {
+                                Some(Op::Cast { x: f2, dtype })
+                            }
+                            _ => None,
+                        },
+                        Op::Bitcast { x: inner, dtype } => match *self.at(inner) {
+                            Op::Select { cond: c2, if_false: f2, .. } if implies(self, c2, cond) => {
+                                Some(Op::Bitcast { x: f2, dtype })
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    } {
+                        let repl = self.insert_before(op_id, new_false);
+                        self.ops[op_id].op = Op::Select { cond, if_true, if_false: repl };
+                        rewrites += 1;
+                    } else if let Some(new_true) = propagate_true(self, if_true, cond, op_id) {
+                        self.ops[op_id].op = Op::Select { cond, if_true: new_true, if_false };
                         rewrites += 1;
                     } else if self.dtype(op_id) == DType::Bool {
                         if self.at(if_false) == &Op::Const(Constant::Bool(false)) {
@@ -1376,8 +1694,29 @@ impl Kernel {
                         return (vec![root_slice(x, c, Dim::MAX)], None);
                     }
                     let mut slices = slices;
+                    let mut ok = true;
                     for s in &mut slices {
-                        s.lo = s.lo.saturating_mul(c);
+                        let shift = s.shift;
+                        if shift > 0 && shift % c == 0 {
+                            s.shift = shift / c;
+                        } else if shift > 0 && c % shift == 0 {
+                            let q = c / shift;
+                            if s.width == Dim::MAX {
+                                s.lo = s.lo.saturating_mul(q);
+                            } else if s.width % q == 0 {
+                                s.lo = s.lo.saturating_mul(q);
+                                s.width /= q;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        return (vec![root_slice(x, c, Dim::MAX)], None);
                     }
                     (slices, constant)
                 }
@@ -1399,8 +1738,29 @@ impl Kernel {
                             constant.map(|cc| k.insert_before(op_id, Op::Binary { x: cc, y, bop: BOp::BitShiftRight }));
                         return (vec![], constant);
                     }
+                    let mut ok = true;
                     for s in &mut slices {
-                        s.lo = s.lo.saturating_mul(factor);
+                        let shift = s.shift;
+                        if shift > 0 && shift % factor == 0 {
+                            s.shift = shift / factor;
+                        } else if shift > 0 && factor % shift == 0 {
+                            let q = factor / shift;
+                            if s.width == Dim::MAX {
+                                s.lo = s.lo.saturating_mul(q);
+                            } else if s.width % q == 0 {
+                                s.lo = s.lo.saturating_mul(q);
+                                s.width /= q;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        return (vec![root_slice(x, factor, Dim::MAX)], None);
                     }
                     (slices, constant)
                 }
@@ -1418,8 +1778,24 @@ impl Kernel {
                         return (vec![root_slice(x, 1, c)], None);
                     }
                     let mut slices = slices;
+                    let mut ok = true;
                     for s in &mut slices {
-                        s.width = s.width.min(c);
+                        if s.shift != 1 {
+                            ok = false;
+                            break;
+                        }
+                        if s.width == Dim::MAX {
+                            s.width = c;
+                        } else if c >= s.width {
+                        } else if s.width % c == 0 {
+                            s.width = c;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        return (vec![root_slice(x, 1, c)], None);
                     }
                     // Mod does not distribute over addition: a carried
                     // nonzero constant would leak into the residue, so the
@@ -1447,8 +1823,24 @@ impl Kernel {
                         return (vec![root_slice(term, 1, c)], None);
                     }
                     let mut slices = slices;
+                    let mut ok = true;
                     for s in &mut slices {
-                        s.width = s.width.min(c);
+                        if s.shift != 1 {
+                            ok = false;
+                            break;
+                        }
+                        if s.width == Dim::MAX {
+                            s.width = c;
+                        } else if c >= s.width {
+                        } else if s.width % c == 0 {
+                            s.width = c;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        return (vec![root_slice(term, 1, c)], None);
                     }
                     (slices, constant)
                 }

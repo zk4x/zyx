@@ -113,6 +113,7 @@ impl Kernel {
         self.loop_invariant_code_motion();
         self.fold_accs();
         self.algebraic_simplifications();
+        self.simplify_accumulator_masks();
         self.simplify_accumulating_loop();
         self.simplify_accumulating_loop();
         self.constant_folding();
@@ -120,6 +121,7 @@ impl Kernel {
         self.loop_invariant_code_motion();
         self.fold_accs();
         self.simplify_accumulating_loop();
+        self.reassociate_commutative();
         self.swap_commutative();
         self.common_subexpression_elimination();
         self.dead_code_elimination();

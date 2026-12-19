@@ -246,10 +246,29 @@ impl Kernel {
                         BOp::Sub if cx.is_zero() => self.ops[op_id].op = Op::Unary { x: y, uop: UOp::Neg },
                         BOp::Mul | BOp::Div if cx.is_zero() => self.ops[op_id].op = Op::Const(cx),
                         BOp::Mul if cx.is_one() => record(&mut remaps, op_id, y),
+                        BOp::Mul if cx.as_float() == Some(-1.0) => {
+                            self.ops[op_id].op = Op::Unary { x: y, uop: UOp::Neg }
+                        }
                         BOp::Mul if cx.is_two() => self.ops[op_id].op = Op::Binary { x: y, y, bop: BOp::Add },
                         BOp::Mul if cx.is_power_of_two() && cx.dtype() == IDX_T => {
                             let c = self.insert_before(op_id, Op::Const(cx.unary(UOp::Log2)));
                             self.ops[op_id].op = Op::Binary { x: y, y: c, bop: BOp::BitShiftLeft };
+                        }
+                        BOp::Mul if cx.dtype().is_int() => {
+                            if let Op::Binary { x: yi, y: zi, bop: BOp::Mul } = self.ops[y].op {
+                                let inner = if let Op::Const(ci) = self.ops[yi].op {
+                                    Some((zi, ci))
+                                } else if let Op::Const(ci) = self.ops[zi].op {
+                                    Some((yi, ci))
+                                } else {
+                                    None
+                                };
+                                if let Some((base, ci)) = inner && self.dtype(base) == cx.dtype() {
+                                    let combined = Constant::binary(ci, cx, BOp::Mul);
+                                    let c = self.insert_before(op_id, Op::Const(combined));
+                                    self.ops[op_id].op = Op::Binary { x: base, y: c, bop: BOp::Mul };
+                                }
+                            }
                         }
                         BOp::Div if cx.is_zero() => record(&mut remaps, op_id, x),
                         BOp::Div if cx.is_one() && cx.dtype().is_float() => {
@@ -282,10 +301,29 @@ impl Kernel {
                         BOp::Add | BOp::Sub if cy.is_zero() => record(&mut remaps, op_id, x),
                         BOp::Mul if cy.is_zero() => self.ops[op_id].op = Op::Const(cy),
                         BOp::Mul if cy.is_one() => record(&mut remaps, op_id, x),
+                        BOp::Mul if cy.as_float() == Some(-1.0) => {
+                            self.ops[op_id].op = Op::Unary { x, uop: UOp::Neg }
+                        }
                         BOp::Mul if cy.is_two() => self.ops[op_id].op = Op::Binary { x, y: x, bop: BOp::Add },
                         BOp::Mul if cy.is_power_of_two() && cy.dtype() == IDX_T => {
                             let c = self.insert_before(op_id, Op::Const(cy.unary(UOp::Log2)));
                             self.ops[op_id].op = Op::Binary { x, y: c, bop: BOp::BitShiftLeft };
+                        }
+                        BOp::Mul if cy.dtype().is_int() => {
+                            if let Op::Binary { x: xi, y: yi, bop: BOp::Mul } = self.ops[x].op {
+                                let inner = if let Op::Const(ci) = self.ops[xi].op {
+                                    Some((yi, ci))
+                                } else if let Op::Const(ci) = self.ops[yi].op {
+                                    Some((xi, ci))
+                                } else {
+                                    None
+                                };
+                                if let Some((base, ci)) = inner && self.dtype(base) == cy.dtype() {
+                                    let combined = Constant::binary(ci, cy, BOp::Mul);
+                                    let c = self.insert_before(op_id, Op::Const(combined));
+                                    self.ops[op_id].op = Op::Binary { x: base, y: c, bop: BOp::Mul };
+                                }
+                            }
                         }
                         BOp::Div if cy.is_zero() && !cy.dtype().is_float() => panic!("Division by constant zero"),
                         BOp::Div if cy.is_one() => record(&mut remaps, op_id, x),
@@ -330,6 +368,10 @@ impl Kernel {
                         _ => {}
                     },
                     (x_op, y_op) if x_op == y_op => match bop {
+                        BOp::Add if self.dtype(x).is_int() => {
+                            let one = self.insert_before(op_id, Op::Const(self.dtype(x).one_constant()));
+                            self.ops[op_id].op = Op::Binary { x, y: one, bop: BOp::BitShiftLeft };
+                        }
                         BOp::Div => {
                             let dtype = self.dtype(x);
                             self.ops[op_id].op = Op::Const(dtype.one_constant());

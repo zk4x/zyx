@@ -118,6 +118,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::{hash::BuildHasherDefault, hash::Hash};
 
+mod accumulator_loop;
 mod algebraic;
 pub mod autotune;
 mod cost;
@@ -414,6 +415,7 @@ impl Kernel {
                     UOp::Floor => Cap::FLOOR,
                     UOp::Trunc => Cap::TRUNC,
                     UOp::Abs => Cap::ABS,
+                    UOp::RoundNEven => Cap::ROUND_NEVEN,
                 },
                 Op::Binary { bop, .. } => match bop {
                     BOp::Add => Cap::ADD,
@@ -1519,6 +1521,7 @@ impl Kernel {
                     UOp::Floor => "floor",
                     UOp::Trunc => "trunc",
                     UOp::Abs => "abs",
+                    UOp::RoundNEven => "round_neven",
                 }),
                 Op::Binary { bop, .. } => parts.push(match bop {
                     BOp::Add => "add",

@@ -88,8 +88,8 @@ fn bop(b: BOp) -> Result<&'static str, BackendError> {
     })
 }
 
-fn uop(u: UOp) -> &'static str {
-    match u {
+fn uop(u: UOp) -> Result<&'static str, BackendError> {
+    Ok(match u {
         UOp::Neg => "neg",
         UOp::Not => "not",
         UOp::BitNot => "bitnot",
@@ -103,7 +103,8 @@ fn uop(u: UOp) -> &'static str {
         UOp::Floor => "floor",
         UOp::Trunc => "trunc",
         UOp::Abs => "abs",
-    }
+        UOp::RoundNEven => return Err(tt_err("skamandros: UOp::RoundNEven has no text form".into())),
+    })
 }
 
 struct Compiler<'a> {
@@ -445,7 +446,7 @@ impl Kernel {
                     let _ = writeln!(c.text, "{name} = bitcast {} to {}", c.name(*x), dtype.skamandros()?);
                 }
                 Op::Unary { x, uop: u } => {
-                    let _ = writeln!(c.text, "{name} = {} {}", uop(*u), c.name(*x));
+                    let _ = writeln!(c.text, "{name} = {} {}", uop(*u)?, c.name(*x));
                 }
                 Op::Binary { x, y, bop: b } => {
                     let _ = writeln!(c.text, "{name} = {} {} {}", bop(*b)?, c.name(*x), c.name(*y));
@@ -535,7 +536,7 @@ impl Compiler<'_> {
             GwsDim::Unary { x, uop: u } => {
                 let x = self.gws(x)?;
                 let name = format!("%gu{}", self.tail.len());
-                let _ = writeln!(self.tail, "{name} = {} {x}", uop(*u));
+                let _ = writeln!(self.tail, "{name} = {} {x}", uop(*u)?);
                 name
             }
             GwsDim::Binary { x, y, bop: b } => {

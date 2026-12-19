@@ -1606,6 +1606,8 @@ pub enum UOp {
     Trunc,
     /// Absolute value: |x|
     Abs,
+    /// Round to nearest integer, ties to even: `rint(x)` (PTX `cvt.rni`)
+    RoundNEven,
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Hash, SerBin, DeBin)]

@@ -785,6 +785,7 @@ fn unary(uop: UOp, dtype: DType, x: Constant) -> Constant {
             UOp::Cos => a.cos(),
             UOp::Floor => a.floor(),
             UOp::Trunc => a.trunc(),
+            UOp::RoundNEven => a.round_ties_even(),
             ref other => todo!("interpret: float unary {other:?}"),
         };
         from_f64(dtype, r)

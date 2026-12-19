@@ -1616,6 +1616,7 @@ fn initialize_backend() -> Result<(Vec<Mutex<CUDAMemoryPool>>, Vec<Mutex<CUDADev
                             | DTypeCapability::ADD
                             | DTypeCapability::SUB
                             | DTypeCapability::MUL
+                            | DTypeCapability::ROUND_NEVEN
                     } else if major >= 8 {
                         DTypeCapability::STORAGE
                             | DTypeCapability::CAST

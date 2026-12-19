@@ -148,6 +148,7 @@ impl Kernel {
         #[cfg(feature = "time")]
         let _timer = crate::Timer::new("reassociate_commutative");
         let mut loop_dep: Map<OpId, usize> = Map::default();
+        let mut chained: Set<OpId> = Set::default();
         let mut loop_depth = 0;
         let mut op_id = self.head;
         while !op_id.is_null() {
@@ -206,7 +207,16 @@ impl Kernel {
                     loop_depth
                 }
                 Op::Unary { x, .. } | Op::Cast { x, .. } | Op::Bitcast { x, .. } | Op::Reduce { x, .. } => loop_dep[x],
-                Op::Binary { x, y, .. } => loop_dep[x].max(loop_dep[y]),
+                Op::Binary { x, y, bop } => {
+                    if bop.is_commutative() && bop.is_associative() {
+                        for child in [*x, *y] {
+                            if matches!(self.at(child), Op::Binary { bop: child_bop, .. } if child_bop == bop) {
+                                chained.insert(child);
+                            }
+                        }
+                    }
+                    loop_dep[x].max(loop_dep[y])
+                }
                 Op::Select { cond, if_true, if_false } => loop_dep[cond].max(loop_dep[if_true]).max(loop_dep[if_false]),
                 Op::Range { .. }
                 | Op::Barrier
@@ -228,7 +238,7 @@ impl Kernel {
         'a: while !op_id.is_null() {
             let next = self.next_op(op_id);
             if let &Op::Binary { bop, .. } = self.at(op_id) {
-                if !bop.is_commutative() || !bop.is_associative() {
+                if !bop.is_commutative() || !bop.is_associative() || chained.contains(&op_id) {
                     op_id = next;
                     continue 'a;
                 }
@@ -251,11 +261,15 @@ impl Kernel {
                         continue 'a;
                     }
                 }
-                if chain.len() < 2 {
+                if chain.len() < 2
+                    || chain
+                        .windows(2)
+                        .all(|w| (loop_dep[&w[0]], w[0]) <= (loop_dep[&w[1]], w[1]))
+                {
                     op_id = next;
                     continue 'a;
                 }
-                chain.sort_by_key(|id| loop_dep[id]);
+                chain.sort_by_key(|&id| (loop_dep[&id], id));
 
                 // Rebuild chain
                 let mut prev_acc = chain[0];

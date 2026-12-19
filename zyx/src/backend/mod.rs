@@ -1506,6 +1506,7 @@ impl DTypeCapability {
     // Load/store/constant/parameter/composite movement: the dtype can be
     // materialized in memory, but not necessarily computed on.
     op_cap!(STORAGE, 32, storage);
+    op_cap!(ROUND_NEVEN, 33, round_neven);
 
     #[must_use]
     pub const fn all() -> Self {

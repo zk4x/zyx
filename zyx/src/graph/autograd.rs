@@ -147,7 +147,7 @@ impl Runtime {
                         let g = self.push_binary_node(graph_id, grad, sign, BOp::Mul);
                         accum_grad(self, graph_id, &mut grads, x, g);
                     }
-                    UOp::Floor | UOp::Trunc | UOp::BitNot | UOp::Not => {}
+                    UOp::Floor | UOp::Trunc | UOp::RoundNEven | UOp::BitNot | UOp::Not => {}
                 },
                 Op::Binary { x, y, bop } => match bop {
                     BOp::Add => {

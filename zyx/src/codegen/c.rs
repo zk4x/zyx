@@ -566,6 +566,7 @@ impl Kernel {
                                     UOp::Floor => _ = writeln!(source, "{indent}{dst} = floor({lane});"),
                                     UOp::Trunc => _ = writeln!(source, "{indent}{dst} = trunc({lane});"),
                                     UOp::Abs => _ = writeln!(source, "{indent}{dst} = fabs({lane});"),
+                                    UOp::RoundNEven => _ = writeln!(source, "{indent}{dst} = rint({lane});"),
                                 }
                             }
                         }
@@ -583,6 +584,7 @@ impl Kernel {
                             UOp::Floor => _ = writeln!(source, "{indent}r{reg} = floor({x});"),
                             UOp::Trunc => _ = writeln!(source, "{indent}r{reg} = trunc({x});"),
                             UOp::Abs => _ = writeln!(source, "{indent}r{reg} = fabs({x});"),
+                            UOp::RoundNEven => _ = writeln!(source, "{indent}r{reg} = rint({x});"),
                         },
                     }
                 }

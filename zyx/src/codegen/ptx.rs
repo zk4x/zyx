@@ -113,24 +113,25 @@ impl Constant {
 /// A register file has no runtime index, so anything else is a loud error:
 /// the IR has to unroll that lane before codegen.
 fn slot_base(kernel: &Kernel, idx: OpId) -> u16 {
-    let c = |o: OpId| match kernel.at(o) {
+    let at = match kernel.at(idx) {
         // A loop op *is* the loop index: its value is runtime, never its
         // trip count.
-        Op::Loop { .. } => None,
-        Op::Unroll { .. } => Some(0),
-        _ => kernel.resolve_const(o).and_then(Constant::as_dim),
+        Op::Loop { .. } => todo!("PTX: runtime index into a register storage"),
+        // Lane 0 of an unroll vector sits at offset 0.
+        Op::Unroll { .. } => 0i64,
+        // Both sides contribute to lane 0; a nested `(c + lane) + d` must
+        // sum every constant instead of dropping the inner one.
+        Op::Binary { x, y, bop: BOp::Add } => {
+            let a = i64::from(slot_base(kernel, *x));
+            let b = i64::from(slot_base(kernel, *y));
+            a.checked_add(b).expect("PTX: register slot out of range")
+        }
+        _ => kernel
+            .resolve_const(idx)
+            .and_then(Constant::as_dim)
+            .unwrap_or_else(|| todo!("PTX: runtime index into a register storage")),
     };
-    let at = match kernel.at(idx) {
-        Op::Unroll { .. } => Some(0),
-        Op::Binary { x, y, bop: BOp::Add } => match (c(*x), c(*y)) {
-            (Some(a), Some(b)) => Some(a + b),
-            (Some(d), None) | (None, Some(d)) => Some(d),
-            (None, None) => None,
-        },
-        _ => c(idx),
-    };
-    at.map(|d| u16::try_from(d).expect("PTX: register slot out of range"))
-        .unwrap_or_else(|| todo!("PTX: runtime index into a register storage"))
+    u16::try_from(at).expect("PTX: register slot out of range")
 }
 
 struct Compiler {
@@ -272,6 +273,10 @@ impl Compiler {
                 context: "PTX: UOp::Trunc must use cvt.rzi, not a separate instruction".into(),
             }),
             UOp::Abs => Ok("abs"),
+            UOp::RoundNEven => Err(BackendError {
+                status: ErrorStatus::KernelCompilation,
+                context: "PTX: UOp::RoundNEven must use cvt.rni, not a separate instruction".into(),
+            }),
         }
     }
 
@@ -1139,7 +1144,11 @@ impl Kernel {
                         // never emulated: `neg`/`abs` need their own instruction
                         // (sm_80), everything else has none at any target.
                         if dtype == DType::BF16 && !matches!(uop, UOp::Not | UOp::BitNot) {
-                            let native = bf16_cvt && matches!(uop, UOp::Neg | UOp::Abs);
+                            let native = match uop {
+                                UOp::Neg | UOp::Abs => bf16_cvt,
+                                UOp::RoundNEven => cc[0] >= 9,
+                                _ => false,
+                            };
                             if !native {
                                 return Err(BackendError {
                                     status: ErrorStatus::KernelCompilation,
@@ -1153,6 +1162,7 @@ impl Kernel {
                             match uop {
                                 UOp::Floor => _ = writeln!(comp.body, "{}cvt.rmi.f32.f32 %r{f}, %r{f};", comp.indent),
                                 UOp::Trunc => _ = writeln!(comp.body, "{}cvt.rzi.f32.f32 %r{f}, %r{f};", comp.indent),
+                                UOp::RoundNEven => _ = writeln!(comp.body, "{}cvt.rni.f32.f32 %r{f}, %r{f};", comp.indent),
                                 _ => {
                                     _ = writeln!(
                                         comp.body,
@@ -1172,6 +1182,9 @@ impl Kernel {
                             }
                             UOp::Trunc => {
                                 _ = writeln!(comp.body, "{}cvt.rzi.{t}.{t} %r{reg}, %r{x};", comp.indent, t = dtype.ptx())
+                            }
+                            UOp::RoundNEven => {
+                                _ = writeln!(comp.body, "{}cvt.rni.{t}.{t} %r{reg}, %r{x};", comp.indent, t = dtype.ptx())
                             }
                             UOp::Not if dtype == DType::Bool => {
                                 _ = writeln!(comp.body, "{}not.pred %r{reg}, %r{x};", comp.indent);

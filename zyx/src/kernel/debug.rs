@@ -59,7 +59,7 @@ impl Kernel {
     }
 
     pub(crate) fn format(&self, f: &mut Formatter<'_>, colorless: bool) -> std::fmt::Result {
-        let remap_ids = false;
+        let remap_ids = true;
         let mut indent = String::from(" ");
         let bounds = self.compute_bounds();
         // Value shapes for display: single map computation up front, no
@@ -480,6 +480,7 @@ impl Kernel {
                         UOp::Floor => ("floor(", ")"),
                         UOp::Trunc => ("trunc(", ")"),
                         UOp::Abs => ("abs(", ")"),
+                        UOp::RoundNEven => ("round_neven(", ")"),
                     };
                     let x = id_map.get(&x).copied().unwrap_or(x);
                     if let Some((lb, ub)) = bounds.get(&op_id) {

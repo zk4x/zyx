@@ -881,6 +881,9 @@ pub trait Float: Scalar {
     /// Truncate towards zero
     #[must_use]
     fn trunc(self) -> Self;
+    /// Round to nearest integer, ties to even
+    #[must_use]
+    fn round_neven(self) -> Self;
     /// Natural exponent e^x
     #[must_use]
     fn exp(self) -> Self;
@@ -1124,6 +1127,10 @@ impl Float for bf16 {
 
     fn trunc(self) -> Self {
         bf16::from_f32(self.to_f32().trunc())
+    }
+
+    fn round_neven(self) -> Self {
+        bf16::from_f32(self.to_f32().round_ties_even())
     }
 
     fn exp(self) -> Self {
@@ -1375,6 +1382,10 @@ impl Float for f16 {
         f16::from_f32(self.to_f32().trunc())
     }
 
+    fn round_neven(self) -> Self {
+        f16::from_f32(self.to_f32().round_ties_even())
+    }
+
     fn exp(self) -> Self {
         f16::from_f32(self.to_f32().exp())
     }
@@ -1607,6 +1618,10 @@ impl Float for f8e4m3 {
         f8e4m3::from_f32(self.to_f32().trunc())
     }
 
+    fn round_neven(self) -> Self {
+        f8e4m3::from_f32(self.to_f32().round_ties_even())
+    }
+
     fn exp(self) -> Self {
         f8e4m3::from_f32(self.to_f32().exp())
     }
@@ -1837,6 +1852,10 @@ impl Float for f8e5m2 {
 
     fn trunc(self) -> Self {
         f8e5m2::from_f32(self.to_f32().trunc())
+    }
+
+    fn round_neven(self) -> Self {
+        f8e5m2::from_f32(self.to_f32().round_ties_even())
     }
 
     fn exp(self) -> Self {
@@ -2102,6 +2121,10 @@ impl Float for f32 {
         f32::trunc(self)
     }
 
+    fn round_neven(self) -> Self {
+        self.round_ties_even()
+    }
+
     fn exp(self) -> Self {
         f32::exp(self)
     }
@@ -2328,6 +2351,10 @@ impl Float for f64 {
 
     fn trunc(self) -> Self {
         self.trunc()
+    }
+
+    fn round_neven(self) -> Self {
+        self.round_ties_even()
     }
 
     fn exp(self) -> Self {

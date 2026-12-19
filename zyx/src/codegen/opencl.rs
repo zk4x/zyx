@@ -302,6 +302,7 @@ impl Kernel {
                                     UOp::Floor => writeln!(source, "{indent}r{reg}.{c} = floor({x}.{c});"),
                                     UOp::Trunc => writeln!(source, "{indent}r{reg}.{c} = trunc({x}.{c});"),
                                     UOp::Abs => writeln!(source, "{indent}r{reg}.{c} = fabs({x}.{c});"),
+                                    UOp::RoundNEven => writeln!(source, "{indent}r{reg}.{c} = rint({x}.{c});"),
                                 };
                             }
                         }
@@ -327,6 +328,7 @@ impl Kernel {
                             UOp::Floor => _ = writeln!(source, "{indent}r{reg} = floor({x});"),
                             UOp::Trunc => _ = writeln!(source, "{indent}r{reg} = trunc({x});"),
                             UOp::Abs => _ = writeln!(source, "{indent}r{reg} = fabs({x});"),
+                            UOp::RoundNEven => _ = writeln!(source, "{indent}r{reg} = rint({x});"),
                         },
                         _ => {
                             return Err(BackendError {
