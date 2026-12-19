@@ -500,22 +500,50 @@ impl Quant {
             return None;
         };
         // The shift is `bits * (elem % codes)`: a constant stride times the
-        // element's position inside the word.
-        let Op::Binary { x: sx, y: sy, bop: BOp::Mul } = *k.at(strip(shf)) else {
+        // element's position inside the word. It may appear as a multiply by
+        // the bit width against `elem % codes`, or as a left shift by log2(bits)
+        // of `elem & (codes - 1)`.
+        let codes = if let Op::Binary { x: sx, y: sy, bop: BOp::Mul } = *k.at(strip(shf)) {
+            let (step, mob) = match (con(sx), con(sy)) {
+                (Some(c), None) => (c, sy),
+                (None, Some(c)) => (c, sx),
+                _ => return None,
+            };
+            if step != i64::from(bits) {
+                return None;
+            }
+            let Op::Binary { x: mx, y: my, bop: BOp::Mod } = *k.at(strip(mob)) else {
+                return None;
+            };
+            u32::try_from(con(my).or_else(|| con(mx))?).ok()?
+        } else if let Op::Binary { x: sx, y: sy, bop: BOp::BitShiftLeft } = *k.at(strip(shf)) {
+            let (log, masked) = match (con(sx), con(sy)) {
+                (Some(c), None) => (c, sy),
+                (None, Some(c)) => (c, sx),
+                _ => return None,
+            };
+            if log < 0 || log >= 31 {
+                return None;
+            }
+            let bits_from_log = 1i64 << log;
+            if bits_from_log != i64::from(bits) {
+                return None;
+            }
+            let Op::Binary { x: mx, y: my, bop: BOp::BitAnd } = *k.at(strip(masked)) else {
+                return None;
+            };
+            let mask = con(my).or_else(|| con(mx))?;
+            if mask <= 0 {
+                return None;
+            }
+            let span = u32::try_from(mask + 1).ok()?;
+            if !span.is_power_of_two() {
+                return None;
+            }
+            span
+        } else {
             return None;
         };
-        let (step, mob) = match (con(sx), con(sy)) {
-            (Some(c), None) => (c, sy),
-            (None, Some(c)) => (c, sx),
-            _ => return None,
-        };
-        if step != i64::from(bits) {
-            return None;
-        }
-        let Op::Binary { x: mx, y: my, bop: BOp::Mod } = *k.at(strip(mob)) else {
-            return None;
-        };
-        let codes = u32::try_from(con(my).or_else(|| con(mx))?).ok()?;
         if codes == 0 || codes % 4 != 0 {
             return None;
         }
@@ -531,6 +559,343 @@ impl Quant {
     fn byte_word(&self, w: &CodeWord) -> bool {
         w.bits == 8 && w.codes == 4 && w.dtype == DType::U32 && w.zero == 0
     }
+}
+
+fn collect_reach(k: &Kernel, root: OpId, out: &mut Set<OpId>) {
+    let mut stack = vec![root];
+    for _ in 0..100_000 {
+        let Some(id) = stack.pop() else { break };
+        if id.is_null() || !out.insert(id) {
+            continue;
+        }
+        stack.extend(k.at(id).parameters().filter(|p| !p.is_null()));
+    }
+}
+
+fn reach_contains(k: &Kernel, root: OpId, needle: OpId) -> bool {
+    let mut seen: Set<OpId> = Set::default();
+    let mut stack = vec![root];
+    for _ in 0..10_000 {
+        let Some(id) = stack.pop() else { break };
+        if id.is_null() || !seen.insert(id) {
+            continue;
+        }
+        if id == needle {
+            return true;
+        }
+        stack.extend(k.at(id).parameters().filter(|p| !p.is_null()));
+    }
+    false
+}
+
+/// Strip value-preserving casts/bitcasts, and split a multiplication tree into
+/// its multiplicative factors. A cast around a product is opened so an operand
+/// whose value was rounded to f16 before the product still exposes its code and
+/// scale; a cast around a non-product stays part of that factor.
+fn collect_mul_factors(k: &Kernel, value: OpId, out: &mut Vec<OpId>) {
+    let mut stripped = value;
+    while let Op::Cast { x, .. } | Op::Bitcast { x, .. } = *k.at(stripped) {
+        stripped = x;
+    }
+    if let Op::Binary { x, y, bop: BOp::Mul } = *k.at(stripped) {
+        collect_mul_factors(k, x, out);
+        collect_mul_factors(k, y, out);
+    } else {
+        out.push(value);
+    }
+}
+
+/// The run length over which a factor is constant along the contraction. The
+/// contraction leaf has period 1; every other leaf and constant is invariant.
+fn factor_period(k: &Kernel, id: OpId, k_leaf: OpId, k_extent: Dim, depth: usize) -> Option<Dim> {
+    if depth > 64 {
+        return None;
+    }
+    if id == k_leaf {
+        return Some(Dim::from(1));
+    }
+    let max = Dim::from(i64::MAX);
+    match *k.at(id) {
+        Op::Param { .. } | Op::Const(_) | Op::Storage { .. } | Op::Range { .. } | Op::Loop { .. } | Op::Unroll { .. } => {
+            Some(max)
+        }
+        Op::Cast { x, .. } | Op::Bitcast { x, .. } | Op::Unary { x, .. } => factor_period(k, x, k_leaf, k_extent, depth + 1),
+        Op::Index { vec, .. } => factor_period(k, vec, k_leaf, k_extent, depth + 1),
+        Op::Copy { src, .. } => factor_period(k, src, k_leaf, k_extent, depth + 1),
+        Op::Load { src_idx, .. } => factor_period(k, src_idx, k_leaf, k_extent, depth + 1),
+        Op::Select { if_true, .. } => factor_period(k, if_true, k_leaf, k_extent, depth + 1),
+        Op::Binary { x, y, bop } => match bop {
+            BOp::Mod => Some(Dim::from(1)),
+            BOp::Div => {
+                if let Op::Const(c) = k.at(y)
+                    && let Some(d) = c.as_dim()
+                    && d > 0
+                {
+                    let p = factor_period(k, x, k_leaf, k_extent, depth + 1)?;
+                    return Some(if p == Dim::from(1) { d } else { p.min(d) });
+                }
+                let a = factor_period(k, x, k_leaf, k_extent, depth + 1)?;
+                let b = factor_period(k, y, k_leaf, k_extent, depth + 1)?;
+                Some(a.min(b))
+            }
+            BOp::BitShiftRight => {
+                if let Op::Const(c) = k.at(y)
+                    && let Some(sh) = c.as_integer().filter(|sh| (1..63).contains(sh))
+                {
+                    let p = factor_period(k, x, k_leaf, k_extent, depth + 1)?;
+                    let d = 1i64 << sh;
+                    return Some(if p == Dim::from(1) { d } else { p.min(d) });
+                }
+                let a = factor_period(k, x, k_leaf, k_extent, depth + 1)?;
+                let b = factor_period(k, y, k_leaf, k_extent, depth + 1)?;
+                Some(a.min(b))
+            }
+            BOp::Mul => match (k.at(x), k.at(y)) {
+                (Op::Const(_), _) => factor_period(k, y, k_leaf, k_extent, depth + 1),
+                (_, Op::Const(_)) => factor_period(k, x, k_leaf, k_extent, depth + 1),
+                _ => {
+                    let a = factor_period(k, x, k_leaf, k_extent, depth + 1)?;
+                    let b = factor_period(k, y, k_leaf, k_extent, depth + 1)?;
+                    Some(a.min(b))
+                }
+            },
+            _ => {
+                let a = factor_period(k, x, k_leaf, k_extent, depth + 1)?;
+                let b = factor_period(k, y, k_leaf, k_extent, depth + 1)?;
+                Some(a.min(b))
+            }
+        },
+        _ => Some(max),
+    }
+}
+
+/// A product split into the two operands' `(code, scale)` chains, with the
+/// coordinate leaves each chain substitutes.
+#[derive(Debug, Clone)]
+struct FactorAnalysis {
+    a: Quant,
+    b: Quant,
+    a_mn: OpId,
+    b_mn: OpId,
+    k_leaf: OpId,
+    k_extent: Dim,
+    n_key: OpId,
+    m_key: Option<OpId>,
+}
+
+fn make_factor_chain(k: &Kernel, value: OpId, mn: OpId, k_leaf: OpId, k_extent: Dim) -> Chain {
+    let ops: Vec<(OpId, Op)> = Chain::reach(k, value).into_iter().map(|id| (id, k.at(id).clone())).collect();
+    Chain { value, root: mn, ops, mn, k_leaf, k_extent }
+}
+
+/// Find the output coordinate expression carried by a group of multiplicative
+/// factors: an affine value whose output-axis keys are exactly `expected`, and
+/// which does not depend on the contraction coordinate. Among such expressions
+/// the one with the smallest stride on the output's inner axis is the row
+/// coordinate (other candidates are scaled row indices such as a byte/block
+/// offset).
+fn factor_row_leaf(
+    k: &Kernel,
+    factors: &[OpId],
+    expected_axes: &[OpId],
+    n_key: OpId,
+    k_leaf: OpId,
+    c_map: &Map<OpId, (Dim, Dim)>,
+) -> Option<OpId> {
+    let mut reach_sets: Vec<Set<OpId>> = Vec::with_capacity(factors.len());
+    for &f in factors {
+        let mut s = Set::default();
+        collect_reach(k, f, &mut s);
+        reach_sets.push(s);
+    }
+    let (first, rest) = reach_sets.split_first()?;
+    let mut common: Vec<OpId> = first.iter().copied().filter(|id| rest.iter().all(|s| s.contains(id))).collect();
+    common.sort_by_key(|id| id.0);
+    let mut best: Option<(i64, OpId)> = None;
+    for id in common {
+        if id.is_null() || id == k_leaf || reach_contains(k, id, k_leaf) {
+            continue;
+        }
+        let Some(map) = k.get_strides(id) else {
+            continue;
+        };
+        let mut keys: Vec<OpId> = map.keys().copied().filter(|&v| expected_axes.contains(&v)).collect();
+        keys.sort_by_key(|id| id.0);
+        let mut want = expected_axes.to_vec();
+        want.sort_by_key(|id| id.0);
+        if keys != want {
+            continue;
+        }
+        if map.get(&k_leaf).is_some() {
+            continue;
+        }
+        let n_stride = map.get(&n_key).map_or(i64::MAX, |&(_, s)| s.abs());
+        let _ = c_map;
+        if best.is_none_or(|(bs, _)| n_stride < bs) {
+            best = Some((n_stride, id));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+fn analyze_factors(
+    k: &Kernel,
+    product: OpId,
+    loop_id: OpId,
+    reduce_axis: Option<OpId>,
+    c_map: &Map<OpId, (Dim, Dim)>,
+    k_extent: Dim,
+) -> Option<FactorAnalysis> {
+    let mut factors = Vec::new();
+    collect_mul_factors(k, product, &mut factors);
+    if factors.len() < 2 {
+        return None;
+    }
+    let out_axes: Vec<OpId> = c_map
+        .keys()
+        .copied()
+        .filter(|&v| !v.is_null() && matches!(k.at(v), Op::Range { .. } | Op::Unroll { .. }))
+        .collect();
+    if out_axes.is_empty() {
+        return None;
+    }
+    let mut reaches: Vec<Set<OpId>> = Vec::with_capacity(factors.len());
+    for &f in &factors {
+        let mut s = Set::default();
+        collect_reach(k, f, &mut s);
+        reaches.push(s);
+    }
+
+    // The contraction coordinate: the pre-split loop variable, or after a
+    // split the common expression combining the outer loop and the K lane.
+    let k_leaf = if let Some(lane) = reduce_axis {
+        let mut common: Vec<OpId> =
+            reaches[0].iter().copied().filter(|id| reaches[1..].iter().all(|s| s.contains(id))).collect();
+        common.sort_by_key(|id| id.0);
+        let mut best = None;
+        let mut best_vars = 0usize;
+        for id in common {
+            let Some(map) = k.get_strides(id) else {
+                continue;
+            };
+            if !map.contains_key(&lane) || id == lane {
+                continue;
+            }
+            let vars = map.keys().filter(|v| !v.is_null()).count();
+            if vars > best_vars {
+                best_vars = vars;
+                best = Some(id);
+            }
+        }
+        best.unwrap_or(lane)
+    } else {
+        loop_id
+    };
+
+    // The output's inner (unit-stride, tile-lane when split) axis. Factors
+    // carrying it are the B operand; the rest are A.
+    let mut axis_candidates: Vec<(i64, i64, OpId)> = out_axes
+        .iter()
+        .copied()
+        .filter(|axis| reaches.iter().any(|s| s.contains(axis)) && !reaches.iter().all(|s| s.contains(axis)))
+        .filter_map(|axis| {
+            let &(_, stride) = c_map.get(&axis)?;
+            Some((i64::from(stride != 1), stride.abs(), axis))
+        })
+        .collect();
+    axis_candidates.sort_by_key(|&(not_one, stride, axis)| {
+        let len = match *k.at(axis) {
+            Op::Range { .. } | Op::Unroll { .. } => {
+                // Larger axes are the inner dimension when strides tie.
+                c_map.get(&axis).map_or(0, |&(l, _)| l)
+            }
+            _ => 0,
+        };
+        (not_one, stride, -len, axis.0)
+    });
+    let n_key = axis_candidates.first()?.2;
+    let mut a_factors = Vec::new();
+    let mut b_factors = Vec::new();
+    for (i, &f) in factors.iter().enumerate() {
+        if reaches[i].contains(&n_key) {
+            b_factors.push(f);
+        } else {
+            a_factors.push(f);
+        }
+    }
+    if a_factors.is_empty() || b_factors.is_empty() {
+        return None;
+    }
+
+    let axes_of = |group: &[OpId]| -> Vec<OpId> {
+        let mut keys = Vec::new();
+        for axis in &out_axes {
+            if group.iter().any(|&f| {
+                let mut s = Set::default();
+                collect_reach(k, f, &mut s);
+                s.contains(axis)
+            }) {
+                keys.push(*axis);
+            }
+        }
+        keys
+    };
+    let a_axes = axes_of(&a_factors);
+    let b_axes = axes_of(&b_factors);
+    let b_mn = factor_row_leaf(k, &b_factors, &b_axes, n_key, k_leaf, c_map)?;
+    let a_only: Vec<OpId> = a_axes.iter().copied().filter(|axis| !b_axes.contains(axis)).collect();
+    let a_broadcast = a_only.is_empty();
+    let a_mn = if a_broadcast {
+        OpId::NULL
+    } else {
+        factor_row_leaf(k, &a_factors, &a_axes, n_key, k_leaf, c_map)?
+    };
+    let m_key = if a_broadcast {
+        None
+    } else {
+        // The outer M axis: the A-only output axis with the larger stride, or
+        // the only one when the A tile is one dimensional.
+        let mut keys = a_only;
+        keys.sort_by_key(|&axis| {
+            c_map
+                .get(&axis)
+                .map_or(0, |&(_, stride)| -stride.abs())
+        });
+        keys.first().copied()
+    };
+
+    let operand_quant = |group: &[OpId], mn: OpId| -> Option<Quant> {
+        let mut code = None;
+        let mut scale = None;
+        for &f in group {
+            let p = factor_period(k, f, k_leaf, k_extent, 0)?;
+            let chain = make_factor_chain(k, f, mn, k_leaf, k_extent);
+            if p >= Q8_1_GROUP {
+                if scale.is_some() {
+                    return None;
+                }
+                scale = Some(chain);
+            } else {
+                if code.is_some() {
+                    return None;
+                }
+                code = Some(chain);
+            }
+        }
+        Some(Quant { code: code?, scale: scale? })
+    };
+    let a = operand_quant(&a_factors, a_mn)?;
+    let b = operand_quant(&b_factors, b_mn)?;
+    Some(FactorAnalysis {
+        a,
+        b,
+        a_mn,
+        b_mn,
+        k_leaf,
+        k_extent,
+        n_key,
+        m_key,
+    })
 }
 
 /// The two leaves an operand's element index is composed of: the row/column
@@ -632,7 +997,18 @@ struct Region {
     k: Dim,
 }
 
-/// One output store of a tiled region and the cast chain from the
+/// One value step from an accumulator load to an output store: a cast, a
+/// bitcast, or a select whose accumulator arm is kept and whose other arm is
+/// an independent scalar/vector value (the zeroing mask around a guarded
+/// accumulator). Stored outermost first, like the old cast-only chain.
+#[derive(Debug, Clone)]
+enum EpiStep {
+    Cast(crate::DType),
+    Bitcast(crate::DType),
+    Select { cond: OpId, other: OpId, keep_true: bool },
+}
+
+/// One output store of a tiled region and the value chain from the
 /// accumulator to it.
 #[derive(Debug, Clone)]
 struct Epi {
@@ -640,12 +1016,90 @@ struct Epi {
     dst: OpId,
     /// Cast dtypes, outermost first.
     chain: Vec<crate::DType>,
+    /// Full value path from the output store to the accumulator load,
+    /// outermost first (casts, bitcasts, and accumulator-armed selects).
+    steps: Vec<EpiStep>,
     /// Non-lane index terms and the constant offset.
     fixed: Vec<(OpId, Dim)>,
     offset: Dim,
     /// Output strides of the m and n lane axes.
     m: Dim,
     n: Dim,
+}
+
+fn depends_on_acc(k: &Kernel, id: OpId, acc: OpId) -> bool {
+    let mut stack = vec![id];
+    let mut seen: Set<OpId> = Set::default();
+    for _ in 0..1024 {
+        let Some(cur) = stack.pop() else { return false };
+        if cur.is_null() || !seen.insert(cur) {
+            continue;
+        }
+        match k.at(cur) {
+            Op::Load { src, .. } if *src == acc => return true,
+            Op::Param { .. } | Op::Const(_) | Op::Storage { .. } | Op::Range { .. } | Op::Loop { .. } | Op::Unroll { .. } => {}
+            op => stack.extend(op.parameters()),
+        }
+    }
+    false
+}
+
+/// Follow one output value from `value` down to a load of `acc`, collecting
+/// casts, bitcasts, and accumulator-armed selects along the way.
+fn acc_epilogue_path(k: &Kernel, value: OpId, acc: OpId) -> Option<(Vec<EpiStep>, Vec<crate::DType>, OpId)> {
+    fn walk(k: &Kernel, val: OpId, acc: OpId, depth: usize) -> Option<(Vec<EpiStep>, Vec<crate::DType>, OpId)> {
+        if depth > 64 {
+            return None;
+        }
+        match *k.at(val) {
+            Op::Load { src, .. } if src == acc => Some((Vec::new(), Vec::new(), val)),
+            Op::Cast { x, dtype } => {
+                let (mut steps, mut chain, load) = walk(k, x, acc, depth + 1)?;
+                steps.insert(0, EpiStep::Cast(dtype));
+                chain.insert(0, dtype);
+                Some((steps, chain, load))
+            }
+            Op::Bitcast { x, dtype } => {
+                let (mut steps, mut chain, load) = walk(k, x, acc, depth + 1)?;
+                steps.insert(0, EpiStep::Bitcast(dtype));
+                chain.insert(0, dtype);
+                Some((steps, chain, load))
+            }
+            Op::Select { cond, if_true, if_false } => {
+                if let Some((mut steps, chain, load)) = walk(k, if_true, acc, depth + 1)
+                    && !depends_on_acc(k, if_false, acc)
+                {
+                    steps.insert(0, EpiStep::Select { cond, other: if_false, keep_true: true });
+                    return Some((steps, chain, load));
+                }
+                if let Some((mut steps, chain, load)) = walk(k, if_false, acc, depth + 1)
+                    && !depends_on_acc(k, if_true, acc)
+                {
+                    steps.insert(0, EpiStep::Select { cond, other: if_true, keep_true: false });
+                    return Some((steps, chain, load));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+    walk(k, value, acc, 0)
+}
+
+fn emit_epi_steps(kernel: &mut Kernel, before: OpId, mut elem: OpId, steps: &[EpiStep]) -> OpId {
+    for step in steps.iter().rev() {
+        elem = match *step {
+            EpiStep::Cast(dtype) => kernel.insert_before(before, Op::Cast { x: elem, dtype }),
+            EpiStep::Bitcast(dtype) => kernel.insert_before(before, Op::Bitcast { x: elem, dtype }),
+            EpiStep::Select { cond, other, keep_true: true } => {
+                kernel.insert_before(before, Op::Select { cond, if_true: elem, if_false: other })
+            }
+            EpiStep::Select { cond, other, keep_true: false } => {
+                kernel.insert_before(before, Op::Select { cond, if_true: other, if_false: elem })
+            }
+        };
+    }
+    elem
 }
 
 /// A matmul region already tiled by `split`: the update is
@@ -780,8 +1234,13 @@ impl Optimization for Tensorize {
             // counts the IR the earlier splits grew) returns NULL without
             // touching the kernel; the candidate is then the valid
             // partially-split kernel, not a tiling this plan promised.
-            let sm = kernel.split(m, SplitMode::Unroll, m_lanes);
-            let sn = if sm.is_null() {
+            let sm = if m.is_null() {
+                OpId::NULL
+            } else {
+                kernel.split(m, SplitMode::Unroll, m_lanes)
+            };
+            let m_ok = m.is_null() || !sm.is_null();
+            let sn = if !m_ok {
                 OpId::NULL
             } else {
                 kernel.split(n, SplitMode::Unroll, n_lanes)
@@ -801,13 +1260,15 @@ impl Optimization for Tensorize {
                     kernel.ops.len()
                 );
             }
-            if sm.is_null() || sn.is_null() || sk.is_null() {
+            if !m_ok || sn.is_null() || sk.is_null() {
                 return;
             }
             // The tile grid this plan asked for, in the orientation it named:
             // a transposed plan's m lanes are the form's n lanes.
             let want = if transposed {
                 (Dim::from(n_lanes) / fm, Dim::from(m_lanes) / fn_, Dim::from(k_lanes) / fk)
+            } else if m.is_null() {
+                (Dim::from(1), Dim::from(n_lanes) / fn_, Dim::from(k_lanes) / fk)
             } else {
                 (Dim::from(m_lanes) / fm, Dim::from(n_lanes) / fn_, Dim::from(k_lanes) / fk)
             };
@@ -1594,19 +2055,34 @@ fn coop_fill_tile(
     let per_row = chunk / Dim::from(unit);
     let total = rows * per_row;
     let steps = (total + threads - 1) / threads;
-    let step = put(kernel, Op::Unroll { axis, len: u16::try_from(steps).expect("word fill step count") });
-    let th = put(kernel, Op::Const(Constant::idx(threads)));
-    let st = put(kernel, Op::Binary { x: step, y: th, bop: BOp::Mul });
-    let w = put(kernel, Op::Binary { x: tid, y: st, bop: BOp::Add });
-    // A tile smaller than the block leaves threads past its end: the last step
-    // wraps instead of overrunning, writing the same value at the same address
-    // (a repeat, not a race).
-    let w = if total % threads != 0 {
-        let ct = put(kernel, Op::Const(Constant::idx(total)));
-        put(kernel, Op::Binary { x: w, y: ct, bop: BOp::Mod })
+    let (w, guarded) = if steps == Dim::from(1) {
+        // One step: a tile smaller than the block skips the idle threads
+        // instead of wrapping them onto a duplicate of the same write.
+        if total % threads != 0 {
+            let ct = put(kernel, Op::Const(Constant::idx(total)));
+            let cond = put(kernel, Op::Binary { x: tid, y: ct, bop: BOp::Cmplt });
+            (tid, Some(cond))
+        } else {
+            (tid, None)
+        }
     } else {
-        w
+        let step = put(kernel, Op::Unroll { axis, len: u16::try_from(steps).expect("word fill step count") });
+        let th = put(kernel, Op::Const(Constant::idx(threads)));
+        let st = put(kernel, Op::Binary { x: step, y: th, bop: BOp::Mul });
+        let w = put(kernel, Op::Binary { x: tid, y: st, bop: BOp::Add });
+        // A tile not divisible by the block wraps the last step onto the same
+        // addresses instead of overrunning.
+        let w = if total % threads != 0 {
+            let ct = put(kernel, Op::Const(Constant::idx(total)));
+            put(kernel, Op::Binary { x: w, y: ct, bop: BOp::Mod })
+        } else {
+            w
+        };
+        (w, None)
     };
+    if let Some(cond) = guarded {
+        put(kernel, Op::Loop { len: cond });
+    }
     let prc = put(kernel, Op::Const(Constant::idx(per_row)));
     let r = put(kernel, Op::Binary { x: w, y: prc, bop: BOp::Div });
     let c = put(kernel, Op::Binary { x: w, y: prc, bop: BOp::Mod });
@@ -1622,47 +2098,58 @@ fn coop_fill_tile(
     let cst = put(kernel, Op::Const(Constant::idx(stride)));
     let mut base = put(kernel, Op::Binary { x: r, y: cst, bop: BOp::Mul });
     base = put(kernel, Op::Binary { x: base, y: cw, bop: BOp::Add });
-    let Some(word) = word else {
+    if let Some(word) = word {
+        // The chain's own word load at this element: the fill stages the packed
+        // operand without knowing the format, only its width.
+        let q = quant.code.clone_op_at_coords(kernel, before, row, kk, word.load);
+        if quant.byte_word(word) {
+            put(kernel, Op::Store { dst: tile, dst_idx: base, src: q });
+        } else {
+            assert!(
+                word.bits == 2
+                    && ((word.codes == 4 && word.dtype == DType::U8) || (word.codes == 8 && word.dtype == DType::U16)),
+                "the packed word fill unpacks two-bit codes in four-code bytes or eight-code halfwords"
+            );
+            // The word's codes index the table `i - zero`; the mask and prmt
+            // selectors expand either four byte codes or eight halfword codes
+            // into centered signed bytes.
+            let qu = if word.dtype == DType::U8 {
+                put(kernel, Op::Cast { x: q, dtype: DType::U32 })
+            } else {
+                let qs = put(kernel, Op::Bitcast { x: q, dtype: DType::I16 });
+                let qi = put(kernel, Op::Cast { x: qs, dtype: DType::I32 });
+                put(kernel, Op::Bitcast { x: qi, dtype: DType::U32 })
+            };
+            let mut table = 0u32;
+            for i in 0..4i32 {
+                table |= u32::from((i - word.zero) as u8) << (8 * i as u32);
+            }
+            let tb = put(kernel, Op::Const(Constant::new(table)));
+            let two = put(kernel, Op::Const(Constant::new(2u32)));
+            let mask = put(kernel, Op::Const(Constant::new(0x7777u32)));
+            let sel_even = put(kernel, Op::Const(Constant::new(0x5140u32)));
+            let even = put(kernel, Op::Binary { x: qu, y: mask, bop: BOp::BitAnd });
+            let qe = put(kernel, Op::PTX(Box::new(PTXOp::Prmt { a: tb, b: tb, c: even })));
+            let sh = put(kernel, Op::Binary { x: qu, y: two, bop: BOp::BitShiftRight });
+            let odd = put(kernel, Op::Binary { x: sh, y: mask, bop: BOp::BitAnd });
+            let qo = put(kernel, Op::PTX(Box::new(PTXOp::Prmt { a: tb, b: tb, c: odd })));
+            let qx = put(kernel, Op::PTX(Box::new(PTXOp::Prmt { a: qe, b: qo, c: sel_even })));
+            put(kernel, Op::Store { dst: tile, dst_idx: base, src: qx });
+            if word.codes == 8 {
+                let sel_odd = put(kernel, Op::Const(Constant::new(0x7362u32)));
+                let qy = put(kernel, Op::PTX(Box::new(PTXOp::Prmt { a: qe, b: qo, c: sel_odd })));
+                let one = put(kernel, Op::Const(Constant::idx(1i64)));
+                let base1 = put(kernel, Op::Binary { x: base, y: one, bop: BOp::Add });
+                put(kernel, Op::Store { dst: tile, dst_idx: base1, src: qy });
+            }
+        }
+    } else {
         // No code word: pack the four codes of this operand word by hand.
         let packed = packed_word4(kernel, before, quant, row, kk);
         put(kernel, Op::Store { dst: tile, dst_idx: base, src: packed });
-        return coop_fill_scales(kernel, before, tid, quant, row_off, k_off, rows, chunk, threads, tile, stride, scale_col, axis);
-    };
-    // The chain's own word load at this element: the fill stages the packed
-    // operand without knowing the format, only its width.
-    let q = quant.code.clone_op_at_coords(kernel, before, row, kk, word.load);
-    if quant.byte_word(word) {
-        put(kernel, Op::Store { dst: tile, dst_idx: base, src: q });
-    } else {
-        assert!(
-            word.bits == 2 && word.codes == 8 && word.dtype == DType::U16,
-            "the packed word fill unpacks two-bit codes, eight to a sixteen-bit word"
-        );
-        // The reference reads the half signed and turns each pair of codes
-        // into a byte with the table `i - zero`, the code's centering.
-        let qs = put(kernel, Op::Bitcast { x: q, dtype: DType::I16 });
-        let qi = put(kernel, Op::Cast { x: qs, dtype: DType::I32 });
-        let qu = put(kernel, Op::Bitcast { x: qi, dtype: DType::U32 });
-        let mut table = 0u32;
-        for i in 0..4i32 {
-            table |= u32::from((i - word.zero) as u8) << (8 * i as u32);
-        }
-        let tb = put(kernel, Op::Const(Constant::new(table)));
-        let two = put(kernel, Op::Const(Constant::new(2u32)));
-        let mask = put(kernel, Op::Const(Constant::new(0x7777u32)));
-        let sel_even = put(kernel, Op::Const(Constant::new(0x5140u32)));
-        let sel_odd = put(kernel, Op::Const(Constant::new(0x7362u32)));
-        let even = put(kernel, Op::Binary { x: qu, y: mask, bop: BOp::BitAnd });
-        let qe = put(kernel, Op::PTX(Box::new(PTXOp::Prmt { a: tb, b: tb, c: even })));
-        let sh = put(kernel, Op::Binary { x: qu, y: two, bop: BOp::BitShiftRight });
-        let odd = put(kernel, Op::Binary { x: sh, y: mask, bop: BOp::BitAnd });
-        let qo = put(kernel, Op::PTX(Box::new(PTXOp::Prmt { a: tb, b: tb, c: odd })));
-        let qx = put(kernel, Op::PTX(Box::new(PTXOp::Prmt { a: qe, b: qo, c: sel_even })));
-        let qy = put(kernel, Op::PTX(Box::new(PTXOp::Prmt { a: qe, b: qo, c: sel_odd })));
-        put(kernel, Op::Store { dst: tile, dst_idx: base, src: qx });
-        let one = put(kernel, Op::Const(Constant::idx(1i64)));
-        let base1 = put(kernel, Op::Binary { x: base, y: one, bop: BOp::Add });
-        put(kernel, Op::Store { dst: tile, dst_idx: base1, src: qy });
+    }
+    if guarded.is_some() {
+        put(kernel, Op::EndLoop);
     }
     // ---- the per-group scales ----
     coop_fill_scales(kernel, before, tid, quant, row_off, k_off, rows, chunk, threads, tile, stride, scale_col, axis);
@@ -1698,16 +2185,30 @@ fn coop_fill_scales(
     let groups = chunk / Q8_1_GROUP;
     let stotal = rows * groups;
     let ssteps = (stotal + threads - 1) / threads;
-    let sstep = put(kernel, Op::Unroll { axis, len: u16::try_from(ssteps).expect("scale fill step count") });
-    let sth = put(kernel, Op::Const(Constant::idx(threads)));
-    let sst = put(kernel, Op::Binary { x: sstep, y: sth, bop: BOp::Mul });
-    let e = put(kernel, Op::Binary { x: tid, y: sst, bop: BOp::Add });
-    let e = if stotal % threads != 0 {
-        let ct = put(kernel, Op::Const(Constant::idx(stotal)));
-        put(kernel, Op::Binary { x: e, y: ct, bop: BOp::Mod })
+    let (e, guarded) = if ssteps == Dim::from(1) {
+        if stotal % threads != 0 {
+            let ct = put(kernel, Op::Const(Constant::idx(stotal)));
+            let cond = put(kernel, Op::Binary { x: tid, y: ct, bop: BOp::Cmplt });
+            (tid, Some(cond))
+        } else {
+            (tid, None)
+        }
     } else {
-        e
+        let sstep = put(kernel, Op::Unroll { axis, len: u16::try_from(ssteps).expect("scale fill step count") });
+        let sth = put(kernel, Op::Const(Constant::idx(threads)));
+        let sst = put(kernel, Op::Binary { x: sstep, y: sth, bop: BOp::Mul });
+        let e = put(kernel, Op::Binary { x: tid, y: sst, bop: BOp::Add });
+        let e = if stotal % threads != 0 {
+            let ct = put(kernel, Op::Const(Constant::idx(stotal)));
+            put(kernel, Op::Binary { x: e, y: ct, bop: BOp::Mod })
+        } else {
+            e
+        };
+        (e, None)
     };
+    if let Some(cond) = guarded {
+        put(kernel, Op::Loop { len: cond });
+    }
     let gc = put(kernel, Op::Const(Constant::idx(groups)));
     let sr = put(kernel, Op::Binary { x: e, y: gc, bop: BOp::Div });
     let sg = put(kernel, Op::Binary { x: e, y: gc, bop: BOp::Mod });
@@ -1727,6 +2228,9 @@ fn coop_fill_scales(
     at = put(kernel, Op::Binary { x: at, y: csc, bop: BOp::Add });
     at = put(kernel, Op::Binary { x: at, y: sg, bop: BOp::Add });
     put(kernel, Op::Store { dst: tile, dst_idx: at, src: bits });
+    if guarded.is_some() {
+        put(kernel, Op::EndLoop);
+    }
 }
 
 fn ldmatrix_lane_base(kernel: &mut Kernel, before: OpId, lane: OpId, rows: Dim, k: Dim, tile_rows: Dim) -> OpId {
@@ -2068,10 +2572,6 @@ fn s8_fit(shape: &TileShape, staged: bool, swizzle: bool, layout: (u16, u16, u16
     }
     let mt_w = mt / wm;
     let nt_w = nt / wn;
-    // One `ldmatrix.x4` covers two n-fragments of the A tile.
-    if mt_w % Dim::from(2) != 0 {
-        return false;
-    }
     let chunk = kt * fk;
     let groups = chunk / Q8_1_GROUP;
     if groups == 0 || chunk % Q8_1_GROUP != 0 {
@@ -2156,6 +2656,14 @@ fn tile_to_wmma_s8_cell(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: b
     let wb = qb.code_word(kernel);
     let rows_a = t.mt * fm;
     let rows_b = t.nt * fn_;
+    // A broadcast operand repeats one row over the whole staged tile, and a
+    // broadcast output only writes the first fragment row: staging the other
+    // rows is dead fill traffic.
+    let fill_a_rows = if t.a_m == 0 && t.epilogue.iter().all(|e| e.m == 0) {
+        Dim::from(1)
+    } else {
+        rows_a
+    };
     let (xt, yt) = if staged {
         (
             insert_scoped_storage(kernel, DType::U32, MemScope::Local, rows_a * xs),
@@ -2265,7 +2773,7 @@ fn tile_to_wmma_s8_cell(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: b
     let cgrp = kernel.insert_before(end, Op::Const(Constant::idx(groups)));
     let cpay = kernel.insert_before(end, Op::Const(Constant::idx(payload)));
     if staged {
-        coop_fill_tile(kernel, end, tid, qa, wa.as_ref(), a_roff, a_koff, rows_a, chunk, threads, xt, xs, 0, payload, 2);
+        coop_fill_tile(kernel, end, tid, qa, wa.as_ref(), a_roff, a_koff, fill_a_rows, chunk, threads, xt, xs, 0, payload, 2);
         coop_fill_tile(kernel, end, tid, qb, wb.as_ref(), b_roff, b_koff, rows_b, chunk, threads, yt, ys, groups, 0, 3);
         kernel.insert_before(end, Op::Barrier);
     }
@@ -2276,7 +2784,9 @@ fn tile_to_wmma_s8_cell(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: b
     // C words, so the zero is a bare scalar, not a packed fragment.
     let zero = kernel.insert_before(end, Op::Const(Constant::new(0i32)));
     let n_groups = usize::try_from(groups).expect("K groups per chunk");
-    let n_sub = usize::try_from(mt_w / 2).expect("fragment pairs per warp");
+    let n_pairs = usize::try_from(mt_w / 2).expect("fragment pairs per warp");
+    let has_odd = mt_w % 2 != 0;
+    let n_sub = n_pairs + usize::from(has_odd);
     let n_bands = usize::try_from(nt_w).expect("activation bands per warp");
     for g in 0..n_groups {
         let gv = kernel.insert_before(end, Op::Const(Constant::idx(i64::try_from(g).expect("K group"))));
@@ -2286,39 +2796,64 @@ fn tile_to_wmma_s8_cell(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: b
             kernel.insert_before(end, Op::Binary { x: gv, y: gw, bop: BOp::Mul })
         };
         for sub in 0..n_sub {
+            let single = has_odd && sub == n_pairs;
             let s16 = kernel.insert_before(end, Op::Const(Constant::idx(i64::try_from(sub * 2).expect("sub-tile") * fm)));
             // The two A fragments' words, indexed `fragment + 2 * K step`: a
             // staged tile hands all four back from one `ldmatrix.x4`, an
             // unstaged form reads each fragment word straight from the chain.
             let (aw0, aw1, aw2, aw3) = if staged {
-                let mut row = add_off(kernel, s16, warp_off_m);
-                row = kernel.insert_before(end, Op::Binary { x: row, y: lanerow, bop: BOp::Add });
-                let mut addr = kernel.insert_before(end, Op::Binary { x: row, y: cxs, bop: BOp::Mul });
-                addr = kernel.insert_before(end, Op::Binary { x: addr, y: g8, bop: BOp::Add });
-                let side = {
+                let mut addr;
+                if single {
+                    let seven = kernel.insert_before(end, Op::Const(Constant::idx(7i64)));
+                    let row8 = kernel.insert_before(end, Op::Binary { x: lane, y: seven, bop: BOp::BitAnd });
+                    let three = kernel.insert_before(end, Op::Const(Constant::idx(3i64)));
+                    let half = kernel.insert_before(end, Op::Binary { x: lane, y: three, bop: BOp::BitShiftRight });
+                    let one = kernel.insert_before(end, Op::Const(Constant::idx(1i64)));
+                    let half = kernel.insert_before(end, Op::Binary { x: half, y: one, bop: BOp::BitAnd });
                     let four = kernel.insert_before(end, Op::Const(Constant::idx(4i64)));
-                    kernel.insert_before(end, Op::Binary { x: lanehalf, y: four, bop: BOp::Mul })
-                };
-                addr = kernel.insert_before(end, Op::Binary { x: addr, y: side, bop: BOp::Add });
+                    let side = kernel.insert_before(end, Op::Binary { x: half, y: four, bop: BOp::Mul });
+                    let mut row = add_off(kernel, s16, warp_off_m);
+                    row = kernel.insert_before(end, Op::Binary { x: row, y: row8, bop: BOp::Add });
+                    addr = kernel.insert_before(end, Op::Binary { x: row, y: cxs, bop: BOp::Mul });
+                    addr = kernel.insert_before(end, Op::Binary { x: addr, y: g8, bop: BOp::Add });
+                    addr = kernel.insert_before(end, Op::Binary { x: addr, y: side, bop: BOp::Add });
+                } else {
+                    let mut row = add_off(kernel, s16, warp_off_m);
+                    row = kernel.insert_before(end, Op::Binary { x: row, y: lanerow, bop: BOp::Add });
+                    addr = kernel.insert_before(end, Op::Binary { x: row, y: cxs, bop: BOp::Mul });
+                    addr = kernel.insert_before(end, Op::Binary { x: addr, y: g8, bop: BOp::Add });
+                    let side = {
+                        let four = kernel.insert_before(end, Op::Const(Constant::idx(4i64)));
+                        kernel.insert_before(end, Op::Binary { x: lanehalf, y: four, bop: BOp::Mul })
+                    };
+                    addr = kernel.insert_before(end, Op::Binary { x: addr, y: side, bop: BOp::Add });
+                }
                 let frag = kernel.insert_before(
                     end,
                     Op::PTX(Box::new(PTXOp::VLdMatrix {
                         dims: LdMatrixDims::m8n8,
-                        num: LdMatrixNum::X4,
+                        num: if single { LdMatrixNum::X2 } else { LdMatrixNum::X4 },
                         trans: LdMatrixTrans::off,
                         dtype: LdMatrixType::b16,
                         src: xt,
                         addr,
                     })),
                 );
-                let aw0 = kernel.insert_before(end, Op::Index { vec: frag, idx: 0 });
-                let aw1 = kernel.insert_before(end, Op::Index { vec: frag, idx: 1 });
-                let aw2 = kernel.insert_before(end, Op::Index { vec: frag, idx: 2 });
-                let aw3 = kernel.insert_before(end, Op::Index { vec: frag, idx: 3 });
-                (aw0, aw1, aw2, aw3)
+                if single {
+                    let w0 = kernel.insert_before(end, Op::Index { vec: frag, idx: 0 });
+                    let w1 = kernel.insert_before(end, Op::Index { vec: frag, idx: 1 });
+                    (w0, w0, w1, w1)
+                } else {
+                    let aw0 = kernel.insert_before(end, Op::Index { vec: frag, idx: 0 });
+                    let aw1 = kernel.insert_before(end, Op::Index { vec: frag, idx: 1 });
+                    let aw2 = kernel.insert_before(end, Op::Index { vec: frag, idx: 2 });
+                    let aw3 = kernel.insert_before(end, Op::Index { vec: frag, idx: 3 });
+                    (aw0, aw1, aw2, aw3)
+                }
             } else {
                 let mut words = [OpId::NULL; 4];
-                for f in 0..2usize {
+                let frags = if single { 1usize } else { 2usize };
+                for f in 0..frags {
                     // The fragment's row: this lane holds row `lane / 4` of it.
                     for h in 0..2usize {
                         let mut row = add_off(kernel, s16, warp_off_m);
@@ -2341,6 +2876,10 @@ fn tile_to_wmma_s8_cell(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: b
                         words[f + 2 * h] = packed_word4(kernel, end, qa, row, k);
                     }
                 }
+                if single {
+                    words[1] = words[0];
+                    words[3] = words[2];
+                }
                 (words[0], words[1], words[2], words[3])
             };
             // The two A fragments' group scales.
@@ -2352,20 +2891,25 @@ fn tile_to_wmma_s8_cell(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: b
                 i0 = kernel.insert_before(end, Op::Binary { x: i0, y: gv, bop: BOp::Add });
                 let w0 = kernel.insert_before(end, Op::Load { src: xt, src_idx: i0 });
                 let d0 = kernel.insert_before(end, Op::Bitcast { x: w0, dtype: DType::F32 });
-                let eight = kernel.insert_before(end, Op::Const(Constant::idx(fm)));
-                let mut i1 = kernel.insert_before(end, Op::Binary { x: crow, y: eight, bop: BOp::Add });
-                i1 = kernel.insert_before(end, Op::Binary { x: i1, y: cxs, bop: BOp::Mul });
-                i1 = kernel.insert_before(end, Op::Binary { x: i1, y: cpay, bop: BOp::Add });
-                i1 = kernel.insert_before(end, Op::Binary { x: i1, y: gv, bop: BOp::Add });
-                let w1 = kernel.insert_before(end, Op::Load { src: xt, src_idx: i1 });
-                let d1 = kernel.insert_before(end, Op::Bitcast { x: w1, dtype: DType::F32 });
-                (d0, d1)
+                if single {
+                    (d0, d0)
+                } else {
+                    let eight = kernel.insert_before(end, Op::Const(Constant::idx(fm)));
+                    let mut i1 = kernel.insert_before(end, Op::Binary { x: crow, y: eight, bop: BOp::Add });
+                    i1 = kernel.insert_before(end, Op::Binary { x: i1, y: cxs, bop: BOp::Mul });
+                    i1 = kernel.insert_before(end, Op::Binary { x: i1, y: cpay, bop: BOp::Add });
+                    i1 = kernel.insert_before(end, Op::Binary { x: i1, y: gv, bop: BOp::Add });
+                    let w1 = kernel.insert_before(end, Op::Load { src: xt, src_idx: i1 });
+                    let d1 = kernel.insert_before(end, Op::Bitcast { x: w1, dtype: DType::F32 });
+                    (d0, d1)
+                }
             } else {
                 let kg =
                     kernel.insert_before(end, Op::Const(Constant::idx(Dim::from(i64::try_from(g).expect("group")) * Q8_1_GROUP)));
                 let k = kernel.insert_before(end, Op::Binary { x: kg, y: a_koff, bop: BOp::Add });
                 let mut s = [OpId::NULL; 2];
-                for (f, slot) in s.iter_mut().enumerate() {
+                let frags = if single { 1usize } else { 2usize };
+                for (f, slot) in s.iter_mut().enumerate().take(frags) {
                     let mut row = add_off(kernel, s16, warp_off_m);
                     let foff = kernel.insert_const_idx_before(end, Dim::from(f as i64) * fm);
                     row = kernel.insert_before(end, Op::Binary { x: row, y: foff, bop: BOp::Add });
@@ -2377,6 +2921,9 @@ fn tile_to_wmma_s8_cell(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: b
                     } else {
                         kernel.insert_before(end, Op::Cast { x: v, dtype: DType::F32 })
                     };
+                }
+                if single {
+                    s[1] = s[0];
                 }
                 (s[0], s[1])
             };
@@ -2454,7 +3001,8 @@ fn tile_to_wmma_s8_cell(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: b
                     }
                     (s[0], s[1])
                 };
-                for par in 0..2usize {
+                let pars = if single { 1usize } else { 2usize };
+                for par in 0..pars {
                     let (aw, aw_next) = if par == 0 { (aw0, aw2) } else { (aw1, aw3) };
                     let c0 = kernel
                         .insert_before(end, Op::Wmma { dims: v.dims, layout: v.layout, dtype: v.dtype, a: aw, b: b0, c: zero });
@@ -2543,18 +3091,18 @@ fn scatter_epilogue(
         if !warp_off_n.is_null() {
             col = kernel.insert_before(epi.store, Op::Binary { x: col, y: warp_off_n, bop: BOp::Add });
         }
-        let mut elem = kernel.insert_before(epi.store, Op::Load { src: t.acc, src_idx: idx });
-        for dtype in epi.chain.iter().rev() {
-            elem = kernel.insert_before(epi.store, Op::Cast { x: elem, dtype: *dtype });
-        }
+        let elem = kernel.insert_before(epi.store, Op::Load { src: t.acc, src_idx: idx });
+        let elem = emit_epi_steps(kernel, epi.store, elem, &epi.steps);
         let mut addr = base_expr(kernel, epi.store, &epi.fixed, epi.offset, 0);
-        let rowt = if epi.m != 1 {
-            let st = kernel.insert_const_idx_before(epi.store, epi.m);
-            kernel.insert_before(epi.store, Op::Binary { x: row, y: st, bop: BOp::Mul })
-        } else {
-            row
-        };
-        addr = kernel.insert_before(epi.store, Op::Binary { x: addr, y: rowt, bop: BOp::Add });
+        if epi.m != 0 {
+            let rowt = if epi.m != 1 {
+                let st = kernel.insert_const_idx_before(epi.store, epi.m);
+                kernel.insert_before(epi.store, Op::Binary { x: row, y: st, bop: BOp::Mul })
+            } else {
+                row
+            };
+            addr = kernel.insert_before(epi.store, Op::Binary { x: addr, y: rowt, bop: BOp::Add });
+        }
         let colt = if epi.n != 1 {
             let st = kernel.insert_const_idx_before(epi.store, epi.n);
             kernel.insert_before(epi.store, Op::Binary { x: col, y: st, bop: BOp::Mul })
@@ -2562,7 +3110,18 @@ fn scatter_epilogue(
             col
         };
         addr = kernel.insert_before(epi.store, Op::Binary { x: addr, y: colt, bop: BOp::Add });
+        let guarded = if epi.m == 0 {
+            let z = kernel.insert_const_idx_before(epi.store, 0i64);
+            let cond = kernel.insert_before(epi.store, Op::Binary { x: gid, y: z, bop: BOp::Eq });
+            kernel.insert_before(epi.store, Op::Loop { len: cond });
+            true
+        } else {
+            false
+        };
         kernel.insert_before(epi.store, Op::Store { dst: epi.dst, dst_idx: addr, src: elem });
+        if guarded {
+            kernel.insert_before(epi.store, Op::EndLoop);
+        }
     }
 }
 
@@ -3534,10 +4093,7 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
                         kernel.insert_before(anchor, Op::Binary { x: sum, y: val, bop: BOp::Add })
                     };
                 }
-                let mut elem = sum;
-                for dtype in epi.chain.iter().rev() {
-                    elem = kernel.insert_before(anchor, Op::Cast { x: elem, dtype: *dtype });
-                }
+                let elem = emit_epi_steps(kernel, anchor, sum, &epi.steps);
                 let mut addr = base_expr(kernel, anchor, &epi.fixed, epi.offset, 0);
                 let mm = if epi.m == 1 {
                     m
@@ -3601,10 +4157,8 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
                 let slots_c = kernel.insert_const_idx_before(epi.store, t.slots);
                 idx = kernel.insert_before(epi.store, Op::Binary { x: idx, y: slots_c, bop: BOp::Mul });
                 idx = kernel.insert_before(epi.store, Op::Binary { x: idx, y: sl, bop: BOp::Add });
-                let mut elem = kernel.insert_before(epi.store, Op::Load { src: t.acc, src_idx: idx });
-                for dtype in epi.chain.iter().rev() {
-                    elem = kernel.insert_before(epi.store, Op::Cast { x: elem, dtype: *dtype });
-                }
+                let elem = kernel.insert_before(epi.store, Op::Load { src: t.acc, src_idx: idx });
+                let elem = emit_epi_steps(kernel, epi.store, elem, &epi.steps);
                 // Address: `base + (tm*fm + slot_row*drow)*m + (tn*fn +
                 // slot_col*dcol)*n`, plus the warp's window and lane.
                 let mut addr = base_expr(kernel, epi.store, &epi.fixed, epi.offset, 0);
@@ -4067,63 +4621,28 @@ impl Kernel {
                 id = self.next_op(id);
             }
             for (red, op) in self.iter_unordered() {
-                let Op::Reduce { x: red_src, rop: BOp::Add, .. } = *op else {
+                let Op::Reduce { x: red_src, rop: BOp::Add, reduce_axis } = *op else {
                     continue;
                 };
                 let mut v = red_src;
                 while let Op::Cast { x, .. } | Op::Bitcast { x, .. } = *self.at(v) {
                     v = x;
                 }
-                let Op::Binary { x: la, y: lb, bop: BOp::Mul } = *self.at(v) else {
-                    continue;
-                };
-                let (Some((a_src, a_chain, a_idx)), Some((b_src, b_chain, b_idx))) =
-                    (operand_view(self, la, true), operand_view(self, lb, true))
-                else {
-                    if std::env::var("ZYX_TD").is_ok() {
-                        let ka = Chain::at(self, la);
-                        let kb = Chain::at(self, lb);
-                        eprintln!(
-                            "TD operand_view failed: la={:?} lb={:?} ca={:?} cb={:?}",
-                            self.at(la),
-                            self.at(lb),
-                            ka.map(|c| c.ops.len()),
-                            kb.map(|c| c.ops.len())
-                        );
+                let direct = if let Op::Binary { x: la, y: lb, bop: BOp::Mul } = *self.at(v) {
+                    if let (Some((a_src, a_chain, a_idx)), Some((b_src, b_chain, b_idx))) =
+                        (operand_view(self, la, true), operand_view(self, lb, true))
+                    {
+                        if let (Some(a_map), Some(b_map)) = (self.get_strides(a_idx), self.get_strides(b_idx)) {
+                            Some((la, lb, a_src, a_chain, a_idx, b_src, b_chain, b_idx, a_map, b_map))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
                     }
-                    continue;
+                } else {
+                    None
                 };
-                let (Some(a_map), Some(b_map)) = (self.get_strides(a_idx), self.get_strides(b_idx)) else {
-                    continue;
-                };
-                // The contraction lane is the unroll axis both operands share;
-                // m and n are the remaining unroll axis of each.
-                let unroll_keys = |map: &Map<OpId, (Dim, Dim)>| -> Vec<(OpId, u16)> {
-                    map.keys()
-                        .filter(|&&var| !var.is_null())
-                        .filter_map(|&var| match *self.at(var) {
-                            Op::Unroll { len, .. } => Some((var, len)),
-                            _ => None,
-                        })
-                        .collect()
-                };
-                let a_unrolls = unroll_keys(&a_map);
-                let b_unrolls = unroll_keys(&b_map);
-                let Some(&(k_var, k_len_u16)) = a_unrolls.iter().find(|(v, _)| b_unrolls.iter().any(|(w, _)| w == v)) else {
-                    continue;
-                };
-                if a_unrolls.iter().filter(|(v, _)| *v != k_var).count() != 1
-                    || b_unrolls.iter().filter(|(v, _)| *v != k_var).count() != 1
-                {
-                    continue;
-                }
-                let (m_var, m_len_u16) = *a_unrolls.iter().find(|(v, _)| *v != k_var).unwrap();
-                let (n_var, n_len_u16) = *b_unrolls.iter().find(|(v, _)| *v != k_var).unwrap();
-                let k_len = Dim::from(k_len_u16);
-                if m_var == n_var {
-                    continue;
-                }
-                let (m_len, n_len) = (Dim::from(m_len_u16), Dim::from(n_len_u16));
 
                 // The update: `store acc = add(reduce, load acc)`.
                 let mut update = OpId::NULL;
@@ -4193,8 +4712,10 @@ impl Kernel {
                     continue;
                 }
 
-                // Output stores: every store whose value is the accumulator.
-                let mut epilogue: Vec<Epi> = Vec::new();
+                // Output stores: every store whose value reaches the accumulator,
+                // with its index map and value path.
+                let mut raw_epilogue: Vec<(OpId, OpId, Vec<EpiStep>, Vec<crate::DType>, Map<OpId, (Dim, Dim)>)> =
+                    Vec::new();
                 for (sid, sop) in self.iter_unordered() {
                     if sid == update {
                         continue;
@@ -4202,30 +4723,240 @@ impl Kernel {
                     let Op::Store { dst, src, dst_idx } = *sop else {
                         continue;
                     };
-                    let mut chain = Vec::new();
-                    let mut val = src;
-                    let mut hit = false;
-                    loop {
-                        match self.at(val) {
-                            Op::Cast { x, dtype } | Op::Bitcast { x, dtype } => {
-                                chain.push(*dtype);
-                                val = *x;
-                            }
-                            Op::Load { src: s, .. } if *s == acc => {
-                                hit = true;
-                                break;
-                            }
-                            _ => break,
-                        }
-                    }
-                    if !hit {
+                    let Some((steps, chain, _)) = acc_epilogue_path(self, src, acc) else {
                         continue;
-                    }
+                    };
                     let Some(cmap) = self.get_strides(dst_idx) else {
                         continue;
                     };
-                    let (Some(&(_, c_m)), Some(&(_, c_n))) = (cmap.get(&m_var), cmap.get(&n_var)) else {
+                    raw_epilogue.push((sid, dst, steps, chain, cmap));
+                }
+                if raw_epilogue.is_empty() {
+                    continue;
+                }
+                let c_map = raw_epilogue[0].4.clone();
+
+                // Direct operand view (a product of two load/dequant chains) or
+                // the general factor analysis for a flattened product / broadcast
+                // operand / dynamic outer dimensions.
+                enum Match {
+                    Direct {
+                        la: OpId,
+                        lb: OpId,
+                        a_src: OpId,
+                        a_chain: Option<Chain>,
+                        b_src: OpId,
+                        b_chain: Option<Chain>,
+                        a_map: Map<OpId, (Dim, Dim)>,
+                        b_map: Map<OpId, (Dim, Dim)>,
+                        m_var: OpId,
+                        n_var: OpId,
+                        k_var: OpId,
+                        m_len: Option<Dim>,
+                        n_len: Dim,
+                        k_len: Dim,
+                    },
+                    Factored {
+                        fa: FactorAnalysis,
+                        a_map: Map<OpId, (Dim, Dim)>,
+                        b_map: Map<OpId, (Dim, Dim)>,
+                        m_var: OpId,
+                        n_var: OpId,
+                        k_var: OpId,
+                        m_len: Option<Dim>,
+                        n_len: Dim,
+                        k_len: Dim,
+                    },
+                }
+                let matched = if let Some((la, lb, a_src, a_chain, a_idx, b_src, b_chain, b_idx, a_map, b_map)) = direct {
+                    let unroll_keys = |map: &Map<OpId, (Dim, Dim)>| -> Vec<(OpId, u16)> {
+                        map.keys()
+                            .filter(|&&var| !var.is_null())
+                            .filter_map(|&var| match *self.at(var) {
+                                Op::Unroll { len, .. } => Some((var, len)),
+                                _ => None,
+                            })
+                            .collect()
+                    };
+                    let a_unrolls = unroll_keys(&a_map);
+                    let b_unrolls = unroll_keys(&b_map);
+                    let Some(&(k_var, k_len_u16)) = a_unrolls.iter().find(|(v, _)| b_unrolls.iter().any(|(w, _)| w == v)) else {
                         continue;
+                    };
+                    if a_unrolls.iter().filter(|(v, _)| *v != k_var).count() != 1
+                        || b_unrolls.iter().filter(|(v, _)| *v != k_var).count() != 1
+                    {
+                        continue;
+                    }
+                    let (m_var, m_len_u16) = *a_unrolls.iter().find(|(v, _)| *v != k_var).unwrap();
+                    let (n_var, n_len_u16) = *b_unrolls.iter().find(|(v, _)| *v != k_var).unwrap();
+                    let k_len = Dim::from(k_len_u16);
+                    if m_var == n_var {
+                        continue;
+                    }
+                    let _ = (a_idx, b_idx);
+                    Match::Direct {
+                        la,
+                        lb,
+                        a_src,
+                        a_chain,
+                        b_src,
+                        b_chain,
+                        a_map,
+                        b_map,
+                        m_var,
+                        n_var,
+                        k_var,
+                        m_len: Some(Dim::from(m_len_u16)),
+                        n_len: Dim::from(n_len_u16),
+                        k_len,
+                    }
+                } else {
+                    let outer_len = match *self.at(loop_id) {
+                        Op::Loop { len } => self.resolve_const(len).and_then(Constant::as_dim),
+                        _ => None,
+                    };
+                    let Some(outer_len) = outer_len else { continue };
+                    let Some(k_len) = (match *self.at(reduce_axis) {
+                        Op::Unroll { len, .. } => Some(Dim::from(len)),
+                        _ => None,
+                    }) else {
+                        continue;
+                    };
+                    let Some(k_extent) = outer_len.checked_mul(k_len) else {
+                        continue;
+                    };
+                    let Some(fa) = analyze_factors(self, v, loop_id, Some(reduce_axis), &c_map, k_extent) else {
+                        continue;
+                    };
+                    let k_var = reduce_axis;
+                    let n_var = fa.n_key;
+                    if !matches!(self.at(n_var), Op::Unroll { .. }) {
+                        continue;
+                    }
+                    let Some(n_len) = (match *self.at(n_var) {
+                        Op::Unroll { len, .. } => Some(Dim::from(len)),
+                        _ => None,
+                    }) else {
+                        continue;
+                    };
+                    let row_map_a = if fa.a_mn.is_null() {
+                        Map::default()
+                    } else {
+                        let Some(m) = self.get_strides(fa.a_mn) else { continue };
+                        m
+                    };
+                    let Some(row_map_b) = self.get_strides(fa.b_mn) else { continue };
+                    let Some(k_map) = self.get_strides(fa.k_leaf) else { continue };
+                    let m_var = row_map_a
+                        .keys()
+                        .copied()
+                        .find(|v| !v.is_null() && matches!(self.at(*v), Op::Unroll { .. }))
+                        .unwrap_or(OpId::NULL);
+                    let m_len = if m_var.is_null() {
+                        None
+                    } else {
+                        match *self.at(m_var) {
+                            Op::Unroll { len, .. } => Some(Dim::from(len)),
+                            _ => continue,
+                        }
+                    };
+                    let combine = |row: &Map<OpId, (Dim, Dim)>| -> Map<OpId, (Dim, Dim)> {
+                        let mut out: Map<OpId, (Dim, Dim)> = Map::default();
+                        for (&var, &(len, stride)) in row.iter() {
+                            let s = stride.checked_mul(k_len).unwrap_or(i64::MAX);
+                            out.entry(var).and_modify(|(_, old)| *old += s).or_insert((len, s));
+                        }
+                        for (&var, &(len, stride)) in k_map.iter() {
+                            out.entry(var).and_modify(|(_, old)| *old += stride).or_insert((len, stride));
+                        }
+                        out
+                    };
+                    let a_map = combine(&row_map_a);
+                    let b_map = combine(&row_map_b);
+                    if !a_map.contains_key(&k_var) || !b_map.contains_key(&k_var) || !b_map.contains_key(&n_var) {
+                        continue;
+                    }
+                    let _ = outer_len;
+                    Match::Factored {
+                        fa,
+                        a_map,
+                        b_map,
+                        m_var,
+                        n_var,
+                        k_var,
+                        m_len,
+                        n_len,
+                        k_len,
+                    }
+                };
+
+                let (a_src, a_chain, b_src, b_chain, a_quant, b_quant, a_dtype, b_dtype, a_map, b_map, m_var, n_var, k_var, m_len, n_len, k_len) =
+                    match matched {
+                        Match::Direct {
+                            la,
+                            lb,
+                            a_src,
+                            a_chain,
+                            b_src,
+                            b_chain,
+                            a_map,
+                            b_map,
+                            m_var,
+                            n_var,
+                            k_var,
+                            m_len,
+                            n_len,
+                            k_len,
+                        } => (
+                            a_src,
+                            a_chain.clone(),
+                            b_src,
+                            b_chain.clone(),
+                            a_chain.as_ref().and_then(|c| Quant::at(self, c)),
+                            b_chain.as_ref().and_then(|c| Quant::at(self, c)),
+                            self.dtype(la),
+                            self.dtype(lb),
+                            a_map,
+                            b_map,
+                            m_var,
+                            n_var,
+                            k_var,
+                            m_len,
+                            n_len,
+                            k_len,
+                        ),
+                        Match::Factored { fa, a_map, b_map, m_var, n_var, k_var, m_len, n_len, k_len } => (
+                            OpId::NULL,
+                            Some(fa.a.code.clone()),
+                            OpId::NULL,
+                            Some(fa.b.code.clone()),
+                            Some(fa.a.clone()),
+                            Some(fa.b.clone()),
+                            self.dtype(fa.a.code.value),
+                            self.dtype(fa.b.code.value),
+                            a_map,
+                            b_map,
+                            m_var,
+                            n_var,
+                            k_var,
+                            m_len,
+                            n_len,
+                            k_len,
+                        ),
+                    };
+
+                // Epilogue stores with the axis stride removed into fixed terms.
+                let mut epilogue: Vec<Epi> = Vec::new();
+                for (sid, dst, steps, chain, cmap) in raw_epilogue {
+                    let Some(&(_, c_n)) = cmap.get(&n_var) else {
+                        continue;
+                    };
+                    let c_m = if m_var.is_null() {
+                        0
+                    } else {
+                        let Some(&(_, s)) = cmap.get(&m_var) else { continue };
+                        s
                     };
                     let mut fixed = Vec::new();
                     let mut offset = 0;
@@ -4236,10 +4967,12 @@ impl Kernel {
                             fixed.push((var, stride));
                         }
                     }
-                    epilogue.push(Epi { store: sid, dst, chain, fixed, offset, m: c_m, n: c_n });
+                    epilogue.push(Epi { store: sid, dst, chain, steps, fixed, offset, m: c_m, n: c_n });
+                }
+                if epilogue.is_empty() {
+                    continue;
                 }
 
-                // Index terms without the tile axes.
                 let fixed_terms = |map: &Map<OpId, (Dim, Dim)>, a: OpId, b: OpId| {
                     let mut fixed = Vec::new();
                     let mut offset = 0;
@@ -4257,17 +4990,16 @@ impl Kernel {
 
                 if std::env::var("ZYX_TD").is_ok() {
                     eprintln!(
-                        "TD reached: a_map={:?} b_map={:?} m_var={:?} n_var={:?} k_var={:?} epi={}",
+                        "TD reached: a_map={:?} b_map={:?} m_var={:?} n_var={:?} k_var={:?} m_len={:?} epi={}",
                         a_map.keys().filter(|v| !v.is_null()).count(),
                         b_map.keys().filter(|v| !v.is_null()).count(),
                         m_var,
                         n_var,
                         k_var,
+                        m_len,
                         epilogue.len()
                     );
                 }
-                let a_dtype = self.dtype(la);
-                let b_dtype = self.dtype(lb);
                 let c_dtype = match self.at(acc) {
                     Op::Storage { dtype, .. } => *dtype,
                     _ => continue,
@@ -4275,76 +5007,71 @@ impl Kernel {
                 for variant in &info.mma_variants {
                     let s8 = matches!(variant.dtype, MMADType::s8_s8_s32_s32);
                     if s8 {
-                        // The int8 form consumes the codes and rescales their
-                        // int32 sums into the region's f32 accumulator; it is
-                        // emitted only staged (the staged tile is where the
-                        // codes and the group scales are laid out).
-                        if b_chain.is_none() || c_dtype != DType::F32 {
+                        if b_quant.is_none() || c_dtype != DType::F32 {
                             continue;
                         }
-                    } else if variant.a_dtype != a_dtype || variant.b_dtype != b_dtype || variant.c_dtype != c_dtype {
-                        continue;
+                    } else {
+                        if m_len.is_none()
+                            || variant.a_dtype != a_dtype
+                            || variant.b_dtype != b_dtype
+                            || variant.c_dtype != c_dtype
+                        {
+                            continue;
+                        }
                     }
                     let (fm, fn_, fk) = {
                         let (fm, fn_, fk) = variant.dims.decompose_mnk();
                         (fm as Dim, fn_ as Dim, fk as Dim)
                     };
-                    if k_len % fk != 0 {
+                    if k_len % fk != 0 || n_len % fn_ != 0 {
                         continue;
                     }
-                    // A wider K step unrolls the loop body instead of adding
-                    // iterations, so the ceiling is the emitted body: the
-                    // staged form's is one loop over its fragments whatever
-                    // the tile grid, the unstage form's is the grid itself
-                    // (bounded where that body is emitted).
                     let kt = k_len / fk;
-                    // The direct tiling: A is the matched product's first
-                    // operand, so its lanes must be whole `fm` tiles.
-                    if m_len % fm == 0 && n_len % fn_ == 0 {
-                        let (mt, nt) = (m_len / fm, n_len / fn_);
-                        if mt.saturating_mul(nt).saturating_mul(kt) <= 2048 {
-                            tiled.push(Tiled {
-                                variant: variant.clone(),
-                                acc,
-                                a_src,
-                                b_src,
-                                a_chain: a_chain.clone(),
-                                b_chain: b_chain.clone(),
-                                a_quant: a_chain.as_ref().and_then(|c| Quant::at(self, c)),
-                                b_quant: b_chain.as_ref().and_then(|c| Quant::at(self, c)),
-                                a_fixed: a_fixed.clone(),
-                                a_offset,
-                                a_m: a_map[&m_var].1,
-                                a_k: a_map[&k_var].1,
-                                b_fixed: b_fixed.clone(),
-                                b_offset,
-                                b_n: b_map[&n_var].1,
-                                b_k: b_map[&k_var].1,
-                                mt,
-                                nt,
-                                kt,
-                                slots: Dim::from(variant.c.slots.len() as i64),
-                                init,
-                                loop_id,
-                                update,
-                                epilogue: epilogue.clone(),
-                                mirrored: false,
-                            });
-                        }
+                    let nt = n_len / fn_;
+                    let mt = match m_len {
+                        Some(ml) if ml % fm == 0 => ml / fm,
+                        Some(_) => continue,
+                        None => Dim::from(1),
+                    };
+                    if mt.saturating_mul(nt).saturating_mul(kt) > 2048 {
+                        continue;
                     }
-                    // The same reduce with the operand roles exchanged: A gets
-                    // the second operand's tile and B the first, and the m/n
-                    // tile extents and output strides swap with them. The
-                    // extents are recomputed from the exchanged lane lengths
-                    // (A's tile is `fm` wide, B's `fn_`). Both orientations are
-                    // valid kernels (the output index is addressed by the
-                    // lanes' own strides), and the search enumerates both, so
-                    // the form is emitted for each. Equal operand dtypes are
-                    // what the instruction requires of either role, and each
-                    // side must be a whole number of instructions.
-                    if variant.a_dtype == variant.b_dtype && n_len % fm == 0 && m_len % fn_ == 0 {
-                        let (mt, nt) = (n_len / fm, m_len / fn_);
-                        if mt.saturating_mul(nt).saturating_mul(kt) <= 2048 {
+                    let a_m = if m_var.is_null() { 0 } else { a_map[&m_var].1 };
+                    tiled.push(Tiled {
+                        variant: variant.clone(),
+                        acc,
+                        a_src,
+                        b_src,
+                        a_chain: a_chain.clone(),
+                        b_chain: b_chain.clone(),
+                        a_quant: a_quant.clone(),
+                        b_quant: b_quant.clone(),
+                        a_fixed: a_fixed.clone(),
+                        a_offset,
+                        a_m,
+                        a_k: a_map[&k_var].1,
+                        b_fixed: b_fixed.clone(),
+                        b_offset,
+                        b_n: b_map[&n_var].1,
+                        b_k: b_map[&k_var].1,
+                        mt,
+                        nt,
+                        kt,
+                        slots: Dim::from(variant.c.slots.len() as i64),
+                        init,
+                        loop_id,
+                        update,
+                        epilogue: epilogue.clone(),
+                        mirrored: false,
+                    });
+                    // Mirror the operand roles for a full two-operand matmul.
+                    if let Some(m_len) = m_len
+                        && variant.a_dtype == variant.b_dtype
+                        && m_len % fn_ == 0
+                    {
+                        let mt = n_len / fm;
+                        let nt2 = m_len / fn_;
+                        if mt.saturating_mul(nt2).saturating_mul(kt) <= 2048 {
                             tiled.push(Tiled {
                                 variant: variant.clone(),
                                 acc,
@@ -4352,8 +5079,8 @@ impl Kernel {
                                 b_src: a_src,
                                 a_chain: b_chain.clone(),
                                 b_chain: a_chain.clone(),
-                                a_quant: b_chain.as_ref().and_then(|c| Quant::at(self, c)),
-                                b_quant: a_chain.as_ref().and_then(|c| Quant::at(self, c)),
+                                a_quant: b_quant.clone(),
+                                b_quant: a_quant.clone(),
                                 a_fixed: b_fixed.clone(),
                                 a_offset: b_offset,
                                 a_m: b_map[&n_var].1,
@@ -4363,7 +5090,7 @@ impl Kernel {
                                 b_n: a_map[&m_var].1,
                                 b_k: a_map[&k_var].1,
                                 mt,
-                                nt,
+                                nt: nt2,
                                 kt,
                                 slots: Dim::from(variant.c.slots.len() as i64),
                                 init,
@@ -4836,6 +5563,228 @@ impl Kernel {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+
+            // A flattened dequant product or a broadcast (M = 1) operand does
+            // not fit the two-chain `operand_view` shape above; factor it
+            // structurally into the same code/scale operands and emit the same
+            // split plans. The tiled matcher reconstructs the identical
+            // factorization after the splits.
+            if product_indices.is_none()
+                && !loop_id.is_null()
+                && !loop_len.is_null()
+                && let Some(k_extent) = self.resolve_const(loop_len).and_then(Constant::as_dim)
+            {
+                let mut acc_id = OpId::NULL;
+                let mut acc_f32 = false;
+                for (id, op) in self.iter_unordered() {
+                    if let Op::Storage { scope: MemScope::Register, dtype, .. } = *op {
+                        acc_id = id;
+                        acc_f32 = dtype == DType::F32;
+                        break;
+                    }
+                }
+                let mut prod = OpId::NULL;
+                for (_, op) in self.iter_unordered() {
+                    if let Op::Store { dst, src, .. } = *op
+                        && dst == acc_id
+                        && let Op::Binary { x, y, bop: BOp::Add } = *self.at(src)
+                    {
+                        let other = if matches!(self.at(x), Op::Load { src: s, .. } if *s == acc_id) {
+                            Some(y)
+                        } else if matches!(self.at(y), Op::Load { src: s, .. } if *s == acc_id) {
+                            Some(x)
+                        } else {
+                            None
+                        };
+                        if let Some(o) = other {
+                            let mut s = o;
+                            while let Op::Cast { x, .. } | Op::Bitcast { x, .. } = *self.at(s) {
+                                s = x;
+                            }
+                            if matches!(self.at(s), Op::Binary { bop: BOp::Mul, .. }) {
+                                prod = o;
+                                break;
+                            }
+                        }
+                    }
+                }
+                let mut c_map: Option<Map<OpId, (Dim, Dim)>> = None;
+                for (_, op) in self.iter_unordered() {
+                    let Op::Store { dst, src, dst_idx } = *op else { continue };
+                    if dst != acc_id
+                        && acc_epilogue_path(self, src, acc_id).is_some()
+                        && let Some(cm) = self.get_strides(dst_idx)
+                    {
+                        c_map = Some(cm);
+                        break;
+                    }
+                }
+                if !prod.is_null()
+                    && acc_f32
+                    && let Some(c_map) = c_map
+                    && let Some(fa) = analyze_factors(self, prod, loop_id, None, &c_map, k_extent)
+                {
+                    let range_info = |range: OpId| -> Option<Dim> {
+                        let &(_, _, len_op) = ranges.iter().find(|r| r.0 == range)?;
+                        let len = self.resolve_const(len_op).and_then(Constant::as_dim)?;
+                        (len > 0).then_some(len)
+                    };
+                    let n_range = fa.n_key;
+                    if matches!(self.at(n_range), Op::Range { kind: RangeKind::Group(_), .. })
+                        && let Some(n_len) = range_info(n_range)
+                    {
+                        let m_range = fa.m_key.unwrap_or(OpId::NULL);
+                        let m_len = if m_range.is_null() {
+                            None
+                        } else if matches!(self.at(m_range), Op::Range { kind: RangeKind::Group(_), .. }) {
+                            range_info(m_range)
+                        } else {
+                            None
+                        };
+                        if m_range.is_null() || m_len.is_some() {
+                            let mut factor_plans: Vec<Plan> = Vec::new();
+                            // General order for factorized kernels: the k tile
+                            // multiplier sequence keeps the chunk a whole number
+                            // of instruction groups and prefers medium chunks;
+                            // the n sequence prefers blocks that leave more than
+                            // one CTA per outer grid axis, and layouts with more
+                            // warps along the available axis come first.
+                            let k_order: [u16; 6] = [8, 16, 4, 32, 2, 1];
+                            let n_order: [u16; 6] = [4, 8, 2, 16, 32, 1];
+                            let mut layout_order: Vec<(u16, u16, u16)> =
+                                layouts.iter().copied().filter(|l| l.0 == 1 && l.2 == 1).collect();
+                            layout_order.sort_by_key(|l| std::cmp::Reverse(l.1));
+                            for variant in &info.mma_variants {
+                                if !matches!(variant.dtype, MMADType::s8_s8_s32_s32) {
+                                    continue;
+                                }
+                                let (fm64, fn64, fk64) = variant.dims.decompose_mnk();
+                                let (fm_u, fn_u, fk_u) = (fm64 as u16, fn64 as u16, fk64 as u16);
+                                let (fm, fn_, fk) = (Dim::from(fm_u), Dim::from(fn_u), Dim::from(fk_u));
+                                let lane = |base: u16, mult: u16| base.saturating_mul(mult);
+                                let m_ok: Vec<bool> = if m_range.is_null() {
+                                    vec![true]
+                                } else {
+                                    MULT.iter().map(|&mm| self.can_split(m_range, SplitMode::Unroll, lane(fm_u, mm))).collect()
+                                };
+                                let n_ok: Vec<bool> =
+                                    MULT.iter().map(|&nn| self.can_split(n_range, SplitMode::Unroll, lane(fn_u, nn))).collect();
+                                let k_ok: Vec<bool> =
+                                    MULT.iter().map(|&kk| self.can_split(loop_id, SplitMode::Unroll, lane(fk_u, kk))).collect();
+                                for &kk in &k_order {
+                                    let ki = MULT.iter().position(|&m| m == kk).unwrap();
+                                    let k_lanes = lane(fk_u, kk);
+                                    if !k_ok[ki] || !self.is_sym_multiple(loop_len, Dim::from(k_lanes)) {
+                                        continue;
+                                    }
+                                    if self.resolve_const(loop_len).and_then(Constant::as_dim) == Some(Dim::from(k_lanes)) {
+                                        continue;
+                                    }
+                                    let kt = u32::from(k_lanes / fk_u);
+                                    for &nn in &n_order {
+                                        let ni = MULT.iter().position(|&m| m == nn).unwrap();
+                                        let n_lanes = lane(fn_u, nn);
+                                        if !n_ok[ni] || n_len % Dim::from(n_lanes) != 0 {
+                                            continue;
+                                        }
+                                        let nt = u32::from(n_lanes / fn_u);
+                                        if m_range.is_null() {
+                                            let shape = TileShape {
+                                                mt: Dim::from(1),
+                                                nt: Dim::from(nt),
+                                                kt: Dim::from(kt),
+                                                fm,
+                                                fn_: fn_,
+                                                fk,
+                                                a_k: 1,
+                                                b_k: 1,
+                                                slots: Dim::from(variant.c.slots.len() as i64),
+                                            };
+                                            for &layout in &layout_order {
+                                                if nt % u32::from(layout.1) != 0 {
+                                                    continue;
+                                                }
+                                                for &swizzle in &[true, false] {
+                                                    if s8_fit(&shape, true, swizzle, layout, &info) {
+                                                        factor_plans.push(Plan {
+                                                            region: None,
+                                                            tiled: None,
+                                                            grid: Some((
+                                                                OpId::NULL,
+                                                                n_range,
+                                                                loop_id,
+                                                                0,
+                                                                n_lanes,
+                                                                k_lanes,
+                                                                fm,
+                                                                fn_,
+                                                                fk,
+                                                                false,
+                                                            )),
+                                                            layout,
+                                                            staged: true,
+                                                            swizzle,
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        } else if let Some(m_len) = m_len {
+                                            for &mm in MULT {
+                                                let mi = MULT.iter().position(|&m| m == mm).unwrap();
+                                                let m_lanes = lane(fm_u, mm);
+                                                if !m_ok[mi] || m_len % Dim::from(m_lanes) != 0 {
+                                                    continue;
+                                                }
+                                                let mt = u32::from(m_lanes / fm_u);
+                                                let shape = TileShape {
+                                                    mt: Dim::from(mt),
+                                                    nt: Dim::from(nt),
+                                                    kt: Dim::from(kt),
+                                                    fm,
+                                                    fn_: fn_,
+                                                    fk,
+                                                    a_k: 1,
+                                                    b_k: 1,
+                                                    slots: Dim::from(variant.c.slots.len() as i64),
+                                                };
+                                                for &layout in &layout_order {
+                                                    if mt % u32::from(layout.0) != 0 || nt % u32::from(layout.1) != 0 {
+                                                        continue;
+                                                    }
+                                                    for &swizzle in &[true, false] {
+                                                        if s8_fit(&shape, true, swizzle, layout, &info) {
+                                                            factor_plans.push(Plan {
+                                                                region: None,
+                                                                tiled: None,
+                                                                grid: Some((
+                                                                    m_range,
+                                                                    n_range,
+                                                                    loop_id,
+                                                                    m_lanes,
+                                                                    n_lanes,
+                                                                    k_lanes,
+                                                                    fm,
+                                                                    fn_,
+                                                                    fk,
+                                                                    false,
+                                                                )),
+                                                                layout,
+                                                                staged: true,
+                                                                swizzle,
+                                                            });
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            plans.extend(factor_plans);
                         }
                     }
                 }

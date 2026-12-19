@@ -2488,10 +2488,17 @@ impl Kernel {
         let index_len_of = |op: &Op| -> Option<Dim> {
             match op {
                 Op::Range { kind, .. } => match kind {
-                    RangeKind::Group(len) => self.resolve_const(*len).and_then(crate::dtype::Constant::as_dim),
+                    // A dynamic extent has no static length; keep it in the
+                    // affine map as a symbolic axis (`-1`) instead of dropping
+                    // the whole expression. Its stride is still known.
+                    RangeKind::Group(len) => Some(
+                        self.resolve_const(*len)
+                            .and_then(crate::dtype::Constant::as_dim)
+                            .unwrap_or(-1),
+                    ),
                     RangeKind::Local(len) => Some(i64::from(*len)),
                 },
-                Op::Loop { len, .. } => self.resolve_const(*len).and_then(crate::dtype::Constant::as_dim),
+                Op::Loop { len, .. } => Some(self.resolve_const(*len).and_then(crate::dtype::Constant::as_dim).unwrap_or(-1)),
                 _ => unreachable!(),
             }
         };
@@ -2523,6 +2530,12 @@ impl Kernel {
                 let Op::Const(c) = self.at(param) else { unreachable!() };
                 let k = c.as_integer()?;
                 indices.entry(OpId::NULL).and_modify(|(_, v)| *v += k * scale).or_insert((0, k * scale));
+                continue;
+            }
+            // A scalar variable used directly as an index term: it has no
+            // static extent, but it is still an affine axis with a stride.
+            if let Op::Param { kind: ParamKind::Variable, .. } = self.at(param) {
+                add_stride(&mut indices, param, -1, scale);
                 continue;
             }
             // Bare index var: stride 1 (times the inherited scale).
