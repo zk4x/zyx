@@ -645,6 +645,30 @@ impl Kernel {
             match self.ops[op_id].op {
                 Op::Binary { x, y, bop } => match bop {
                     BOp::BitShiftRight => {
+                        // `(x & (2^j - 1)) >> k` keeps bits k..j-1:
+                        // `(x >> k) & (2^(j-k) - 1)`. No value is changed;
+                        // the mask shifts with the value.
+                        if let Op::Binary { x: inner, y: mask_op, bop: BOp::BitAnd } = *self.at(x)
+                            && self.dtype(op_id).is_int()
+                            && let Some(k) = self.resolve_const(y).and_then(Constant::as_dim)
+                            && k > 0
+                            && k < 64
+                            && let Some(m) = self.resolve_const(mask_op).and_then(Constant::as_dim)
+                            && m > 0
+                            && m & (m + 1) == 0
+                            && m >> k != m
+                        {
+                            let new_mask = m >> k;
+                            let shifted = self.insert_before(op_id, Op::Binary { x: inner, y, bop: BOp::BitShiftRight });
+                            let dtype = self.dtype(mask_op);
+                            let nm = self.insert_before(
+                                op_id,
+                                Op::Const(Constant::from_le_bytes(&new_mask.to_le_bytes(), dtype)),
+                            );
+                            self.ops[op_id].op = Op::Binary { x: shifted, y: nm, bop: BOp::BitAnd };
+                            rewrites += 1;
+                            continue;
+                        }
                         // shl_shr roundtrip: ((y << d) + rest) >> d -> y when
                         // 0 <= rest < 2^d: the residue shifts out exactly. Both shift
                         // amounts share one value name; dim_lt keeps the < 64 range

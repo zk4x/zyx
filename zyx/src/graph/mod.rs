@@ -2446,11 +2446,20 @@ impl Runtime {
                 debug_assert_eq!(store_idx, ek.stores.len(), "stores must parallel GlobalMut params");
             }
 
-            for &dev_id in device_ids.iter() {
-                // AOT-only devices never compile generic zyx kernels
-                if dev_id.aot_only() {
-                    continue;
-                }
+            let required_caps = ek.kernel.required_capabilities();
+            let capable_devices: Vec<Dev> = device_ids
+                .iter()
+                .copied()
+                .filter(|&dev_id| {
+                    !dev_id.aot_only()
+                        && dev_id.info().is_ok_and(|info| {
+                            required_caps
+                                .iter()
+                                .all(|(dt, caps)| info.supports_dtype(*dt).contains(*caps))
+                        })
+                })
+                .collect();
+            for &dev_id in &capable_devices {
                 let mut kernel = ek.kernel.clone();
                 kernel.dev = dev_id;
                 kernel.dev_info = Some(dev_id.info()?);
