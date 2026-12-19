@@ -1950,6 +1950,10 @@ fn full_ffn_gate_up_projection_swiglu() -> Result<(), ZyxError> {
     k.default_epilogue();
     k.default_epilogue();
     k.debug();
+    let recipe = k.opt_tensorize();
+    assert!(recipe.nconfigs() > 1, "the tensorization space must contain more than one config: {} configs", recipe.nconfigs());
+    recipe.apply(&mut k, 0);
+    k.default_epilogue();
     k.verify();
     let scratch = Tensor::zeros([1, FFN], DType::F32).to(dev)?.contiguous()?;
     let all: Vec<&Tensor> = vec![&gate_w, &act, &d_tensor, &log2e_t, &one_t, &up_w, &signs_f_t, &scratch];
