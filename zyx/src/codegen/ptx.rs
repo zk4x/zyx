@@ -1173,6 +1173,9 @@ impl Kernel {
                             UOp::Trunc => {
                                 _ = writeln!(comp.body, "{}cvt.rzi.{t}.{t} %r{reg}, %r{x};", comp.indent, t = dtype.ptx())
                             }
+                            UOp::Not if dtype == DType::Bool => {
+                                _ = writeln!(comp.body, "{}not.pred %r{reg}, %r{x};", comp.indent);
+                            }
                             UOp::Not => {
                                 // Logical not yields 0/1 in the input dtype (C
                                 // `!x` semantics). PTX `not` is bitwise-only and

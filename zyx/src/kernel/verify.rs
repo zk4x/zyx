@@ -6,7 +6,7 @@ use std::ops::RangeInclusive;
 use crate::{
     DType, Map, Set,
     dtype::Constant,
-    kernel::{BOp, IDX_T, Kernel, MemScope, Op, OpId, PTXOp, ParamKind, RangeKind, TTOp},
+    kernel::{BOp, IDX_T, Kernel, MemScope, Op, OpId, PTXOp, ParamKind, RangeKind, TTOp, UOp},
     shape::Dim,
 };
 
@@ -1039,13 +1039,16 @@ impl Kernel {
                         RangeKind::Group(len) => self.resolve_const(len).and_then(crate::dtype::Constant::as_dim),
                         RangeKind::Local(len) => Some(i64::from(len)),
                     };
-                    // An unresolved (dynamic) group length is UNKNOWN: no bounds
-                    // must be fabricated for it. A huge sentinel here would wrap
-                    // around in downstream arithmetic and produce false tight
-                    // ranges (-> provably-false guards -> wrong constant folding).
-                    if let Some(len) = len {
-                        bounds.insert(op_id, (0, len.saturating_sub(1)));
-                    }
+                    // A range index is always non-negative. An unresolved
+                    // (dynamic) group length leaves the upper bound unknown,
+                    // but the lower bound 0 is still exact; downstream
+                    // arithmetic saturates, so `Dim::MAX` cannot wrap into a
+                    // false tight range. Without the lower bound every index
+                    // derived from a dynamic range loses its range completely.
+                    match len {
+                        Some(len) => bounds.insert(op_id, (0, len.saturating_sub(1))),
+                        None => bounds.insert(op_id, (0, Dim::MAX)),
+                    };
                 }
                 Op::Unroll { len, .. } => {
                     // Lane vectors hold exactly 0..len-1; the width is an
@@ -1276,9 +1279,48 @@ impl Kernel {
 
     fn rederive_bounds(&self, prev: &mut Map<OpId, (Dim, Dim)>, op_id: OpId) {
         match *self.at(op_id) {
-            Op::Cast { x, .. } => {
+            Op::Cast { x, .. } | Op::Bitcast { x, .. } => {
                 if let Some(&b) = prev.get(&x) {
                     prev.insert(op_id, b);
+                }
+            }
+            Op::Unary { x, uop } => {
+                let Some(&(lo, hi)) = prev.get(&x) else { return };
+                let range = match uop {
+                    UOp::Not => (1 - hi, 1 - lo),
+                    UOp::Neg => (-hi, -lo),
+                    UOp::Abs => {
+                        if lo >= 0 {
+                            (lo, hi)
+                        } else if hi <= 0 {
+                            (-hi, -lo)
+                        } else {
+                            (0, hi.max(-lo))
+                        }
+                    }
+                    UOp::BitNot => (!hi, !lo),
+                    _ => return,
+                };
+                prev.insert(op_id, range);
+            }
+            Op::Select { cond, if_true, if_false } => {
+                let if_cond = prev.get(&cond).copied();
+                match if_cond {
+                    Some((1, 1)) => {
+                        if let Some(&b) = prev.get(&if_true) {
+                            prev.insert(op_id, b);
+                        }
+                    }
+                    Some((0, 0)) => {
+                        if let Some(&b) = prev.get(&if_false) {
+                            prev.insert(op_id, b);
+                        }
+                    }
+                    _ => {
+                        if let (Some(&(tlo, thi)), Some(&(flo, fhi))) = (prev.get(&if_true), prev.get(&if_false)) {
+                            prev.insert(op_id, (tlo.min(flo), thi.max(fhi)));
+                        }
+                    }
                 }
             }
             Op::Binary { x, y, bop } => {
@@ -1333,8 +1375,14 @@ impl Kernel {
                             }
                         }
                     }
-                    BOp::BitShiftLeft => (min_x << min_y.min(63), max_x << max_y.min(63)),
-                    BOp::BitShiftRight => (min_x >> min_y.min(63), max_x >> max_y.min(63)),
+                    BOp::BitShiftLeft => {
+                        let shl = |v: Dim, s: Dim| {
+                            let s = s.clamp(0, 63) as u32;
+                            (i128::from(v) << s).clamp(i128::from(Dim::MIN), i128::from(Dim::MAX)) as Dim
+                        };
+                        (shl(min_x, min_y), shl(max_x, max_y))
+                    }
+                    BOp::BitShiftRight => (min_x >> min_y.clamp(0, 63), max_x >> max_y.clamp(0, 63)),
                     BOp::Pow => {
                         let min_val = if min_y == 0 {
                             1

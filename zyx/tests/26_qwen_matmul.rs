@@ -338,7 +338,6 @@ fn qwen_ffn_gate() -> Result<(), ZyxError> {
             let got = got[i * n_usize + j];
             let want = want[i * n_usize + j];
             let err = (got - want).abs();
-            let tol = 5e-2f32.max(2e-3 * want.abs());
             if j < 8 && i < 8 {
                 print!("{got:>9.4}");
             }

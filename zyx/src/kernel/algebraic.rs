@@ -16,7 +16,7 @@
 use crate::{
     DType, Map,
     dtype::Constant,
-    kernel::{BOp, Kernel, Op, OpId, Pat, RangeKind, VExpr},
+    kernel::{BOp, Kernel, Op, OpId, Pat, RangeKind, UOp, VExpr},
     shape::Dim,
 };
 
@@ -45,7 +45,7 @@ impl Kernel {
         // comparisons) at once instead of one full-IR walk per check. Bounds are
         // computed once and are conservative (see `compute_bounds`), so reusing
         // them across these value-preserving checks is sound.
-        let bounds = self.compute_bounds();
+        let mut bounds = self.compute_bounds();
         // A rewrite remaps its users, and a remapped user is only revisited on
         // the next sweep — a recovery chain (a divide, then a modulo of its
         // residue) folds level by level. Sweep until a round stops changing the
@@ -53,12 +53,12 @@ impl Kernel {
         // a small cap so a single pass stays inside the budget.
         let mut round = 0;
         loop {
-            let before = self.ops.len();
-            self.simplify_fused(&bounds);
+            let rewrites = self.simplify_fused(&bounds);
             round += 1;
-            if self.ops.len() == before || round >= 4 {
+            if rewrites == 0 || round >= 4 {
                 break;
             }
+            bounds = self.compute_bounds();
         }
         self.reduce_pow2_div_mod(&bounds);
         self.simplify_mod_shift_sequences(&bounds);
@@ -196,10 +196,12 @@ impl Kernel {
     /// pass. `dead_code_elimination`, `verify`, and the structural
     /// passes `simplify_mod_shift_sequences` / `simplify_demux_roundtrip` remain
     /// separate.
-    fn simplify_fused(&mut self, bounds: &Map<OpId, (Dim, Dim)>) {
+    fn simplify_fused(&mut self, bounds: &Map<OpId, (Dim, Dim)>) -> usize {
         #[cfg(feature = "time")]
         let _timer = crate::Timer::new("simplify_fused");
         let mut remaps: Map<OpId, OpId> = Map::default();
+        let before_len = self.ops.len().0 as usize;
+        let mut rewrites = 0usize;
         // Arm patterns, built once: constructing these trees per visited op
         // (millions of throwaway allocs per search) dominated this pass.
         let pat_shl_shr = ((Pat::bind('y') << Pat::bind_const('d').dim_lt(64)) + Pat::bind('r')) >> Pat::bind_const('d').int();
@@ -232,6 +234,185 @@ impl Kernel {
         while !next.is_null() {
             let op_id = next;
             next = self.next_op(next);
+            // Distribute a binary op over a `Select` operand when the other
+            // operand is a constant: `select(c, a, b) op k` is
+            // `select(c, a op k, b op k)` (and the mirrored form), which lets
+            // the arms constant-fold and exposes the selected value's bounds.
+            // Div/Mod distribute only over the dividend with a nonzero
+            // constant divisor; shifting by a selected amount is excluded.
+            if let Op::Binary { x, y, bop } = self.ops[op_id].op {
+                if let (Op::Select { cond: c1, if_true: t1, if_false: f1 }, Op::Select { cond: c2, if_true: t2, if_false: f2 }) =
+                    (self.at(x).clone(), self.at(y).clone())
+                    && c1 == c2
+                    && !matches!(bop, BOp::Div | BOp::Mod)
+                {
+                    let ta = self.insert_before(op_id, Op::Binary { x: t1, y: t2, bop });
+                    let tb = self.insert_before(op_id, Op::Binary { x: f1, y: f2, bop });
+                    self.ops[op_id].op = Op::Select { cond: c1, if_true: ta, if_false: tb };
+                    rewrites += 1;
+                    continue;
+                }
+                let left_select = matches!(self.at(x), Op::Select { .. });
+                let right_select = !left_select && matches!(self.at(y), Op::Select { .. });
+                let simple = |k: &Self, o: OpId| matches!(k.at(o), Op::Const(_) | Op::Loop { .. });
+                let sel_and_other = if left_select && simple(self, y) {
+                    Some((x, y, true))
+                } else if right_select && simple(self, x) {
+                    Some((y, x, false))
+                } else {
+                    None
+                };
+                if let Some((sel, other, select_left)) = sel_and_other {
+                    let allowed = match bop {
+                        BOp::Add
+                        | BOp::Sub
+                        | BOp::Mul
+                        | BOp::Cmplt
+                        | BOp::Cmpgt
+                        | BOp::Cmpge
+                        | BOp::Eq
+                        | BOp::NotEq
+                        | BOp::BitAnd
+                        | BOp::BitOr
+                        | BOp::BitXor => true,
+                        BOp::BitShiftLeft | BOp::BitShiftRight => select_left,
+                        BOp::Div | BOp::Mod => select_left && !matches!(self.at(other), Op::Const(c) if c.is_zero()),
+                        _ => false,
+                    };
+                    if allowed && let Op::Select { cond, if_true, if_false } = *self.at(sel) {
+                        let (cond, t, f) = (cond, if_true, if_false);
+                        let (ax, ay, bx, by) = if select_left {
+                            (t, other, f, other)
+                        } else {
+                            (other, t, other, f)
+                        };
+                        let ta = self.insert_before(op_id, Op::Binary { x: ax, y: ay, bop });
+                        let tb = self.insert_before(op_id, Op::Binary { x: bx, y: by, bop });
+                        self.ops[op_id].op = Op::Select { cond, if_true: ta, if_false: tb };
+                        rewrites += 1;
+                        continue;
+                    }
+                }
+            }
+            // `(low + C*k) < C` (and `>= C`) with `0 <= low < C` and `k >= 0`
+            // is exactly `k < 1` (`k >= 1`). Bounds prove the low part stays
+            // below one period, so the comparison over a guarded range index
+            // collapses to the guard on the period index itself.
+            if let Op::Binary { x, y, bop: cmp @ (BOp::Cmplt | BOp::Cmpge) } = self.ops[op_id].op
+                && let Op::Const(cy) = *self.at(y)
+                && let Some(c) = cy.as_dim()
+                && c > 1
+            {
+                let dtype = self.dtype(x);
+                if dtype.is_int() {
+                    let mut stack = vec![(x, 1i128)];
+                    let mut low_max = 0i128;
+                    let mut k_terms: Vec<(OpId, i128)> = Vec::new();
+                    let mut ok = true;
+                    let mut steps = 0usize;
+                    while let Some((t, coef)) = stack.pop() {
+                        steps += 1;
+                        if steps > 512 || coef <= 0 {
+                            ok = false;
+                            break;
+                        }
+                        match *self.at(t) {
+                            Op::Const(v) => {
+                                let Some(v) = v.as_dim() else {
+                                    ok = false;
+                                    break;
+                                };
+                                if v < 0 {
+                                    ok = false;
+                                    break;
+                                }
+                                let Some(add) = coef.checked_mul(i128::from(v)) else {
+                                    ok = false;
+                                    break;
+                                };
+                                low_max += add;
+                                if low_max >= i128::from(c) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            Op::Binary { x: u, y: v, bop: BOp::Add } => {
+                                stack.push((u, coef));
+                                stack.push((v, coef));
+                            }
+                            Op::Binary { x: u, y: v, bop: BOp::Mul } => {
+                                let (cc, base) = match (self.at(u), self.at(v)) {
+                                    (Op::Const(vc), _) => (vc.as_dim(), v),
+                                    (_, Op::Const(vc)) => (vc.as_dim(), u),
+                                    _ => {
+                                        ok = false;
+                                        break;
+                                    }
+                                };
+                                let Some(cc) = cc else {
+                                    ok = false;
+                                    break;
+                                };
+                                if cc <= 0 {
+                                    ok = false;
+                                    break;
+                                }
+                                let Some(next) = coef.checked_mul(i128::from(cc)) else {
+                                    ok = false;
+                                    break;
+                                };
+                                stack.push((base, next));
+                            }
+                            _ => {
+                                let Some(&(lo, hi)) = bounds.get(&t) else {
+                                    ok = false;
+                                    break;
+                                };
+                                if lo < 0 {
+                                    ok = false;
+                                    break;
+                                }
+                                if coef % i128::from(c) == 0 {
+                                    k_terms.push((t, coef / i128::from(c)));
+                                } else {
+                                    let Some(add) = i128::from(hi).checked_mul(coef) else {
+                                        ok = false;
+                                        break;
+                                    };
+                                    low_max += add;
+                                    if low_max >= i128::from(c) {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if ok && !k_terms.is_empty() {
+                        let mut k_expr = if k_terms[0].1 == 1 {
+                            k_terms[0].0
+                        } else {
+                            let q = i64::try_from(k_terms[0].1).unwrap_or(i64::MAX);
+                            let qc = self.insert_before(op_id, Op::Const(Constant::from_le_bytes(&q.to_le_bytes(), dtype)));
+                            self.insert_before(op_id, Op::Binary { x: k_terms[0].0, y: qc, bop: BOp::Mul })
+                        };
+                        for &(t, coef) in &k_terms[1..] {
+                            let term = if coef == 1 {
+                                t
+                            } else {
+                                let q = i64::try_from(coef).unwrap_or(i64::MAX);
+                                let qc = self.insert_before(op_id, Op::Const(Constant::from_le_bytes(&q.to_le_bytes(), dtype)));
+                                self.insert_before(op_id, Op::Binary { x: t, y: qc, bop: BOp::Mul })
+                            };
+                            k_expr = self.insert_before(op_id, Op::Binary { x: k_expr, y: term, bop: BOp::Add });
+                        }
+                        let one = self.insert_before(op_id, Op::Const(Constant::from_le_bytes(&1i64.to_le_bytes(), dtype)));
+                        self.ops[op_id].op = Op::Binary { x: k_expr, y: one, bop: cmp };
+                        rewrites += 1;
+                        continue;
+                    }
+                }
+            }
             match self.ops[op_id].op {
                 Op::Binary { x, y, bop } => match bop {
                     BOp::BitShiftRight => {
@@ -253,12 +434,19 @@ impl Kernel {
                             {
                                 let dtype = self.dtype(x);
                                 self.ops[op_id].op = Op::Const(dtype.zero_constant());
+                                rewrites += 1;
                             }
                         } else {
                             self.fold_binary_const(op_id, bounds);
                         }
                     }
                     BOp::BitAnd | BOp::BitOr => {
+                        let (x, y) =
+                            if bop == BOp::BitAnd && matches!(self.at(x), Op::Const(_)) && !matches!(self.at(y), Op::Const(_)) {
+                                (y, x)
+                            } else {
+                                (x, y)
+                            };
                         // x & MAX -> x and x | 0 -> x as one alternation: a single
                         // match binds x either way; failed alternatives leave nothing.
                         if let Some(replacement) = self.match_pat(op_id, &pat_and_or).map(|m| m.op('x')) {
@@ -276,19 +464,50 @@ impl Kernel {
                                 && mask > 0
                                 && mask & (mask + 1) == 0
                             {
-                                let mut terms = Vec::new();
-                                let mut konst = 0i64;
-                                if flatten_add(self, x, &mut terms, &mut konst)
-                                    && konst != 0
-                                    && !terms.is_empty()
-                                    && konst.rem_euclid(mask + 1) == 0
-                                {
-                                    let mut sum = terms[0];
-                                    for &term in &terms[1..] {
-                                        sum = self.insert_before(op_id, Op::Binary { x: sum, y: term, bop: BOp::Add });
-                                    }
-                                    self.ops[op_id].op = Op::Binary { x: sum, y, bop: BOp::BitAnd };
+                                if bounds.get(&x).is_some_and(|&(lo, hi)| lo >= 0 && hi <= mask) {
+                                    record(&mut remaps, op_id, x);
                                     rewritten = true;
+                                }
+                                let pow = mask + 1;
+                                let multiple = |k: &Self, o: OpId| {
+                                    match *k.at(o) {
+                                    Op::Const(c) => c.as_dim().is_some_and(|v| v.rem_euclid(pow) == 0),
+                                    Op::Binary { x, y, bop: BOp::Mul } => {
+                                        [x, y].iter().any(|o| matches!(k.at(*o), Op::Const(c) if c.as_dim().is_some_and(|v| v.rem_euclid(pow) == 0)))
+                                    }
+                                    Op::Binary { y, bop: BOp::BitShiftLeft, .. } => {
+                                        k.resolve_const(y).and_then(Constant::as_dim).is_some_and(|s| s >= 0 && (1i128 << s.min(126)) >= i128::from(pow))
+                                    }
+                                    _ => false,
+                                }
+                                };
+                                if !rewritten && let Op::Binary { x: u, y: v, bop: BOp::Add } = *self.at(x) {
+                                    if multiple(self, u) {
+                                        self.ops[op_id].op = Op::Binary { x: v, y, bop: BOp::BitAnd };
+                                        rewritten = true;
+                                        rewrites += 1;
+                                    } else if multiple(self, v) {
+                                        self.ops[op_id].op = Op::Binary { x: u, y, bop: BOp::BitAnd };
+                                        rewritten = true;
+                                        rewrites += 1;
+                                    }
+                                }
+                                if !rewritten {
+                                    let mut terms = Vec::new();
+                                    let mut konst = 0i64;
+                                    if flatten_add(self, x, &mut terms, &mut konst)
+                                        && konst != 0
+                                        && !terms.is_empty()
+                                        && konst.rem_euclid(mask + 1) == 0
+                                    {
+                                        let mut sum = terms[0];
+                                        for &term in &terms[1..] {
+                                            sum = self.insert_before(op_id, Op::Binary { x: sum, y: term, bop: BOp::Add });
+                                        }
+                                        self.ops[op_id].op = Op::Binary { x: sum, y, bop: BOp::BitAnd };
+                                        rewritten = true;
+                                        rewrites += 1;
+                                    }
                                 }
                             }
                             if !rewritten {
@@ -333,6 +552,7 @@ impl Kernel {
                                 && xu < dv
                             {
                                 self.ops[op_id].op = Op::Const(self.dtype(m.op('d')).zero_constant());
+                                rewrites += 1;
                             }
                         } else {
                             self.fold_binary_const(op_id, bounds);
@@ -378,6 +598,7 @@ impl Kernel {
                                 // Since c == dv: result = b % dv
                                 if c == dv {
                                     self.ops[op_id].op = Op::Binary { x: b, y: d, bop: BOp::Mod };
+                                    rewrites += 1;
                                     // Pattern 1 on result: if 0 <= b < dv, b % dv = b
                                     if let Some(&(lo_b, max_b)) = bounds.get(&b)
                                         && lo_b >= 0
@@ -393,6 +614,7 @@ impl Kernel {
                                 if c.checked_rem(dv) == Some(1) {
                                     let a_plus_b = self.insert_before(op_id, Op::Binary { x: a, y: b, bop: BOp::Add });
                                     self.ops[op_id].op = Op::Binary { x: a_plus_b, y: d, bop: BOp::Mod };
+                                    rewrites += 1;
                                     // Pattern 1 on result: if 0 <= a+b < dv, (a+b) % dv = a+b
                                     if let Some(&(min_a, max_a)) = bounds.get(&a)
                                         && let Some(&(min_b, max_b)) = bounds.get(&b)
@@ -462,6 +684,7 @@ impl Kernel {
                                 a_ub.saturating_sub(b_lb) != i64::MAX && a_lb.saturating_sub(b_ub) != i64::MIN
                             }) {
                                 self.ops[op_id].op = Op::Binary { x: a, y: b, bop: BOp::Eq };
+                                rewrites += 1;
                             }
                         }
                         None => self.fold_binary_const(op_id, bounds),
@@ -474,6 +697,7 @@ impl Kernel {
                                 a_ub.saturating_sub(b_lb) != i64::MAX && a_lb.saturating_sub(b_ub) != i64::MIN
                             }) {
                                 self.ops[op_id].op = Op::Binary { x: a, y: b, bop: BOp::NotEq };
+                                rewrites += 1;
                             }
                         }
                         None => self.fold_binary_const(op_id, bounds),
@@ -488,6 +712,7 @@ impl Kernel {
                                         a_ub.saturating_sub(b_lb) != i64::MAX && a_lb.saturating_sub(b_ub) != i64::MIN
                                     }) {
                                         self.ops[op_id].op = Op::Binary { x: a, y: b, bop: BOp::Cmpge };
+                                        rewrites += 1;
                                     }
                                 }
                                 None => self.fold_binary_const(op_id, bounds),
@@ -502,6 +727,7 @@ impl Kernel {
                                 a_ub.saturating_sub(b_lb) != i64::MAX && a_lb.saturating_sub(b_ub) != i64::MIN
                             }) {
                                 self.ops[op_id].op = Op::Binary { x: a, y: b, bop: BOp::Cmpgt };
+                                rewrites += 1;
                             }
                         }
                         None => self.fold_binary_const(op_id, bounds),
@@ -516,32 +742,119 @@ impl Kernel {
                                         a_ub.saturating_sub(b_lb) != i64::MAX && a_lb.saturating_sub(b_ub) != i64::MIN
                                     }) {
                                         self.ops[op_id].op = Op::Binary { x: a, y: b, bop: BOp::Cmplt };
+                                        rewrites += 1;
                                     }
                                 }
                                 None => self.fold_binary_const(op_id, bounds),
                             }
                         }
                     }
-                    BOp::And => {
-                        // A conjunction with a bounds-decided side resolves
-                        // outright: false absorbs, true is identity. Same
-                        // short-circuit as the Select rule below: narrowed
-                        // Cmp/And bounds decide the side without waiting for it
-                        // to fold to a constant op first (which would take
-                        // another whole epilogue round per link of the chain).
-                        let (x, y) = match self.ops[op_id].op {
-                            Op::Binary { x, y, .. } => (x, y),
-                            _ => unreachable!(),
-                        };
+                    BOp::And | BOp::Or => {
+                        // A conjunction/disjunction with a bounds-decided side
+                        // resolves outright: false absorbs, true is identity.
+                        let (x, y) = (x, y);
                         if self.dtype(op_id) != DType::Bool {
                             self.fold_binary_const(op_id, bounds);
-                        } else if let (Some(&(xlo, xhi)), Some(&(ylo, yhi))) = (bounds.get(&x), bounds.get(&y)) {
-                            if (xlo == 0 && xhi == 0) || (ylo == 0 && yhi == 0) {
-                                self.ops[op_id].op = Op::Const(Constant::Bool(false));
-                            } else if xlo == 1 && xhi == 1 {
-                                record(&mut remaps, op_id, y);
-                            } else if ylo == 1 && yhi == 1 {
-                                record(&mut remaps, op_id, x);
+                        } else if bop == BOp::And && ((bounds.get(&x) == Some(&(0, 0))) || (bounds.get(&y) == Some(&(0, 0)))) {
+                            self.ops[op_id].op = Op::Const(Constant::Bool(false));
+                            rewrites += 1;
+                        } else if bop == BOp::And && bounds.get(&x) == Some(&(1, 1)) {
+                            record(&mut remaps, op_id, y);
+                        } else if bop == BOp::And && bounds.get(&y) == Some(&(1, 1)) {
+                            record(&mut remaps, op_id, x);
+                        } else if bop == BOp::Or && ((bounds.get(&x) == Some(&(1, 1))) || (bounds.get(&y) == Some(&(1, 1)))) {
+                            self.ops[op_id].op = Op::Const(Constant::Bool(true));
+                            rewrites += 1;
+                        } else if bop == BOp::Or && bounds.get(&x) == Some(&(0, 0)) {
+                            record(&mut remaps, op_id, y);
+                        } else if bop == BOp::Or && bounds.get(&y) == Some(&(0, 0)) {
+                            record(&mut remaps, op_id, x);
+                        } else if x == y {
+                            record(&mut remaps, op_id, x);
+                        } else if {
+                            let comp = |a: OpId, b: OpId| matches!(self.at(a), Op::Unary { x, uop: UOp::Not } if *x == b);
+                            (bop == BOp::And && (comp(x, y) || comp(y, x))) || (bop == BOp::Or && (comp(x, y) || comp(y, x)))
+                        } {
+                            self.ops[op_id].op = Op::Const(Constant::Bool(bop == BOp::Or));
+                            rewrites += 1;
+                        } else if {
+                            let (sel, other) = match self.at(x) {
+                                Op::Select { .. } => (Some(x), y),
+                                _ => match self.at(y) {
+                                    Op::Select { .. } => (Some(y), x),
+                                    _ => (None, OpId::NULL),
+                                },
+                            };
+                            if let Some(sel) = sel
+                                && let Op::Select { cond, if_true, if_false } = *self.at(sel)
+                            {
+                                let rel = if cond == other {
+                                    Some(true)
+                                } else if matches!(self.at(other), Op::Unary { x, uop: UOp::Not } if *x == cond) {
+                                    Some(false)
+                                } else {
+                                    None
+                                };
+                                if let Some(c) = rel {
+                                    let arm = match (bop == BOp::And, c) {
+                                        (true, true) | (false, false) => if_true,
+                                        _ => if_false,
+                                    };
+                                    self.ops[op_id].op = Op::Binary { x: arm, y: other, bop };
+                                    rewrites += 1;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } {
+                        } else {
+                            // Absorption: `x && (x && z)` and `x && (x || z)`
+                            // both remain `x` (and the dual for `||`).
+                            let dual = if bop == BOp::And { BOp::Or } else { BOp::And };
+                            let absorb = |k: &Self, other: OpId| -> Option<OpId> {
+                                let Op::Binary { x: a, y: b, bop: ob } = *k.at(other) else {
+                                    return None;
+                                };
+                                if a != x && b != x && a != y && b != y {
+                                    return None;
+                                }
+                                let same = if ob == bop {
+                                    Some(other)
+                                } else if ob == dual {
+                                    if a == x || b == x { Some(x) } else { Some(y) }
+                                } else {
+                                    None
+                                };
+                                same
+                            };
+                            // Resolution: `a && (!a || b) -> a && b` and the
+                            // dual `a || (!a && b) -> a || b`.
+                            let resolve = |k: &Self, cond: OpId, other: OpId| -> Option<OpId> {
+                                let Op::Binary { x: a, y: b, bop: ob } = *k.at(other) else {
+                                    return None;
+                                };
+                                if ob != dual {
+                                    return None;
+                                }
+                                if matches!(k.at(a), Op::Unary { x, uop: UOp::Not } if *x == cond) {
+                                    Some(b)
+                                } else if matches!(k.at(b), Op::Unary { x, uop: UOp::Not } if *x == cond) {
+                                    Some(a)
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(r) = resolve(self, x, y) {
+                                self.ops[op_id].op = Op::Binary { x, y: r, bop };
+                                rewrites += 1;
+                            } else if let Some(r) = resolve(self, y, x) {
+                                self.ops[op_id].op = Op::Binary { x: r, y, bop };
+                                rewrites += 1;
+                            } else if let Some(r) = absorb(self, x).or_else(|| absorb(self, y)) {
+                                record(&mut remaps, op_id, r);
                             }
                         }
                     }
@@ -581,6 +894,7 @@ impl Kernel {
                             Some((cond, keep, zero)) => {
                                 let zero = self.insert_before(op_id, Op::Const(zero));
                                 self.ops[op_id].op = Op::Select { cond, if_true: keep, if_false: zero };
+                                rewrites += 1;
                             }
                             None => self.fold_binary_const(op_id, bounds),
                         }
@@ -595,11 +909,70 @@ impl Kernel {
                     // without waiting for the condition chain itself to fold
                     // to a constant op first: narrowed And/Cmp bounds already
                     // decide the predicate here.
-                    if let Some(&(lo, hi)) = bounds.get(&cond) {
-                        if lo == 0 && hi == 0 {
-                            record(&mut remaps, op_id, if_false);
-                        } else if lo == 1 && hi == 1 {
-                            record(&mut remaps, op_id, if_true);
+                    let decided = bounds.get(&cond).copied();
+                    if decided == Some((0, 0)) {
+                        record(&mut remaps, op_id, if_false);
+                    } else if decided == Some((1, 1)) {
+                        record(&mut remaps, op_id, if_true);
+                    } else if if_true == if_false {
+                        record(&mut remaps, op_id, if_true);
+                    } else if let (Op::Const(Constant::Bool(tv)), Op::Const(Constant::Bool(fv))) =
+                        (self.at(if_true), self.at(if_false))
+                    {
+                        match (tv, fv) {
+                            (true, false) => record(&mut remaps, op_id, cond),
+                            (false, true) => {
+                                self.ops[op_id].op = Op::Unary { x: cond, uop: UOp::Not };
+                                rewrites += 1;
+                            }
+                            (true, true) => {
+                                let c = self.insert_before(op_id, Op::Const(Constant::Bool(true)));
+                                record(&mut remaps, op_id, c);
+                            }
+                            (false, false) => {
+                                let c = self.insert_before(op_id, Op::Const(Constant::Bool(false)));
+                                record(&mut remaps, op_id, c);
+                            }
+                        }
+                    } else if let Op::Select { cond: c2, if_true: t2, .. } = self.at(if_true)
+                        && *c2 == cond
+                    {
+                        self.ops[op_id].op = Op::Select { cond, if_true: *t2, if_false };
+                        rewrites += 1;
+                    } else if let Op::Select { cond: c2, if_false: f2, .. } = self.at(if_false)
+                        && *c2 == cond
+                    {
+                        self.ops[op_id].op = Op::Select { cond, if_true, if_false: *f2 };
+                        rewrites += 1;
+                    } else if let Op::Select { cond: c2, if_true: t2, if_false: f2 } = self.at(if_true)
+                        && *f2 == if_false
+                    {
+                        let (c2, t2) = (*c2, *t2);
+                        let c = self.insert_before(op_id, Op::Binary { x: cond, y: c2, bop: BOp::And });
+                        self.ops[op_id].op = Op::Select { cond: c, if_true: t2, if_false };
+                        rewrites += 1;
+                    } else if let Op::Select { cond: c2, if_true: t2, if_false: f2 } = self.at(if_false)
+                        && *t2 == if_true
+                    {
+                        let (c2, f2) = (*c2, *f2);
+                        let c = self.insert_before(op_id, Op::Binary { x: cond, y: c2, bop: BOp::Or });
+                        self.ops[op_id].op = Op::Select { cond: c, if_true, if_false: f2 };
+                        rewrites += 1;
+                    } else if self.dtype(op_id) == DType::Bool {
+                        if self.at(if_false) == &Op::Const(Constant::Bool(false)) {
+                            self.ops[op_id].op = Op::Binary { x: cond, y: if_true, bop: BOp::And };
+                            rewrites += 1;
+                        } else if self.at(if_false) == &Op::Const(Constant::Bool(true)) {
+                            let n = self.insert_before(op_id, Op::Unary { x: cond, uop: UOp::Not });
+                            self.ops[op_id].op = Op::Binary { x: n, y: if_true, bop: BOp::Or };
+                            rewrites += 1;
+                        } else if self.at(if_true) == &Op::Const(Constant::Bool(true)) {
+                            self.ops[op_id].op = Op::Binary { x: cond, y: if_false, bop: BOp::Or };
+                            rewrites += 1;
+                        } else if self.at(if_true) == &Op::Const(Constant::Bool(false)) {
+                            let n = self.insert_before(op_id, Op::Unary { x: cond, uop: UOp::Not });
+                            self.ops[op_id].op = Op::Binary { x: n, y: if_false, bop: BOp::And };
+                            rewrites += 1;
                         }
                     }
                 }
@@ -607,7 +980,9 @@ impl Kernel {
             }
         }
 
+        let remapped = remaps.len();
         self.apply_remaps(&remaps);
+        rewrites + remapped + (self.ops.len().0 as usize).saturating_sub(before_len)
     }
 
     /// An index variable never leaves its own extent: `idx < len` and
@@ -1135,7 +1510,7 @@ impl Kernel {
                     break;
                 }
                 let w = if s.width == Dim::MAX {
-                    (span + s.lo - 1) / s.lo
+                    span.saturating_add(s.lo - 1) / s.lo
                 } else {
                     s.width
                 };
@@ -1273,6 +1648,72 @@ impl Kernel {
             if let &Op::Binary { x, y, bop } = self.at(op_id) {
                 match bop {
                     BOp::Mod => {
+                        // Flattened sum: drop every addend that is a multiple
+                        // of `m`, keeping the remainder under `% m`.
+                        'modflat: {
+                            let Some(m) = self.resolve_const(y).and_then(Constant::as_dim) else {
+                                break 'modflat;
+                            };
+                            if m <= 0 {
+                                break 'modflat;
+                            }
+                            let dtype = self.dtype(x);
+                            if !dtype.is_int() {
+                                break 'modflat;
+                            }
+                            let mut terms = Vec::new();
+                            let mut konst = 0i64;
+                            if !flatten_add(self, x, &mut terms, &mut konst) || terms.is_empty() || konst < 0 {
+                                break 'modflat;
+                            }
+                            let mut ok = true;
+                            for &t in &terms {
+                                if !bounds.get(&t).is_some_and(|&(lo, _)| lo >= 0) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if !ok {
+                                break 'modflat;
+                            }
+                            let is_multiple = |k: &Self, t: OpId| match *k.at(t) {
+                                Op::Binary { x, y, bop: BOp::Mul } => [x, y]
+                                    .iter()
+                                    .any(|o| matches!(k.at(*o), Op::Const(c) if c.as_dim().is_some_and(|v| v > 0 && v % m == 0))),
+                                Op::Binary { y, bop: BOp::BitShiftLeft, .. } => k
+                                    .resolve_const(y)
+                                    .and_then(Constant::as_dim)
+                                    .is_some_and(|s| (0..63).contains(&s) && (1i128 << s) % i128::from(m) == 0),
+                                Op::Const(c) => c.as_dim().is_some_and(|v| v % m == 0),
+                                _ => false,
+                            };
+                            let mut rem = Vec::new();
+                            let mut moved = false;
+                            for &t in &terms {
+                                if is_multiple(self, t) {
+                                    moved = true;
+                                } else {
+                                    rem.push(t);
+                                }
+                            }
+                            let rk = konst % m;
+                            if rk != 0 {
+                                rem.push(self.insert_before(op_id, Op::Const(Constant::from_le_bytes(&rk.to_le_bytes(), dtype))));
+                            }
+                            if !moved {
+                                break 'modflat;
+                            }
+                            let rem_sum = if rem.is_empty() {
+                                self.insert_before(op_id, Op::Const(dtype.zero_constant()))
+                            } else {
+                                let mut sum = rem[0];
+                                for &t in &rem[1..] {
+                                    sum = self.insert_before(op_id, Op::Binary { x: sum, y: t, bop: BOp::Add });
+                                }
+                                sum
+                            };
+                            self.ops[op_id].op = Op::Binary { x: rem_sum, y, bop: BOp::Mod };
+                        }
                         // `(a + c*b) % m` -> `a % m` when `m` divides `c`.
                         // Guarded against overflow since a wrapping sum
                         // would break the identity.
@@ -1319,53 +1760,118 @@ impl Kernel {
                     }
                     BOp::BitShiftRight | BOp::Div => {
                         // `(a + c*b) >> k` -> `(a >> k) + b` and
-                        // `(a + c*b) / c` -> `(a / c) + b`. Requires the
-                        // multiple to match the shift/divisor, unsigned
-                        // operands, and no overflow of the original sum.
-                        if let Some(amount) = self.match_pat(y, &pat_amount).map(|m| m.int('a')) {
-                            // amount < 0 never occurred under as_dim; the
-                            // shift below would panic on it.
-                            let c = match bop {
-                                BOp::BitShiftRight if (0..64).contains(&amount) => 1i64 << amount,
-                                BOp::Div if amount > 0 => amount,
-                                _ => continue,
+                        // `(a + c*b) / c` -> `(a / c) + b`, generalized to a
+                        // flattened sum: every addend that is an exact multiple
+                        // of the divisor moves out as its quotient; the leftover
+                        // remainder stays under the shift/div. Requires integer
+                        // operands proven non-negative and no sum overflow.
+                        'shift: {
+                            let Some(amount) = self.match_pat(y, &pat_amount).map(|m| m.int('a')) else {
+                                break 'shift;
                             };
-                            if let Op::Binary { x: a, y: mult, bop: BOp::Add } = self.ops[x].op {
-                                for (a_side, mult_side) in [(a, mult), (mult, a)] {
-                                    let dtype = self.dtype(a_side);
-                                    if !is_unsigned(dtype) {
-                                        continue;
-                                    }
-                                    let mult_match = self
-                                        .match_pat(mult_side, &pat_dup_add)
-                                        .map(|m| (m.op('b'), 2))
-                                        .or_else(|| {
-                                            self.match_pat(mult_side, &pat_shl_c).and_then(|m| {
-                                                let kv = m.int('k');
-                                                (0..64).contains(&kv).then(|| (m.op('b'), 1i64 << kv))
-                                            })
-                                        })
-                                        .or_else(|| self.match_pat(mult_side, &pat_mul_c).map(|m| (m.op('b'), m.int('c'))));
-                                    let Some((b, mult_c)) = mult_match else {
-                                        continue;
-                                    };
-                                    if mult_c != c {
-                                        continue;
-                                    }
-                                    let (Some(&(_, max_a)), Some(&(_, max_b))) = (bounds.get(&a_side), bounds.get(&b)) else {
-                                        continue;
-                                    };
-                                    if max_a.saturating_add(c.saturating_mul(max_b)) > dtype_max(dtype) as Dim {
-                                        continue;
-                                    }
-                                    let amount_const = self
-                                        .insert_before(op_id, Op::Const(Constant::from_le_bytes(&amount.to_le_bytes(), dtype)));
-                                    let a_op = self.insert_before(op_id, Op::Binary { x: a_side, y: amount_const, bop });
-                                    let result = self.insert_before(op_id, Op::Binary { x: a_op, y: b, bop: BOp::Add });
-                                    record(&mut remaps, op_id, result);
+                            let c = match bop {
+                                BOp::BitShiftRight if (1..64).contains(&amount) => 1i64 << amount,
+                                BOp::Div if amount > 1 => amount,
+                                _ => break 'shift,
+                            };
+                            let dtype = self.dtype(x);
+                            if !dtype.is_int() {
+                                break 'shift;
+                            }
+                            let mut terms = Vec::new();
+                            let mut konst = 0i64;
+                            if !flatten_add(self, x, &mut terms, &mut konst) || terms.is_empty() || konst < 0 {
+                                break 'shift;
+                            }
+                            let mut max_sum = konst as Dim;
+                            let mut ok = true;
+                            for &t in &terms {
+                                let Some(&(lo, hi)) = bounds.get(&t) else {
+                                    ok = false;
+                                    break;
+                                };
+                                if lo < 0 {
+                                    ok = false;
                                     break;
                                 }
+                                max_sum = max_sum.saturating_add(hi);
                             }
+                            if !ok || max_sum > dtype_max(dtype) as Dim {
+                                break 'shift;
+                            }
+                            let factor = |k: &Self, t: OpId| -> Option<(OpId, i64)> {
+                                match *k.at(t) {
+                                    Op::Binary { x, y, bop: BOp::Mul } => {
+                                        let (c2, base) = match (k.at(x), k.at(y)) {
+                                            (Op::Const(v), _) => (v.as_dim()?, y),
+                                            (_, Op::Const(v)) => (v.as_dim()?, x),
+                                            _ => return None,
+                                        };
+                                        if c2 > 0 && c2 % c == 0 { Some((base, c2 / c)) } else { None }
+                                    }
+                                    Op::Binary { x, y, bop: BOp::BitShiftLeft } => {
+                                        let s = k.resolve_const(y).and_then(Constant::as_dim)?;
+                                        if !(0..63).contains(&s) {
+                                            return None;
+                                        }
+                                        let pow = 1i128 << s;
+                                        if pow % i128::from(c) == 0 {
+                                            Some((x, (pow / i128::from(c)) as i64))
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    _ => None,
+                                }
+                            };
+                            let mut rem_terms = Vec::new();
+                            let mut quot_terms = Vec::new();
+                            let mut moved = false;
+                            for &t in &terms {
+                                if let Some((base, q)) = factor(self, t) {
+                                    moved = true;
+                                    if q == 1 {
+                                        quot_terms.push(base);
+                                    } else {
+                                        let qc = self
+                                            .insert_before(op_id, Op::Const(Constant::from_le_bytes(&q.to_le_bytes(), dtype)));
+                                        quot_terms.push(self.insert_before(op_id, Op::Binary { x: base, y: qc, bop: BOp::Mul }));
+                                    }
+                                } else {
+                                    rem_terms.push(t);
+                                }
+                            }
+                            if !moved {
+                                break 'shift;
+                            }
+                            let qk = konst / c;
+                            let rk = konst % c;
+                            if qk > 0 {
+                                quot_terms.push(
+                                    self.insert_before(op_id, Op::Const(Constant::from_le_bytes(&qk.to_le_bytes(), dtype))),
+                                );
+                            }
+                            if rk > 0 {
+                                rem_terms.push(
+                                    self.insert_before(op_id, Op::Const(Constant::from_le_bytes(&rk.to_le_bytes(), dtype))),
+                                );
+                            }
+                            let rem_sum = if rem_terms.is_empty() {
+                                self.insert_before(op_id, Op::Const(dtype.zero_constant()))
+                            } else {
+                                let mut sum = rem_terms[0];
+                                for &t in &rem_terms[1..] {
+                                    sum = self.insert_before(op_id, Op::Binary { x: sum, y: t, bop: BOp::Add });
+                                }
+                                sum
+                            };
+                            let shifted = self.insert_before(op_id, Op::Binary { x: rem_sum, y, bop });
+                            let mut quot_sum = quot_terms[0];
+                            for &t in &quot_terms[1..] {
+                                quot_sum = self.insert_before(op_id, Op::Binary { x: quot_sum, y: t, bop: BOp::Add });
+                            }
+                            let result = self.insert_before(op_id, Op::Binary { x: shifted, y: quot_sum, bop: BOp::Add });
+                            record(&mut remaps, op_id, result);
                         }
                     }
                     _ => {}

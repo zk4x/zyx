@@ -586,16 +586,76 @@ impl Kernel {
             return false;
         }
 
-        let Some((a, b, c, mul_const, gidx_id, inclusive)) = self.trace_to_linear_comparison(accumulated_value_id, loop_id)
-        else {
-            return false;
+        // A branchless indicator inside a loop may carry a loop-invariant
+        // validity guard: `select(inv && (loop + gidx >= c), k, 0)`. Fold the
+        // loop-variant comparison into the closed form and keep the invariant
+        // guard as a select around the result. The guard factors must all be
+        // defined before the loop, so they are constant across every
+        // iteration; any other factor is the comparison the arange fold
+        // recognizes.
+        let mut guarded: Option<(Dim, Dim, Dim, Dim, OpId, bool, Vec<OpId>)> = None;
+        if let Op::Select { cond, if_true, if_false } = *self.at(accumulated_value_id) {
+            let cond = self.peel_casts(cond);
+            if matches!(self.at(cond), Op::Binary { bop: BOp::And, .. }) {
+                let t = self.peel_casts(if_true);
+                let f = self.peel_casts(if_false);
+                if let (Op::Const(one), Op::Const(zero)) = (self.at(t), self.at(f))
+                    && let (Some(mul_const), Some(0)) = (one.as_dim(), zero.as_dim())
+                {
+                    let before_loop = |o: OpId| {
+                        let mut p = self.head;
+                        while !p.is_null() {
+                            if p == loop_id {
+                                return false;
+                            }
+                            if p == o {
+                                return true;
+                            }
+                            p = self.next_op(p);
+                        }
+                        false
+                    };
+                    let mut stack = vec![cond];
+                    let mut inv = Vec::new();
+                    let mut cmp = None;
+                    let mut ok = true;
+                    while let Some(c) = stack.pop() {
+                        if let Op::Binary { x, y, bop: BOp::And } = *self.at(c) {
+                            stack.push(y);
+                            stack.push(x);
+                        } else if before_loop(c) {
+                            inv.push(c);
+                        } else if cmp.is_none() {
+                            cmp = Some(c);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok
+                        && !inv.is_empty()
+                        && let Some(cmp) = cmp
+                        && let Some((a, b, c, m, gidx, inclusive)) = self.trace_cmpgt(cmp, mul_const, loop_id)
+                    {
+                        guarded = Some((a, b, c, m, gidx, inclusive, inv));
+                    }
+                }
+            }
+        }
+        let (a, b, c, mul_const, gidx_id, inclusive, guard) = match guarded {
+            Some((a, b, c, m, gidx, inclusive, inv)) => (a, b, c, m, gidx, inclusive, Some(inv)),
+            None => {
+                let Some((a, b, c, m, gidx, inclusive)) = self.trace_to_linear_comparison(accumulated_value_id, loop_id) else {
+                    return false;
+                };
+                if !self.is_condition_based_accumulation(accumulated_value_id) {
+                    return false;
+                }
+                (a, b, c, m, gidx, inclusive, None)
+            }
         };
 
         if a != 1 || b != 1 {
-            return false;
-        }
-
-        if !self.is_condition_based_accumulation(accumulated_value_id) {
             return false;
         }
 
@@ -611,7 +671,19 @@ impl Kernel {
         let step_id = self.insert_before(after_loop_load_id, Op::Const(Constant::idx(step)));
         let result_id = self.insert_before(after_loop_load_id, Op::Binary { x: sum_id, y: step_id, bop: BOp::Mul });
 
-        self.ops[after_loop_load_id].op = Op::Cast { x: result_id, dtype };
+        if let Some(inv) = guard {
+            let &Op::Store { src: init_id, .. } = self.at(store_id) else {
+                return false;
+            };
+            let cast_id = self.insert_before(after_loop_load_id, Op::Cast { x: result_id, dtype });
+            let mut cond_id = inv[0];
+            for &factor in &inv[1..] {
+                cond_id = self.insert_before(after_loop_load_id, Op::Binary { x: cond_id, y: factor, bop: BOp::And });
+            }
+            self.ops[after_loop_load_id].op = Op::Select { cond: cond_id, if_true: cast_id, if_false: init_id };
+        } else {
+            self.ops[after_loop_load_id].op = Op::Cast { x: result_id, dtype };
+        }
 
         // Remove the now-obsolete loop operations (Loop, body, EndLoop, init store, accumulator storage)
         let mut current = self.next_op(loop_id);
