@@ -856,22 +856,20 @@ fn eye1() {
 #[allow(unused)]
 #[test]
 fn bench_mm1() -> Result<(), ZyxError> {
-    const N: usize = 1024;
-    let dtype = zyx::DType::F32;
+    const N: usize = 4096;
+    let dtype = zyx::DType::F16;
     let x = Tensor::rand([N as u64, N as u64], dtype)?;
     let y = Tensor::rand([N as u64, N as u64], dtype)?;
 
-    let x_data: Vec<f32> = x.clone().try_into()?;
-    //let x_data: Vec<f32> = x_data.iter().map(|x| x.to_f32()).collect();
-    let y_data: Vec<f32> = y.clone().try_into()?;
-    //let y_data: Vec<f32> = y_data.iter().map(|x| x.to_f32()).collect();
+    let x_data: Vec<f32> = x.cast(zyx::DType::F32).clone().try_into()?;
+    let y_data: Vec<f32> = y.cast(zyx::DType::F32).clone().try_into()?;
 
-    let z = x.matmul(&y)?;
+    let z = x.dot_dtype(&y, zyx::DType::F32)?;
 
-    let z_data: Vec<f32> = z.try_into()?;
+    let z_data: Vec<f16> = z.try_into()?;
     let expected = matmul(&x_data, &y_data, N, N, N);
     for (x, y) in z_data.into_iter().zip(expected) {
-        if !x.is_equal(y) {
+        if !(f32::from(x)).is_equal(y) {
             panic!("Wrong matmul");
         }
     }

@@ -4369,6 +4369,9 @@ impl Runtime {
         // winner is re-compiled and bound to this device.
         let tuned_hash = kernel.get_hash();
         if let Some((winner, timing)) = load_tuned_kernel(tuned_hash, device_id, kernel.dev_info.as_deref()) {
+            if crate::debug_mask().ir() {
+                winner.debug();
+            }
             if crate::debug_mask().dev() {
                 let (flop, read, write) = winner.flop_mem_rw();
                 println!("{}", crate::get_perf(flop, read, write, timing));
