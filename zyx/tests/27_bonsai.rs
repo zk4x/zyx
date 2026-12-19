@@ -1095,6 +1095,18 @@ fn full_v_projection_cache_assign() -> Result<(), ZyxError> {
 
     let values = k.clone();
     k.kernel_prologue_passes();
+    k.default_epilogue();
+    k.default_epilogue();
+    k.debug();
+    let recipe = k.opt_tensorize();
+    assert!(
+        recipe.nconfigs() > 1,
+        "the tensorization space must contain more than one config: {} configs",
+        recipe.nconfigs()
+    );
+    recipe.apply(&mut k, 0);
+    k.default_epilogue();
+    k.verify();
     let scratch = Tensor::zeros([CACHE, N_KV, HEAD_DIM], DType::F16).to(dev)?.contiguous()?;
     let all: Vec<&Tensor> = vec![&w, &act, &d_tensor, &pos, &real_t, &pos, &pos, &real_t, &scratch];
     let (_winner, nanos) = BeamSearch::new().run([k], &all, &[], |_| {}, |_| 0)?;

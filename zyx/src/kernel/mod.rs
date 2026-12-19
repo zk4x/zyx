@@ -965,8 +965,8 @@ impl Kernel {
                     let dtype = dtypes[&vec].0;
                     let mut shape = dtypes[&vec].1.clone();
                     debug_assert!(!shape.is_empty(), "compute_dtypes: Index of scalar");
-                    if !shape.is_empty() {
-                        shape.remove(0);
+                    if let Some(axis) = shape.iter().position(|&d| d != 0) {
+                        shape[axis] = 0;
                     }
                     dtypes.insert(op_id, (dtype, shape));
                     *rcs.entry(vec).or_insert(0) += 1;
@@ -2379,12 +2379,14 @@ impl Kernel {
                         stack.push(store.slot);
                     }
                 },
-                // Lane extraction drops slot 0, shifting the rest down.
+                // Lane extraction clears the leading set axis (unset axes
+                // stay unset so later axes keep their positions).
                 Op::Index { vec: x, .. } => match visited.get(&x).cloned() {
-                    Some(dims) => {
-                        let mut out = [0; 8];
-                        out[..dims.len() - 1].copy_from_slice(&dims[1..]);
-                        visited.insert(id, out);
+                    Some(mut dims) => {
+                        if let Some(axis) = dims.iter().position(|&d| d != 0) {
+                            dims[axis] = 0;
+                        }
+                        visited.insert(id, dims);
                     }
                     None => {
                         stack.push(id);
@@ -2753,6 +2755,8 @@ impl Kernel {
                 Op::Load { .. } => None,
                 // The unroll value op is the lane id vector — runtime data.
                 Op::Unroll { .. } => None,
+                // A lane extracted from a vector value is runtime data too.
+                Op::Index { .. } => None,
                 // A reduction is computed at launch, not folded into a length.
                 Op::Reduce { .. } => None,
                 // A PTX instruction (an `ldmatrix`, a lowered shared access) is
