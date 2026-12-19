@@ -413,7 +413,8 @@ impl Kernel {
                 | PTXOp::CvtaShared { .. }
                 | PTXOp::SharedBase { .. }
                 | PTXOp::LdShared { .. }
-                | PTXOp::StShared { .. } => todo!("interpret: device-lowered PTX is never interpreted"),
+                | PTXOp::StShared { .. }
+                | PTXOp::CvtRni { .. } => todo!("interpret: device-lowered PTX is never interpreted"),
                 PTXOp::Shfl { value, lane } => {
                     let per_thread = (0..nthreads)
                         .map(|t| {

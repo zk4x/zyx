@@ -129,6 +129,7 @@ mod devectorize;
 mod fold_constants;
 mod fold_loops;
 mod fuse;
+mod fuse_loops;
 mod instr_sched;
 mod interpreter;
 mod licm;
@@ -634,6 +635,11 @@ impl Kernel {
                         *rcs.entry(*value).or_insert(0) += 1;
                         *rcs.entry(*mask).or_insert(0) += 1;
                     }
+                    PTXOp::CvtRni { x, dtype } => {
+                        let dims = dtypes.get(x).map(|(_, dims)| dims.clone()).unwrap_or_default();
+                        dtypes.insert(op_id, (*dtype, dims));
+                        *rcs.entry(*x).or_insert(0) += 1;
+                    }
                     // `prmt.b32`'s result is the permuted 32-bit word.
                     PTXOp::Prmt { a, b, c } => {
                         dtypes.insert(op_id, (DType::U32, Vec::new()));
@@ -1052,6 +1058,7 @@ impl Kernel {
                     PTXOp::StShared { src, .. } => op_id = *src,
                     PTXOp::Shfl { .. } => return DType::F16,
                     PTXOp::ShflXor { value, .. } => op_id = *value,
+                    PTXOp::CvtRni { dtype, .. } => return *dtype,
                     PTXOp::Prmt { .. } => return DType::U32,
                     PTXOp::Dp4a { .. } => return DType::U32,
                     PTXOp::WarpSync => todo!("warp sync has no result dtype"),

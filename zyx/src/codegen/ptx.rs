@@ -1806,6 +1806,26 @@ impl Kernel {
                         let reg = comp.new_var(op_id, dtype, Vec::new(), rcs[&op_id]);
                         _ = writeln!(comp.body, "{}shfl.sync.bfly.b32 %r{reg}, %r{vb}, %r{m}, 0x1f, 0xffffffff;", comp.indent);
                     }
+                    PTXOp::CvtRni { x, dtype } => {
+                        let xdtype = dtypes[x].0;
+                        let out = *dtype;
+                        let shape = dtypes[&op_id].1.clone();
+                        let n = Compiler::slot_len(&shape);
+                        let xn = Compiler::slot_len(&dtypes[x].1);
+                        let xb = comp.get_var(*x);
+                        let base = comp.new_var(op_id, out, shape, rcs[&op_id]);
+                        for component in 0..n {
+                            let xs = xb + if xn > 1 { component } else { 0 };
+                            let reg = base + component;
+                            _ = writeln!(
+                                comp.body,
+                                "{}cvt.rni.{}.{} %r{reg}, %r{xs};",
+                                comp.indent,
+                                out.ptx(),
+                                xdtype.ptx()
+                            );
+                        }
+                    }
                     PTXOp::Prmt { a, b, c } => {
                         let av = comp.get_var(*a);
                         let bv = comp.get_var(*b);

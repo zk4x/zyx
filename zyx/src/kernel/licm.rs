@@ -15,7 +15,7 @@
 //! These optimizations reduce redundant computations and improve performance.
 
 use super::autotune::Optimization;
-use crate::kernel::{Kernel, Op, OpId, PTXOp};
+use crate::kernel::{Kernel, Op, OpId, PTXOp, ParamKind};
 use crate::{DType, Map, Set};
 
 /// Reassociate commutative operations (addition, multiplication)
@@ -78,6 +78,7 @@ impl Kernel {
                     // A register move inside the loop stays there.
                     crate::kernel::PTXOp::Shfl { .. }
                     | crate::kernel::PTXOp::ShflXor { .. }
+                    | crate::kernel::PTXOp::CvtRni { .. }
                     | crate::kernel::PTXOp::Prmt { .. }
                     | crate::kernel::PTXOp::Dp4a { .. } => loop_depth,
                     // Device-lowered PTX: a shared access orders against the
@@ -181,6 +182,7 @@ impl Kernel {
                     PTXOp::WarpSync => loop_depth,
                     PTXOp::Shfl { value, lane } => loop_dep[value].max(loop_dep[lane]),
                     PTXOp::ShflXor { value, mask } => loop_dep[value].max(loop_dep[mask]),
+                    PTXOp::CvtRni { x, .. } => loop_dep[x],
                     PTXOp::Prmt { a, b, c } => loop_dep[a].max(loop_dep[b]).max(loop_dep[c]),
                     PTXOp::Dp4a { a, b, c } => loop_dep[a].max(loop_dep[b]).max(loop_dep[c]),
                     // Device-lowered PTX is pinned with the loop it feeds.
@@ -315,19 +317,56 @@ impl Kernel {
                 let mut op_ids_in_loop = Set::default();
                 op_ids_in_loop.insert(loop_id); // Loop op is the primary op that breaks LICM
 
+                // Scan the loop once for effects that block load hoisting: any
+                // write through a param can alias a read-only param, and an
+                // unknown effect (barrier, TT, shared PTX) may write memory.
+                // Storage writes are tracked by their exact OpId so a register
+                // accumulator load is never hoisted out of the loop that stores it.
+                let mut writes_param = false;
+                let mut unknown_effect = false;
+                let mut written_storages: Set<OpId> = Set::default();
+                let mut scan = self.next_op(loop_id);
+                while scan != endloop_id {
+                    match *self.at(scan) {
+                        Op::Store { dst, .. } | Op::Copy { dst, .. } => match *self.at(dst) {
+                            Op::Param { .. } => writes_param = true,
+                            Op::Storage { .. } => {
+                                written_storages.insert(dst);
+                            }
+                            _ => unknown_effect = true,
+                        },
+                        Op::Load { .. } => {}
+                        Op::Source(_) | Op::GPU(_) | Op::Spirv(_) => unknown_effect = true,
+                        ref op if op.is_effect() => unknown_effect = true,
+                        _ => {}
+                    }
+                    scan = self.next_op(scan);
+                }
+
                 let mut op_id = loop_id;
                 while op_id != endloop_id {
-                    let op = self.at(op_id);
                     let next_op_id = self.next_op(op_id);
 
-                    // Nothing that touches memory lifts out (the loop is what
-                    // wrote it), and the structural ops stay where they are.
-                    // Everything else — including a shared window base, a
-                    // `cvta` and a lane shuffle — is a pure value and hoists.
-                    if !op.is_effect()
-                        && !matches!(op, Op::Loop { .. } | Op::EndLoop | Op::Storage { .. })
-                        && op.parameters().all(|op_id| !op_ids_in_loop.contains(&op_id))
-                    {
+                    // Memory loads hoist only when the loop cannot change the
+                    // value they read: a read-only global/variable load with no
+                    // param write or opaque effect in the loop, or a storage load
+                    // whose storage has no store/copy in the loop. Structural and
+                    // other effect ops stay where they are; every pure value whose
+                    // operands stay outside the loop hoists.
+                    let hoistable = match *self.at(op_id) {
+                        Op::Load { src, .. } => match *self.at(src) {
+                            Op::Param { kind: ParamKind::Global | ParamKind::Variable, .. } => {
+                                !writes_param && !unknown_effect
+                            }
+                            Op::Storage { .. } => !unknown_effect && !written_storages.contains(&src),
+                            _ => false,
+                        },
+                        ref op => {
+                            !op.is_effect()
+                                && !matches!(op, Op::Loop { .. } | Op::EndLoop | Op::Storage { .. })
+                        }
+                    };
+                    if hoistable && self.at(op_id).parameters().all(|p| !op_ids_in_loop.contains(&p)) {
                         self.move_op_before(op_id, loop_id);
                     } else {
                         op_ids_in_loop.insert(op_id);

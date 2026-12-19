@@ -1078,7 +1078,7 @@ impl Kernel {
         // factor, and the search explores which axes to tile instead.
         let tt = dev_info.tenstorrent;
         let group_unroll: &[u64] = if tt { &[32] } else { &[16, 8, 4] };
-        let loop_factors: &[u64] = if tt { &[32] } else { &[8, 16, 4, 2] };
+        let loop_factors: &[u64] = if tt { &[32] } else { &[8, 16, 4, 2, 32] };
 
         let mut op_id = self.head;
         while !op_id.is_null() {

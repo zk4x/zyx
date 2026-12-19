@@ -145,6 +145,7 @@ impl Kernel {
                     | PTXOp::WarpSync
                     | PTXOp::Shfl { .. }
                     | PTXOp::ShflXor { .. }
+                    | PTXOp::CvtRni { .. }
                     | PTXOp::Prmt { .. }
                     | PTXOp::Dp4a { .. } => {}
                     // Device-lowered PTX: its operands are ordinary values and
@@ -805,6 +806,10 @@ impl Kernel {
                         check(op_id, *mask, &stack);
                         let dtype = dtypes[&value];
                         dtypes.insert(op_id, dtype);
+                    }
+                    PTXOp::CvtRni { x, dtype } => {
+                        check(op_id, *x, &stack);
+                        dtypes.insert(op_id, *dtype);
                     }
                     PTXOp::Prmt { a, b, c } => {
                         for x in [*a, *b, *c] {

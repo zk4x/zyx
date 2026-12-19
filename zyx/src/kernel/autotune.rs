@@ -28,7 +28,7 @@ use crate::dtype::{Constant, DType};
 use crate::error::BackendError;
 use crate::hashers::AHasher;
 use crate::kernel::cost::Features;
-use crate::kernel::{IDX_T, Kernel, Op, OpId, ParamKind};
+use crate::kernel::{IDX_T, Kernel, Op, OpId, PTXOp, ParamKind, UOp};
 use crate::rng::Rng;
 use crate::shape::Dim;
 use crate::{DebugMask, Set, Tensor, ZyxError};
@@ -57,7 +57,7 @@ pub type MakeOpt = fn(&Kernel) -> Box<dyn Optimization>;
 impl Kernel {
     /// The default optimization set: the search space [`BeamSearch`] explores
     /// unless the caller provides its own list of make functions.
-    pub const fn default_optimizations() -> [MakeOpt; 9] {
+    pub const fn default_optimizations() -> [MakeOpt; 10] {
         [
             Kernel::opt_split,
             Kernel::opt_reassociate_commutative,
@@ -68,6 +68,7 @@ impl Kernel {
             Kernel::opt_local_staging,
             Kernel::opt_register_tiling,
             Kernel::opt_tile_and_stage,
+            Kernel::opt_fuse_loops,
         ]
     }
 
@@ -186,6 +187,21 @@ impl Kernel {
             // element-indexed may follow it. Skipped for the CUDA C++ source,
             // which does not render those ops.
             if self.device_info().cc != [0, 0] && std::env::var("ZYX_CUDAC").is_err() {
+                // Fuse `round_neven(x)` followed by an integer cast into one
+                // PTX `cvt.rni.<dst>.f32`; the original float operand is all
+                // the instruction needs, and the standalone round becomes dead.
+                let mut op_id = self.head;
+                while !op_id.is_null() {
+                    let next = self.next_op(op_id);
+                    if let Op::Cast { x, dtype } = self.at(op_id).clone()
+                        && dtype.is_int()
+                        && let Op::Unary { x: src, uop: UOp::RoundNEven } = *self.at(x)
+                        && self.dtype(src) == DType::F32
+                    {
+                        self.ops[op_id].op = Op::PTX(Box::new(PTXOp::CvtRni { x: src, dtype }));
+                    }
+                    op_id = next;
+                }
                 self.lower_shared_addr();
                 // The lowered form is decomposed, not optimized: the standard
                 // pipeline now folds the constants into the address, shares

@@ -698,6 +698,15 @@ pub enum PTXOp {
         /// Lane xor mask, one bit (`16`, `8`, ... `1`).
         mask: OpId,
     },
+    /// `cvt.rni.<dtype>.<xtype> d, a`: round to nearest even and convert in
+    /// one PTX instruction. Represents `round_neven(x)` followed by an integer
+    /// cast, avoiding a separate `cvt.rni.f32.f32` before the integer convert.
+    CvtRni {
+        /// Float source value.
+        x: OpId,
+        /// Integer destination dtype (`s8`, `s32`, ...).
+        dtype: DType,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1944,6 +1953,7 @@ impl Op {
                 PTXOp::VLdMatrix { src, addr, .. } => ParamsMut::Two(std::iter::once(src).chain(std::iter::once(addr))),
                 PTXOp::Shfl { value, lane, .. } => ParamsMut::Two(std::iter::once(value).chain(std::iter::once(lane))),
                 PTXOp::ShflXor { value, mask } => ParamsMut::Two(std::iter::once(value).chain(std::iter::once(mask))),
+                PTXOp::CvtRni { x, .. } => ParamsMut::One(std::iter::once(x)),
                 PTXOp::Prmt { a, b, c } => {
                     ParamsMut::Three(std::iter::once(a).chain(std::iter::once(b)).chain(std::iter::once(c)))
                 }
@@ -2072,6 +2082,7 @@ impl Op {
                 PTXOp::VLdMatrix { src, addr, .. } => [*src, *addr].get(i).copied(),
                 PTXOp::Shfl { value, lane, .. } => [*value, *lane].get(i).copied(),
                 PTXOp::ShflXor { value, mask } => [*value, *mask].get(i).copied(),
+                PTXOp::CvtRni { x, .. } => [*x].get(i).copied(),
                 PTXOp::Prmt { a, b, c } => [*a, *b, *c].get(i).copied(),
                 PTXOp::Dp4a { a, b, c } => [*a, *b, *c].get(i).copied(),
                 PTXOp::LdMatrix { addr, .. } | PTXOp::CvtaShared { addr } | PTXOp::SharedBase { buf: addr } => {
@@ -2340,6 +2351,11 @@ impl SerBin for PTXOp {
                 b.ser_bin(out);
                 c.ser_bin(out);
             }
+            PTXOp::CvtRni { x, dtype } => {
+                12u8.ser_bin(out);
+                x.ser_bin(out);
+                dtype.ser_bin(out);
+            }
         }
     }
 }
@@ -2384,6 +2400,10 @@ impl DeBin for PTXOp {
                 a: DeBin::de_bin(offset, bytes)?,
                 b: DeBin::de_bin(offset, bytes)?,
                 c: DeBin::de_bin(offset, bytes)?,
+            },
+            12 => PTXOp::CvtRni {
+                x: DeBin::de_bin(offset, bytes)?,
+                dtype: DeBin::de_bin(offset, bytes)?,
             },
             _ => return Err(bad_tag(tag, *offset)),
         };

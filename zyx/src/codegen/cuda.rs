@@ -346,6 +346,15 @@ impl Kernel {
                             "CUDA codegen: device-lowered PTX is only formed for the PTX-direct render"
                         );
                     }
+                    PTXOp::CvtRni { x, .. } => {
+                        assert!(
+                            std::env::var("ZYX_CUDAC").is_err(),
+                            "CUDA codegen: device-lowered PTX is only formed for the PTX-direct render"
+                        );
+                        let _ = get_var(*x, &constants, &indices, &reg_map, &mut registers, loop_id, &var_params)?;
+                        let dtype = dtypes[&op_id].clone();
+                        let _ = new_reg(op_id, &mut reg_map, &mut registers, dtype, rcs[&op_id], loop_id);
+                    }
                     // One word (two f16 halves) read from another lane of the
                     // warp, every lane naming its own source.
                     PTXOp::Shfl { value, lane } => {

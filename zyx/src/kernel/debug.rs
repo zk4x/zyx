@@ -769,6 +769,9 @@ impl Kernel {
                         )
                         .unwrap();
                     }
+                    PTXOp::CvtRni { x, dtype } => {
+                        writeln!(f, "{indent}r{out_id}{grey}: {dtype}{reset} = {green}cvt.rni{reset} r{}", x.0).unwrap()
+                    }
                     PTXOp::Prmt { a, b, c } => {
                         writeln!(f, "{indent}r{out_id}{reset} = {green}prmt{reset} r{}, r{}, r{}", a.0, b.0, c.0).unwrap()
                     }

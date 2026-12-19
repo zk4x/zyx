@@ -2398,7 +2398,7 @@ impl Kernel {
                             if !ok || max_sum > dtype_max(dtype) as Dim {
                                 break 'shift;
                             }
-                            let factor = |k: &Self, t: OpId| -> Option<(OpId, i64)> {
+                            let factor = |c: i64, k: &Self, t: OpId| -> Option<(OpId, i64)> {
                                 match *k.at(t) {
                                     Op::Binary { x, y, bop: BOp::Mul } => {
                                         let (c2, base) = match (k.at(x), k.at(y)) {
@@ -2427,7 +2427,7 @@ impl Kernel {
                             let mut quot_terms = Vec::new();
                             let mut moved = false;
                             for &t in &terms {
-                                if let Some((base, q)) = factor(self, t) {
+                                if let Some((base, q)) = factor(c, self, t) {
                                     moved = true;
                                     if q == 1 {
                                         quot_terms.push(base);
@@ -2441,6 +2441,74 @@ impl Kernel {
                                 }
                             }
                             if !moved {
+                                // A shift `>> amount` can peel a smaller power-of-two
+                                // divisor `c = 2^m` of `2^amount` when the remaining
+                                // sum is provably below `c`: `rem + c*Q < c*(Q+1)`
+                                // shifts to `Q >> (amount - m)`. This is the strip-mined
+                                // index case `(inner_factor * outer + inner) >> s` where
+                                // the inner counter is bounded by its strip length.
+                                if bop == BOp::BitShiftRight && amount > 1 {
+                                    let mut handled = false;
+                                    for mbits in (1..amount).rev() {
+                                        let c2 = 1i64 << mbits;
+                                        let mut quot: Vec<(OpId, i64)> = Vec::new();
+                                        let mut rem_max: Dim = (konst % c2) as Dim;
+                                        let mut ok2 = true;
+                                        for &t in &terms {
+                                            if let Some((base, q)) = factor(c2, self, t) {
+                                                quot.push((base, q));
+                                            } else if let Some(&(_, hi)) = bounds.get(&t) {
+                                                rem_max = rem_max.saturating_add(hi);
+                                            } else {
+                                                ok2 = false;
+                                                break;
+                                            }
+                                        }
+                                        if !ok2 || quot.is_empty() || rem_max >= c2 as Dim {
+                                            continue;
+                                        }
+                                        let mut parts = Vec::new();
+                                        for (base, q) in quot {
+                                            if q == 1 {
+                                                parts.push(base);
+                                            } else {
+                                                let qc = self.insert_before(
+                                                    op_id,
+                                                    Op::Const(Constant::from_le_bytes(&q.to_le_bytes(), dtype)),
+                                                );
+                                                parts.push(
+                                                    self.insert_before(op_id, Op::Binary { x: base, y: qc, bop: BOp::Mul }),
+                                                );
+                                            }
+                                        }
+                                        let qk = konst / c2;
+                                        if qk > 0 {
+                                            parts.push(self.insert_before(
+                                                op_id,
+                                                Op::Const(Constant::from_le_bytes(&qk.to_le_bytes(), dtype)),
+                                            ));
+                                        }
+                                        let mut sum = parts[0];
+                                        for &t in &parts[1..] {
+                                            sum = self.insert_before(op_id, Op::Binary { x: sum, y: t, bop: BOp::Add });
+                                        }
+                                        let shift = amount - mbits;
+                                        let sc = self.insert_before(
+                                            op_id,
+                                            Op::Const(Constant::from_le_bytes(&shift.to_le_bytes(), dtype)),
+                                        );
+                                        let result = self.insert_before(
+                                            op_id,
+                                            Op::Binary { x: sum, y: sc, bop: BOp::BitShiftRight },
+                                        );
+                                        record(&mut remaps, op_id, result);
+                                        handled = true;
+                                        break;
+                                    }
+                                    if handled {
+                                        break 'shift;
+                                    }
+                                }
                                 break 'shift;
                             }
                             let qk = konst / c;
