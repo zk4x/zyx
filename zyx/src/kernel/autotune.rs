@@ -71,6 +71,33 @@ impl Kernel {
         ]
     }
 
+    /// Seed preparation that runs before the beam search on every graph
+    /// kernel: linearize, the basic post-linearize passes, group-index
+    /// merging/renumbering, and the epilogue three times so loop folding
+    /// converges.
+    pub fn kernel_prologue_passes(&mut self) {
+        self.linearize();
+        self.common_subexpression_elimination();
+        self.dead_code_elimination();
+        self.instruction_schedule();
+        {
+            let global_indices = self.get_group_indices();
+            let max_global_dims = self.device_info().max_global_work_dims.len();
+            if global_indices.len() > max_global_dims {
+                let n = global_indices.len() + 1 - max_global_dims;
+                let indices: Vec<OpId> = global_indices.values().copied().take(n).collect();
+                self.merge_indices(&indices);
+            }
+            self.renumber_indices();
+            self.verify();
+        }
+        self.delete_useless_loops();
+        self.renumber_indices();
+        for _ in 0..3 {
+            self.default_epilogue();
+        }
+    }
+
     /// The default epilogue, run on every kernel state during autotuning and
     /// before compilation: the standard always-on pipeline (unrolling of
     /// length-1 loops, constant folding, LICM, algebraic simplification, CSE,

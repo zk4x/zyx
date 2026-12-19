@@ -23,6 +23,8 @@
 //! `ssm_v_heads 48`, `ssm_v_head_dim 128`, `conv_kernel 4`, Hadamard block
 //! 1024, vocab 248320.
 
+use zyx::kernel::Kernel;
+use zyx::kernel::autotune::BeamSearch;
 use zyx::{DType, QDType, Scalar, Tape, Tensor, ZyxError, f16};
 
 /// Residual stream width.
@@ -658,6 +660,486 @@ fn kv_cache_write() -> Result<(), ZyxError> {
                 assert_eq!(g, want, "cache_k read[{h},{p},{d}]");
             }
         }
+    }
+    Ok(())
+}
+
+/// `FullBlock::forward`'s `v` projection fused with the cache write
+/// (`model.rs:443-456`), at the model's 8192-row cache, built as the exact
+/// custom-kernel IR captured from the model's `ZYX_DEBUG=4` print: the folded
+/// activation's final Prism scale, the q8_1 pre-pass, the PQ2_0 dequant into
+/// the F32 dot, the `[1, 4, 256]` reshape, the F16 cast and the dynamic
+/// `narrow`+`assign` into `cache_v`.
+#[test]
+fn full_v_projection_cache_assign() -> Result<(), ZyxError> {
+    const CACHE: i64 = 8_192;
+    const CACHE_POS: i64 = CACHE - 1;
+    const KV_DIM: i64 = N_KV * HEAD_DIM;
+    const Q8_1_GROUP: i64 = 32;
+    const GROUPS: i64 = HIDDEN / Q8_1_GROUP;
+    const ROWS: i64 = HIDDEN / BLOCK;
+
+    let dev = zyx::Dev::all().into_iter().find(|d| !matches!(d, zyx::Dev::C | zyx::Dev::Host)).unwrap_or(zyx::Dev::C);
+    let (packed, _) = pq2_weight(KV_DIM, HIDDEN, 5);
+    let w = Tensor::from_vec(packed.clone(), [KV_DIM * HIDDEN / 128, 34])?.to(dev)?;
+    let t_vals = seq_vals(HIDDEN, 24);
+    let mut rotated = t_vals.clone();
+    let mut h = 1usize;
+    while h < BLOCK as usize {
+        let group = BLOCK as usize / (2 * h);
+        let mut next = vec![0f32; HIDDEN as usize];
+        for r in 0..ROWS as usize {
+            let base = r * BLOCK as usize;
+            for g in 0..group {
+                for j in 0..h {
+                    let lo = rotated[base + g * 2 * h + j];
+                    let hi = rotated[base + g * 2 * h + h + j];
+                    next[base + g * 2 * h + j] = lo + hi;
+                    next[base + g * 2 * h + h + j] = lo - hi;
+                }
+            }
+        }
+        rotated = next;
+        h *= 2;
+    }
+    let act = Tensor::from_vec(rotated.clone(), [ROWS, BLOCK])?.to(dev)?;
+    let scale = 1.0f32 / (BLOCK as f32).sqrt();
+    let xv: Vec<f32> = rotated.iter().map(|v| v * scale).collect();
+    let mut dvals = Vec::with_capacity(GROUPS as usize);
+    for g in 0..GROUPS as usize {
+        let seg = &xv[g * Q8_1_GROUP as usize..(g + 1) * Q8_1_GROUP as usize];
+        let amax = seg.iter().fold(0f32, |a, &v| a.max(v.abs()));
+        dvals.push((amax / 127.0f32).max(1e-30f32));
+    }
+    let d_tensor = Tensor::from_vec(dvals.clone(), [1, GROUPS, 1])?.to(dev)?;
+    let pos = Tensor::variable(CACHE_POS);
+    let real_t = Tensor::variable(1i64);
+
+    let mut k = Kernel::new(dev);
+    let r0 = k.const_idx(1i64);
+    let r1 = k.const_idx(4i64);
+    let r2 = k.expand(r0, r1);
+    let r3 = k.const_idx(3i64);
+    let r4 = k.const_idx(4i64);
+    let r5 = k.const_idx(3i64);
+    let r6 = k.add(r4, r5);
+    let r7 = k.const_idx(0i64);
+    let r8 = k.add(r6, r7);
+    let r9 = k.pad(r2, 0, r3, r8);
+    let r10 = k.const_val(true);
+    let r11 = k.const_idx(4i64);
+    let r12 = k.expand(r10, r11);
+    let r13 = k.const_idx(3i64);
+    let r14 = k.const_idx(4i64);
+    let r15 = k.const_idx(3i64);
+    let r16 = k.add(r14, r15);
+    let r17 = k.const_idx(0i64);
+    let r18 = k.add(r16, r17);
+    let r19 = k.pad(r12, 0, r13, r18);
+    let r20 = k.const_idx(0i64);
+    let r21 = k.const_idx(7i64);
+    let r22 = k.expand(r20, r21);
+    let r23 = k.select(r19, r22, r22);
+    let r24 = k.add(r9, r23);
+    let r25 = k.const_idx(1i64);
+    let r26 = k.const_idx(7i64);
+    let r27 = k.stack(&[r25, r26]);
+    let r28 = k.reshape(r24, r27);
+    let r29 = k.const_idx(5i64);
+    let r30 = k.const_idx(7i64);
+    let r31 = k.stack(&[r29, r30]);
+    let r32 = k.expand(r28, r31);
+    let r33 = k.const_idx(35i64);
+    let r34 = k.reshape(r32, r33);
+    let r35 = k.const_idx(0i64);
+    let r36 = k.const_idx(35i64);
+    let r37 = k.const_idx(0i64);
+    let r38 = k.add(r36, r37);
+    let r39 = k.const_idx(-3i64);
+    let r40 = k.add(r38, r39);
+    let r41 = k.pad(r34, 0, r35, r40);
+    let r42 = k.const_idx(4i64);
+    let r43 = k.const_idx(8i64);
+    let r44 = k.stack(&[r42, r43]);
+    let r45 = k.reshape(r41, r44);
+    let r46 = k.const_idx(0i64);
+    let r47 = k.const_idx(4i64);
+    let r48 = k.const_idx(0i64);
+    let r49 = k.add(r47, r48);
+    let r50 = k.add(r49, r48);
+    let r51 = k.pad(r45, 0, r46, r50);
+    let r52 = k.const_idx(0i64);
+    let r53 = k.const_idx(8i64);
+    let r54 = k.const_idx(0i64);
+    let r55 = k.add(r53, r54);
+    let r56 = k.const_idx(-4i64);
+    let r57 = k.add(r55, r56);
+    let r58 = k.pad(r51, 1, r52, r57);
+    let r59 = k.const_idx(4i64);
+    let r60 = k.const_idx(1i64);
+    let r61 = k.stack(&[r59, r59, r60]);
+    let r62 = k.reshape(r58, r61);
+    let r63 = k.const_idx(0i64);
+    let r64 = k.const_idx(4i64);
+    let r65 = k.const_idx(0i64);
+    let r66 = k.add(r64, r65);
+    let r67 = k.add(r66, r65);
+    let r68 = k.pad(r62, 0, r63, r67);
+    let r69 = k.const_idx(0i64);
+    let r70 = k.const_idx(4i64);
+    let r71 = k.const_idx(0i64);
+    let r72 = k.add(r70, r71);
+    let r73 = k.add(r72, r71);
+    let r74 = k.pad(r68, 1, r69, r73);
+    let r75 = k.const_idx(0i64);
+    let r76 = k.const_idx(1i64);
+    let r77 = k.const_idx(0i64);
+    let r78 = k.add(r76, r77);
+    let r79 = k.add(r78, r77);
+    let r80 = k.pad(r74, 2, r75, r79);
+    let r81 = k.const_idx(4i64);
+    let r82 = k.stack(&[r81, r81]);
+    let r83 = k.reshape(r80, r82);
+    let r84 = k.permute(r83, &[1, 0]);
+    let r85 = k.reduce_sum(r84, r81);
+    let r86 = k.const_idx(0i64);
+    let r87 = k.const_idx(4i64);
+    let r88 = k.expand(r86, r87);
+    let r89 = k.add(r85, r88);
+    let r90 = k.const_idx(1i64);
+    let r91 = k.const_idx(4i64);
+    let r92 = k.expand(r90, r91);
+    let r93 = k.sub(r89, r92);
+    let r94 = k.cast(r93, DType::U8);
+    let r95 = k.const_val(2u8);
+    let r96 = k.const_idx(4i64);
+    let r97 = k.expand(r95, r96);
+    let r98 = k.mul(r94, r97);
+    let r99 = k.const_idx(1i64);
+    let r100 = k.const_idx(4i64);
+    let r101 = k.stack(&[r99, r99, r100]);
+    let r102 = k.reshape(r98, r101);
+    let r103 = k.const_idx(40960i64);
+    let r104 = k.const_idx(32i64);
+    let r105 = k.mul(r103, r104);
+    let r106 = k.const_idx(1i64);
+    let r107 = k.mul(r104, r106);
+    let r108 = k.div(r105, r107);
+    let r109 = k.const_idx(4i64);
+    let r110 = k.stack(&[r108, r104, r109]);
+    let r111 = k.expand(r102, r110);
+    let r137 = k.const_val(3u8);
+    let r138 = k.const_idx(40960i64);
+    let r139 = k.const_idx(32i64);
+    let r140 = k.mul(r138, r139);
+    let r141 = k.const_idx(1i64);
+    let r142 = k.mul(r139, r141);
+    let r143 = k.div(r140, r142);
+    let r144 = k.const_idx(4i64);
+    let r145 = k.stack(&[r143, r139, r144]);
+    let r146 = k.expand(r137, r145);
+    let r133 = k.const_idx(40960i64);
+    let r116 = k.const_idx(34i64);
+    let r135 = k.stack(&[r133, r116]);
+    let r118 = k.param_shape(DType::U8, r135);
+    let r129 = k.const_idx(2i64);
+    let r112 = k.const_idx(32i64);
+    let r131 = k.narrow(r118, 1, r129, r112);
+    let r114 = k.const_idx(40960i64);
+    let r124 = k.const_idx(32i64);
+    let r126 = k.mul(r114, r124);
+    let r120 = k.const_idx(1i64);
+    let r122 = k.mul(r124, r120);
+    let r117 = k.div(r126, r122);
+    let r132 = k.stack(&[r117, r124, r120]);
+    let r119 = k.reshape(r131, r132);
+    let r134 = k.const_idx(40960i64);
+    let r113 = k.const_idx(32i64);
+    let r128 = k.mul(r134, r113);
+    let r115 = k.const_idx(1i64);
+    let r130 = k.mul(r113, r115);
+    let r125 = k.div(r128, r130);
+    let r147 = k.const_idx(4i64);
+    let r127 = k.stack(&[r125, r113, r147]);
+    let r121 = k.expand(r119, r127);
+    let r136 = k.bit_shift_right(r121, r111);
+    let r123 = k.bit_and(r136, r146);
+    let r148 = k.const_idx(40960i64);
+    let r149 = k.const_idx(32i64);
+    let r150 = k.mul(r148, r149);
+    let r151 = k.const_idx(1i64);
+    let r152 = k.mul(r149, r151);
+    let r153 = k.div(r150, r152);
+    let r154 = k.mul(r153, r149);
+    let r155 = k.const_idx(4i64);
+    let r156 = k.mul(r154, r155);
+    let r157 = k.const_idx(128i64);
+    let r158 = k.div(r156, r157);
+    let r159 = k.stack(&[r158, r157]);
+    let r160 = k.reshape(r123, r159);
+    let r161 = k.cast(r160, DType::F32);
+    let r162 = k.const_val(1.0f32);
+    let r163 = k.const_idx(40960i64);
+    let r164 = k.const_idx(32i64);
+    let r165 = k.mul(r163, r164);
+    let r166 = k.const_idx(1i64);
+    let r167 = k.mul(r164, r166);
+    let r168 = k.div(r165, r167);
+    let r169 = k.mul(r168, r164);
+    let r170 = k.const_idx(4i64);
+    let r171 = k.mul(r169, r170);
+    let r172 = k.const_idx(128i64);
+    let r173 = k.div(r171, r172);
+    let r174 = k.stack(&[r173, r172]);
+    let r175 = k.expand(r162, r174);
+    let r176 = k.sub(r161, r175);
+    let r181 = k.const_idx(0i64);
+    let r182 = k.const_idx(1i64);
+    let r183 = k.narrow(r118, 1, r181, r182);
+    let r184 = k.cast(r183, DType::U16);
+    let r189 = k.const_idx(1i64);
+    let r190 = k.const_idx(1i64);
+    let r191 = k.narrow(r118, 1, r189, r190);
+    let r192 = k.cast(r191, DType::U16);
+    let r193 = k.const_val(8u16);
+    let r194 = k.const_idx(40960i64);
+    let r195 = k.const_idx(1i64);
+    let r196 = k.stack(&[r194, r195]);
+    let r197 = k.expand(r193, r196);
+    let r198 = k.bit_shift_left(r192, r197);
+    let r199 = k.bit_or(r184, r198);
+    let r200 = k.bitcast(r199, DType::F16);
+    let r201 = k.cast(r200, DType::F32);
+    let r202 = k.const_idx(40960i64);
+    let r203 = k.const_idx(32i64);
+    let r204 = k.mul(r202, r203);
+    let r205 = k.const_idx(1i64);
+    let r206 = k.mul(r203, r205);
+    let r207 = k.div(r204, r206);
+    let r208 = k.mul(r207, r203);
+    let r209 = k.const_idx(4i64);
+    let r210 = k.mul(r208, r209);
+    let r211 = k.const_idx(128i64);
+    let r212 = k.div(r210, r211);
+    let r213 = k.stack(&[r212, r211]);
+    let r214 = k.expand(r201, r213);
+    let r215 = k.mul(r176, r214);
+    let r216 = k.const_idx(40960i64);
+    let r217 = k.const_idx(32i64);
+    let r218 = k.mul(r216, r217);
+    let r219 = k.const_idx(1i64);
+    let r220 = k.mul(r217, r219);
+    let r221 = k.div(r218, r220);
+    let r222 = k.mul(r221, r217);
+    let r223 = k.const_idx(4i64);
+    let r224 = k.mul(r222, r223);
+    let r225 = k.const_idx(128i64);
+    let r226 = k.div(r224, r225);
+    let r227 = k.mul(r226, r225);
+    let r228 = k.reshape(r215, r227);
+    let r229 = k.const_idx(1024i64);
+    let r230 = k.const_idx(5120i64);
+    let r231 = k.stack(&[r229, r230]);
+    let r232 = k.reshape(r228, r231);
+    let r233 = k.permute(r232, &[1, 0]);
+    let r234 = k.permute(r233, &[1, 0]);
+    let r235 = k.const_idx(1i64);
+    let r236 = k.const_idx(1024i64);
+    let r237 = k.const_idx(5120i64);
+    let r238 = k.stack(&[r235, r236, r237]);
+    let r239 = k.reshape(r234, r238);
+    let r240 = k.const_idx(1i64);
+    let r241 = k.const_idx(5120i64);
+    let r242 = k.mul(r240, r241);
+    let r243 = k.const_idx(1024i64);
+    let r244 = k.div(r242, r243);
+    let r245 = k.stack(&[r244, r243]);
+    let r246 = k.param_shape(DType::F32, r245);
+    let r247 = k.const_val(0.03125f32);
+    let r248 = k.const_idx(1i64);
+    let r249 = k.const_idx(5120i64);
+    let r250 = k.mul(r248, r249);
+    let r251 = k.const_idx(1024i64);
+    let r252 = k.div(r250, r251);
+    let r253 = k.stack(&[r252, r251]);
+    let r254 = k.expand(r247, r253);
+    let r255 = k.mul(r246, r254);
+    let r256 = k.const_idx(1i64);
+    let r257 = k.const_idx(5120i64);
+    let r258 = k.stack(&[r256, r257]);
+    let r259 = k.reshape(r255, r258);
+    let r260 = k.const_idx(1i64);
+    let r261 = k.const_idx(5120i64);
+    let r262 = k.mul(r260, r261);
+    let r263 = k.const_idx(160i64);
+    let r264 = k.const_idx(32i64);
+    let r265 = k.mul(r263, r264);
+    let r266 = k.div(r262, r265);
+    let r267 = k.stack(&[r266, r263, r264]);
+    let r268 = k.reshape(r259, r267);
+    let r269 = k.const_val(0.0f32);
+    let r270 = k.const_idx(1i64);
+    let r271 = k.const_idx(160i64);
+    let r272 = k.const_idx(32i64);
+    let r273 = k.stack(&[r270, r271, r272]);
+    let r274 = k.expand(r269, r273);
+    let r275 = k.const_val(2.0f32);
+    let r276 = k.const_idx(1i64);
+    let r277 = k.const_idx(160i64);
+    let r278 = k.const_idx(32i64);
+    let r279 = k.stack(&[r276, r277, r278]);
+    let r280 = k.expand(r275, r279);
+    let r281 = k.const_val(0.5f32);
+    let r282 = k.const_idx(1i64);
+    let r283 = k.const_idx(160i64);
+    let r284 = k.const_idx(32i64);
+    let r285 = k.stack(&[r282, r283, r284]);
+    let r286 = k.expand(r281, r285);
+    let r287 = k.const_val(-1.0f32);
+    let r288 = k.const_idx(1i64);
+    let r289 = k.const_idx(160i64);
+    let r290 = k.const_idx(32i64);
+    let r291 = k.stack(&[r288, r289, r290]);
+    let r292 = k.expand(r287, r291);
+    let r293 = k.const_idx(1i64);
+    let r294 = k.const_idx(5120i64);
+    let r295 = k.mul(r293, r294);
+    let r296 = k.const_idx(160i64);
+    let r297 = k.const_idx(32i64);
+    let r298 = k.mul(r296, r297);
+    let r299 = k.div(r295, r298);
+    let r300 = k.stack(&[r299, r296, r293]);
+    let r301 = k.param_shape(DType::F32, r300);
+    let r302 = k.const_idx(1i64);
+    let r303 = k.const_idx(5120i64);
+    let r304 = k.mul(r302, r303);
+    let r305 = k.const_idx(160i64);
+    let r306 = k.const_idx(32i64);
+    let r307 = k.mul(r305, r306);
+    let r308 = k.div(r304, r307);
+    let r309 = k.stack(&[r308, r305, r306]);
+    let r310 = k.expand(r301, r309);
+    let r311 = k.div(r268, r310);
+    let r312 = k.cmpgt(r311, r274);
+    let r313 = k.trunc(r311);
+    let r314 = k.div(r313, r280);
+    let r315 = k.trunc(r314);
+    let r316 = k.equal(r315, r314);
+    let r317 = k.equal(r312, r316);
+    let r318 = k.sub(r311, r286);
+    let r319 = k.neg(r318);
+    let r320 = k.floor(r319);
+    let r321 = k.mul(r320, r292);
+    let r322 = k.add(r311, r286);
+    let r323 = k.floor(r322);
+    let r324 = k.select(r317, r321, r323);
+    let r325 = k.cast(r324, DType::I8);
+    let r326 = k.cast(r325, DType::F32);
+    let r327 = k.mul(r326, r310);
+    let r328 = k.const_idx(1i64);
+    let r329 = k.const_idx(5120i64);
+    let r330 = k.mul(r328, r329);
+    let r331 = k.const_idx(160i64);
+    let r332 = k.const_idx(32i64);
+    let r333 = k.mul(r331, r332);
+    let r334 = k.div(r330, r333);
+    let r335 = k.mul(r334, r331);
+    let r336 = k.mul(r335, r332);
+    let r337 = k.div(r336, r329);
+    let r338 = k.stack(&[r337, r329]);
+    let r339 = k.reshape(r327, r338);
+    let r340 = k.const_idx(1i64);
+    let r341 = k.const_idx(5120i64);
+    let r342 = k.mul(r340, r341);
+    let r343 = k.const_idx(160i64);
+    let r344 = k.const_idx(32i64);
+    let r345 = k.mul(r343, r344);
+    let r346 = k.div(r342, r345);
+    let r347 = k.mul(r346, r343);
+    let r348 = k.mul(r347, r344);
+    let r349 = k.div(r348, r341);
+    let r350 = k.stack(&[r349, r340, r341]);
+    let r351 = k.reshape(r339, r350);
+    let r352 = k.const_idx(1i64);
+    let r353 = k.const_idx(1024i64);
+    let r354 = k.const_idx(5120i64);
+    let r355 = k.stack(&[r352, r353, r354]);
+    let r356 = k.expand(r351, r355);
+    let r357 = k.mul(r356, r239);
+    let r358 = k.reduce_sum(r357, r237);
+    let r359 = k.const_idx(1i64);
+    let r360 = k.const_idx(4i64);
+    let r361 = k.const_idx(256i64);
+    let r362 = k.stack(&[r359, r360, r361]);
+    let r363 = k.reshape(r358, r362);
+    let r364 = k.const_idx(0i64);
+    let r365 = k.variable(DType::I64);
+    let r366 = k.variable(DType::I64);
+    let r367 = k.add(r365, r366);
+    let r368 = k.sub(r367, r365);
+    let r369 = k.narrow(r363, 0, r364, r368);
+    let r370 = k.cast(r369, DType::F16);
+    let r371 = k.const_idx(8192i64);
+    let r372 = k.const_idx(4i64);
+    let r373 = k.const_idx(256i64);
+    let r374 = k.stack(&[r371, r372, r373]);
+    let r375 = k.param_mut_shape(DType::F16, r374);
+    let r376 = k.variable(DType::I64);
+    let r377 = k.variable(DType::I64);
+    let r378 = k.variable(DType::I64);
+    let r379 = k.add(r377, r378);
+    let r380 = k.sub(r379, r377);
+    let r381 = k.narrow(r375, 0, r376, r380);
+    k.store_plain(r381, r370);
+    k.verify();
+
+    let values = k.clone();
+    k.kernel_prologue_passes();
+    let scratch = Tensor::zeros([CACHE, N_KV, HEAD_DIM], DType::F16).to(dev)?.contiguous()?;
+    let all: Vec<&Tensor> = vec![&w, &act, &d_tensor, &pos, &real_t, &pos, &pos, &real_t, &scratch];
+    let (_winner, nanos) = BeamSearch::new().run([k], &all, &[], |_| {}, |_| 0)?;
+    let compiled = values.compile()?;
+    let out = compiled
+        .forward(&[&w, &act, &d_tensor, &pos, &real_t, &pos, &pos, &real_t], vec![[
+            Tensor::from(CACHE),
+            Tensor::from(N_KV),
+            Tensor::from(HEAD_DIM),
+        ]])?
+        .pop()
+        .unwrap();
+    let got: Vec<f32> = out.cast(DType::F32).try_into()?;
+
+    let flop = 2.0 * (N_KV * HEAD_DIM * HIDDEN) as f64;
+    let nanos = nanos as f64;
+    let tflops = flop / nanos / 1e3;
+    println!(
+        "bonsai v_proj_cache_assign [{N_KV}x{HEAD_DIM}]x{HIDDEN}: {:.4} ms, {:.2} TFLOP/s (flop {flop:.0}, {nanos:.0} ns)",
+        nanos * 1e-6,
+        tflops
+    );
+    assert!(tflops >= 15.0, "v_proj_cache_assign must reach at least 15 TFLOP/s, got {tflops:.2} ({nanos:.0} ns)");
+
+    let mut xq = vec![0f32; HIDDEN as usize];
+    for g in 0..GROUPS as usize {
+        let seg = &xv[g * Q8_1_GROUP as usize..(g + 1) * Q8_1_GROUP as usize];
+        let d = dvals[g];
+        for (j, &v) in seg.iter().enumerate() {
+            xq[g * Q8_1_GROUP as usize + j] = (v / d).round() as i8 as f32 * d;
+        }
+    }
+    let wv = pq2_values(&packed, KV_DIM, HIDDEN);
+    let row = (CACHE_POS * KV_DIM) as usize;
+    for r in 0..10 {
+        let mut acc = 0f32;
+        for c in 0..HIDDEN as usize {
+            acc += xq[c] * wv[r * HIDDEN as usize + c];
+        }
+        let want = round16(acc);
+        let g = got[row + r];
+        assert!(
+            (g - want).abs() <= 5e-2 + 1e-2 * want.abs(),
+            "cache_v[{CACHE_POS},{r}]: zyx {g} != {want}"
+        );
     }
     Ok(())
 }

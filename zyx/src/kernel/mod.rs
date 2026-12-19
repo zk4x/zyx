@@ -2990,7 +2990,7 @@ impl Kernel {
     }
 
     /// Get all group indices used in the kernel.
-    pub(crate) fn get_group_indices(&self) -> std::collections::BTreeMap<u32, OpId> {
+    pub fn get_group_indices(&self) -> std::collections::BTreeMap<u32, OpId> {
         let mut indices = std::collections::BTreeMap::new();
         for (op_id, op_node) in self.ops.iter() {
             if let Op::Range { axis, kind: RangeKind::Group(_), .. } = op_node.op {
@@ -3001,7 +3001,7 @@ impl Kernel {
     }
 
     /// Renumber indices to be in order.
-    pub(crate) fn renumber_indices(&mut self) {
+    pub fn renumber_indices(&mut self) {
         let mut group_indices = BTreeMap::default();
         let mut local_indices = BTreeMap::default();
         for (op_id, op_node) in self.ops.iter() {

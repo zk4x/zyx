@@ -270,7 +270,7 @@ impl Kernel {
     }
 
     /// Merges two or more indices together, in list order.
-    pub(crate) fn merge_indices(&mut self, loops: &[OpId]) {
+    pub fn merge_indices(&mut self, loops: &[OpId]) {
         if loops.len() < 2 {
             return;
         }

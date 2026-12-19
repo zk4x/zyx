@@ -282,6 +282,13 @@ impl Kernel {
         self.push_back(Op::Pad { x, axis, lp, len })
     }
 
+    /// Narrow axis `axis` to `len` elements starting at `start`.
+    pub fn narrow(&mut self, x: OpId, axis: UAxis, start: impl IntoOp, len: impl IntoOp) -> OpId {
+        let start = start.into_op(self);
+        let len = len.into_op(self);
+        self.push_back(Op::Narrow { x, axis, start, len })
+    }
+
     /// Flip tensor axes.
     pub fn flip(&mut self, x: OpId, axes: &[UAxis]) -> OpId {
         debug_assert!(!axes.is_empty(), "flip: axes must not be empty");
@@ -338,6 +345,17 @@ impl Kernel {
         self.push_back(Op::Param { dtype, kind: ParamKind::Global, shape: OpId::NULL, id: id + 1, bounds: 0 })
     }
 
+    /// Create a kernel input param with a shape descriptor.
+    pub fn param_shape(&mut self, dtype: DType, shape: OpId) -> OpId {
+        let mut id = 0;
+        for (_, op) in self.iter_unordered() {
+            if let Op::Param { id: pid, .. } = op {
+                id = core::cmp::max(id, *pid);
+            }
+        }
+        self.push_back(Op::Param { dtype, kind: ParamKind::Global, shape, id: id + 1, bounds: 0 })
+    }
+
     /// Create a kernel output param (global memory mutable argument).
     pub fn param_mut(&mut self, dtype: DType) -> OpId {
         let mut id = 0;
@@ -347,6 +365,17 @@ impl Kernel {
             }
         }
         self.push_back(Op::Param { dtype, kind: ParamKind::GlobalMut, shape: OpId::NULL, id: id + 1, bounds: 0 })
+    }
+
+    /// Create a kernel mutable output param with a shape descriptor.
+    pub fn param_mut_shape(&mut self, dtype: DType, shape: OpId) -> OpId {
+        let mut id = 0;
+        for (_, op) in self.iter_unordered() {
+            if let Op::Param { id: pid, .. } = op {
+                id = core::cmp::max(id, *pid);
+            }
+        }
+        self.push_back(Op::Param { dtype, kind: ParamKind::GlobalMut, shape, id: id + 1, bounds: 0 })
     }
 
     /// Create a scalar variable param (its value lives in the backend pools' variable slots).
@@ -574,6 +603,13 @@ impl Kernel {
     pub fn store(&mut self, dst: OpId, x: OpId, index: impl IntoOp) {
         let index = index.into_op(self);
         self.store_op(dst, x, index, &[])
+    }
+
+    /// Whole-view store: `x` is written through `dst` with no explicit
+    /// destination index. The linearizer unfolds `dst` (a shaped view) into
+    /// its base param and index.
+    pub fn store_plain(&mut self, dst: OpId, x: OpId) -> OpId {
+        self.push_back(Op::Store { dst, dst_idx: OpId::NULL, src: x })
     }
 
     /// Store a vector of `size` elements to `dst` at `index`.

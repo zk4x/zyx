@@ -128,7 +128,9 @@ impl Rng {
     /// Generates random number, floats in range 0..1, integers in range `int::MIN..int::MAX`
     pub(super) fn rand<T: Scalar>(&mut self) -> T {
         match T::dtype() {
-            DType::BF16 | DType::F16 | DType::F32 | DType::F64 | DType::F8E4M3 | DType::F8E5M2 => self.next_f32().cast(),
+            DType::BF16 | DType::F16 | DType::F32 | DType::F64 | DType::F8E4M3 | DType::F8E5M2 => {
+                Scalar::cast(self.next_f32())
+            }
             DType::U8 | DType::Bool => self.next_u8().cast(),
             DType::U16 => self.next_u16().cast(),
             DType::U32 => self.next_u32().cast(),
@@ -159,7 +161,7 @@ impl Rng {
                     (start, end) = (end, start);
                 }
                 let x = self.next_f64();
-                x.mul_add(end - start, start).cast()
+                Scalar::cast(x.mul_add(end - start, start))
             }
 
             DType::U8 | DType::U16 | DType::U32 | DType::U64 => {

@@ -810,13 +810,13 @@ impl Graph {
                                         // remapped like the movement refs (the shape
                                         // stack ops precede the param in head
                                         // order, so the mapping always exists).
-                                        // Raw id 0 is reserved for unidentified
-                                        // params: graph cons_ids shift by one so a
-                                        // real first class (cons_id 0) stays
-                                        // identifiable.
+                                        // Occupied ids already identify the source
+                                        // variable (graph cons_id + 1), so preserve
+                                        // them: shifting again would collide with
+                                        // another variable's id in the merged kernel.
                                         let shape = if shape.is_null() { shape } else { op_map[&shape] };
                                         let id =
-                                            self.jit_kernels[kid].kernel.push_back(Op::Param { dtype, kind, shape, id: id + 1, bounds });
+                                            self.jit_kernels[kid].kernel.push_back(Op::Param { dtype, kind, shape, id, bounds });
                                         // Assign turns dst's base from a load into a
                                         // PURE STORE: it must NOT register in loads —
                                         // its buffer slot comes via `stores` instead.

@@ -13,6 +13,26 @@
 # - Deciding whether to ask: "should I ask?", "the user hates it", any
 # weighing of a question's cost. Ask immediately, with no preamble.
 
+## HARD RULE: NO EDITS ON A QUESTION TURN
+- If the user's latest message is a question, complaint, reproach, or
+  puzzle — including a trailing `?`, `which ...?`, `why ...?`, `so?`,
+  "Since when ...?", "I told you ...", "you didn't ..." — the turn is a
+  QUESTION TURN. Make ZERO file mutations of any kind, including tests,
+  temporary instrumentation, comments, `eprintln`, or AGENTS.md itself.
+  Reads, builds, and runs are allowed to answer; reply and stop.
+- An earlier order in the conversation does NOT carry through a question
+  turn. It is parked until the user restates an explicit verb (`fix`,
+  `remove`, `rewrite`, `add`, `proceed`, ...) in a later message that
+  contains NO question/complaint.
+- If any edit was made in a question turn (or after a rhetorical question
+  in the same turn), stop, revert it with `git restore`/the edit tool
+  before answering, and report the revert.
+- Do not decide that a question "really wanted work" or that an answer is
+  "obvious"; that weighing is itself forbidden. In doubt, the turn is a
+  question: no edits.
+- Editing in response to a question is a failed turn even if the edit is
+  correct or the user later complains that the work is unfinished.
+
 ## Immediate execution
 - When told to show, run or inspect something, take the direct path in
   the same turn: build the case as a kernel test under `zyx/tests`, build

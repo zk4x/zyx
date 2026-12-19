@@ -4368,6 +4368,10 @@ impl Runtime {
         // winner is re-compiled and bound to this device.
         let tuned_hash = kernel.get_hash();
         if let Some((winner, timing)) = load_tuned_kernel(tuned_hash, device_id, kernel.dev_info.as_deref()) {
+            if crate::debug_mask().dev() {
+                let (flop, read, write) = winner.flop_mem_rw();
+                println!("{}", crate::get_perf(flop, read, write, timing));
+            }
             let program_id = device_id.compile(&winner, crate::debug_mask().asm())?;
             self.programs.insert(kernel_id, program_id);
             self.timings.insert(ProgramId { dev: device_id, program_id }, timing);
@@ -4394,27 +4398,9 @@ impl Runtime {
                 "caller argument + store length count must match kernel param count"
             );
         }
+        #[cfg(feature = "viz")]
         let dev_info = device_id.info()?;
-        kernel.linearize();
-        kernel.common_subexpression_elimination();
-        kernel.dead_code_elimination();
-        kernel.instruction_schedule();
-        {
-            let global_indices = kernel.get_group_indices();
-            let max_global_dims = dev_info.max_global_work_dims.len();
-            if global_indices.len() > max_global_dims {
-                let n = global_indices.len() + 1 - max_global_dims;
-                let indices: Vec<OpId> = global_indices.values().copied().take(n).collect();
-                kernel.merge_indices(&indices);
-            }
-            kernel.renumber_indices();
-            kernel.verify();
-        }
-        kernel.delete_useless_loops();
-        kernel.renumber_indices();
-        for _ in 0..3 {
-            kernel.default_epilogue();
-        }
+        kernel.kernel_prologue_passes();
 
         // Timed launches run against scratch store targets. A store arg is a
         // timing target: writing the caller's destination once per measured

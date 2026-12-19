@@ -515,7 +515,7 @@ impl LinearBlock {
         let history = &self.conv_state * &keep;
         let state = &self.state * &keep;
 
-        let qkv = linear(prism, &h, &self.qkv)?;
+        let qkv = linear(prism, &h, &self.qkv)?.contiguous()?;
         let z = linear(prism, &h, &self.gate)?;
         let beta = linear_input(&h, &self.beta)?;
         let alpha = linear_input(&h, &self.alpha)?;
@@ -612,8 +612,8 @@ fn quantize_q8_1(x: &Tensor, k: i64) -> Result<(Tensor, Tensor), ZyxError> {
 fn linear(prism: &Prism, x: &Tensor, w: &QWeight) -> Result<Tensor, ZyxError> {
     let x = if w.folded { prism.forward(x, w.cols)? } else { x.clone() };
     let (code, d) = quantize_q8_1(&x, w.cols)?;
-    let x = (code.cast(DType::F16) * d.cast(DType::F16)).reshape([-1i64, w.cols])?;
-    x.dot_dtype_output(w.dequantize(DType::F16)?.t(), DType::F32, DType::F32)
+    let x = (code * d).reshape([-1i64, w.cols])?;
+    x.dot_dtype_output(w.dequantize(DType::F32)?.t(), DType::F32, DType::F32)
 }
 
 /// A dense BF16/F32 projection (the small `ssm_beta`/`ssm_alpha` weights):

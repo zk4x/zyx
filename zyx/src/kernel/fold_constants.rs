@@ -525,7 +525,7 @@ impl Kernel {
     /// iterate exactly once, so they become `Const(0)` (a length-1 loop
     /// also drops its paired `EndLoop`); loops whose bodies never escape
     /// (no store to an outside buffer) are removed entirely.
-    pub(crate) fn delete_useless_loops(&mut self) {
+    pub fn delete_useless_loops(&mut self) {
         #[cfg(feature = "time")]
         let _timer = crate::Timer::new("delete_empty_loops");
 

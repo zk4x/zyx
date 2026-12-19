@@ -90,8 +90,8 @@ fn gemms(sizes: &[i64]) -> Result<(), ZyxError> {
             // realized.
             let tape = Tape::new([&x, &w])?;
             let (code, d) = quantize_q8_1(&x, k)?;
-            let x = (code.cast(DType::F16) * d.cast(DType::F16)).reshape([-1i64, k])?;
-            let w = w.dequantize(QDType::PQ2_0, DType::F16)?.reshape([n, k])?;
+            let x = (code * d).reshape([-1i64, k])?;
+            let w = w.dequantize(QDType::PQ2_0, DType::F32)?.reshape([n, k])?;
             let out = x.dot_dtype_output(w.t(), DType::F32, DType::F32)?;
             tape.realize([&out])?;
             eprintln!("[mark] {name}: ran");
@@ -108,9 +108,9 @@ fn lm_head() -> Result<(), ZyxError> {
     println!("qwen matmul lm_head [1x{HIDDEN}]x[{HIDDEN}x{VOCAB}]");
     let tape = Tape::new([&x, &w])?;
     let (code, d) = quantize_q8_1(&x, HIDDEN)?;
-    let x = (code.cast(DType::F16) * d.cast(DType::F16)).reshape([-1i64, HIDDEN])?;
+    let x = (code * d).reshape([-1i64, HIDDEN])?;
     let w = w
-        .dequantize(QDType::PQ2_0, DType::F16)?
+        .dequantize(QDType::PQ2_0, DType::F32)?
         .reshape([VOCAB, HIDDEN])?;
     let out = x.dot_dtype_output(w.t(), DType::F32, DType::F32)?;
     tape.realize([&out])?;
