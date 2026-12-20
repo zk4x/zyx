@@ -1416,8 +1416,10 @@ impl Optimization for Tensorize {
         // device epilogue to devectorize in this kernel).
         let c_slots = v.c.slots.len();
         let acc = kernel.zeros(v.c_dtype, c_slots as i32);
-        // Staged form needs both K views contiguous for a vector fill.
-        let staged = staged && r.a_k == 1 && r.b_k == 1;
+        // Staged form needs each operand's view addressable by a vector fill:
+        // either K-contiguous (row-major) or output-row-contiguous (the
+        // transposed view, read back with `ldmatrix.trans`).
+        let staged = staged && (r.a_k == 1 || r.a_m == 1) && (r.b_k == 1 || r.b_n == 1);
         // Staged form: one cooperative shared tile per operand, refilled at
         // every K step. The tile is k-block-major (`((k/8)*(rows/8) + (m/8))*64
         // + (m%8)*8 + (k%8)`), so it packs to `rows * k` halves with no padding
@@ -1468,6 +1470,7 @@ impl Optimization for Tensorize {
                     OpId::NULL,
                     OpId::NULL,
                     plan.swizzle,
+                    r.a_k != 1,
                 );
                 let b = coop_ldmatrix(
                     k,
@@ -1482,6 +1485,7 @@ impl Optimization for Tensorize {
                     OpId::NULL,
                     OpId::NULL,
                     plan.swizzle,
+                    r.b_k != 1,
                 );
                 (a, b)
             } else {
@@ -1735,10 +1739,11 @@ fn insert_local_f16_storage(kernel: &mut Kernel, len: Dim) -> OpId {
 }
 
 /// Cooperatively fill a `rows x chunk` f16 tile with the global view `(src,
-/// base, sr, sc)`: every lane copies one `half2` of a row, so a warp moves a
-/// whole row (or several) per step with vectorized, coalesced accesses.
-/// `stride` is the padded row length in halves. Requires the K view to be
-/// contiguous (`sc == 1`).
+/// base, sr, sc)`: every lane copies one vector of the tile's contiguous axis,
+/// so a warp moves a whole row (or several) per step with vectorized, coalesced
+/// accesses. A K-contiguous view (`sc == 1`) fills with vectors along K; a
+/// column-major view (`sr == 1`, `sc != 1`) fills with vectors along the output
+/// rows and transposes the tile's inner order so `ldmatrix.trans` can read it.
 #[allow(clippy::too_many_arguments)]
 fn coop_fill_load(
     kernel: &mut Kernel,
@@ -1793,15 +1798,29 @@ fn coop_fill_load_with(
     threads: Dim,
     swizzle: bool,
 ) -> (OpId, OpId) {
+    // The view's contiguous axis: K for a K-contiguous (row-major) operand,
+    // the output rows for a column-major one. The fill vectors along whichever
+    // axis is unit-stride and lays the shared tile out in that axis' order.
+    let trans = sc != 1;
+    if trans {
+        debug_assert_eq!(sr, 1, "cooperative fill: transposed view must have unit output stride");
+    } else {
+        debug_assert_eq!(sc, 1, "cooperative fill: the K view must be contiguous");
+    }
+    let (outer_extent, inner_extent, outer_stride) = if trans {
+        (chunk, rows, sc)
+    } else {
+        (rows, chunk, sr)
+    };
     // The widest vector access this tile can use: 16 bytes (`half8`) where
-    // the row and the thread count divide into it, then 8 bytes (`half4`),
-    // then one `half2`. This is the width the reference's cooperative fill
-    // issues (`LDG.E.128`).
+    // the contiguous extent and the thread count divide into it, then 8 bytes
+    // (`half4`), then one `half2`. This is the width the reference's
+    // cooperative fill issues (`LDG.E.128`).
     let vec: Dim = [8, 4, 2]
         .into_iter()
-        .filter(|v| chunk % Dim::from(*v) == 0)
+        .filter(|v| inner_extent % Dim::from(*v) == 0)
         .map(Dim::from)
-        .find(|v| rows * (chunk / *v) % threads == 0)
+        .find(|v| outer_extent * (inner_extent / *v) % threads == 0)
         .unwrap_or(2);
     let put = |kernel: &mut Kernel, op: Op| -> OpId {
         if before.is_null() {
@@ -1810,10 +1829,12 @@ fn coop_fill_load_with(
             kernel.insert_before(before, op)
         }
     };
-    debug_assert_eq!(sc, 1, "cooperative fill: the K view must be contiguous");
-    debug_assert_eq!(chunk % vec, 0, "cooperative fill: K chunk not a whole number of vectors");
-    let per_row = chunk / vec;
-    debug_assert_eq!(rows * per_row % threads, 0, "cooperative fill: vector count not divisible by the threads");
+    debug_assert_eq!(inner_extent % vec, 0, "cooperative fill: inner extent not a whole number of vectors");
+    let per_row = inner_extent / vec;
+    debug_assert!(
+        outer_extent * per_row % threads == 0,
+        "cooperative fill: vector count not divisible by the threads"
+    );
     // One vector access per step, with the steps emitted rather than laned:
     // a step *lane* makes the value a two-dimensional `[steps x vec]`, which
     // no backend renders as one vector access, and `devectorize` then unfolds
@@ -1821,7 +1842,7 @@ fn coop_fill_load_with(
     // the tile as a lane: `devectorize` keeps the innermost lane (the vector
     // width, which the backend renders as one access) and duplicates the step
     // lane, so the fill is written once here instead of once per step.
-    let iters = rows * per_row / threads;
+    let iters = outer_extent * per_row / threads;
     // The vector width is the innermost lane (axis 1: the access's own
     // elements), the step is the outer one (axis 0: copies of the access).
     let vector = put(kernel, Op::Unroll { axis: 1, len: u16::try_from(vec).expect("fill vector width") });
@@ -1834,8 +1855,8 @@ fn coop_fill_load_with(
     } else {
         put(kernel, Op::Const(Constant::idx(0i64)))
     };
-    // The thread's own row and column from its linear id: a shift and a mask
-    // when the vectors per row is a power of two — the reference's
+    // The thread's own outer row and inner vector from its linear id: a shift
+    // and a mask when the vectors per row is a power of two — the reference's
     // `LOP3 tid&7` / `SHF <<3` — and never a signed division, which lowers to a
     // call sequence. The id is never negative, so the bitwise forms are exact.
     let pr_n = u32::try_from(per_row).expect("cooperative fill: vectors per row");
@@ -1850,38 +1871,47 @@ fn coop_fill_load_with(
         let col = put(kernel, Op::Binary { x: lane, y: prc, bop: BOp::Mod });
         (row, col)
     };
-    // The row is the thread's own row plus the step it walks: two terms, so the
-    // step's share stays a constant and folds into the access' immediate —
-    // `(step + tid_row) * stride` puts the multiply on a sum, and every step
+    // The outer row is the thread's own row plus the step it walks: two terms,
+    // so the step's share stays a constant and folds into the access' immediate
+    // — `(step + tid_row) * stride` puts the multiply on a sum, and every step
     // then needs a register of its own instead of `[Rbase+imm]`. (`step` is
     // already the row offset: the lane times the rows one step covers.)
     let rrow = step;
-    let rterm_v = if sr == 1 {
+    let rterm_v = if outer_stride == 1 {
         tid_row
     } else {
-        let c = put(kernel, Op::Const(Constant::idx(sr)));
+        let c = put(kernel, Op::Const(Constant::idx(outer_stride)));
         put(kernel, Op::Binary { x: tid_row, y: c, bop: BOp::Mul })
     };
     let cterm = put(kernel, Op::Binary { x: tid_col, y: vc, bop: BOp::Mul });
-    let rterm_s = if sr == 1 {
+    let rterm_s = if outer_stride == 1 {
         rrow
     } else {
-        let c = put(kernel, Op::Const(Constant::idx(sr)));
+        let c = put(kernel, Op::Const(Constant::idx(outer_stride)));
         put(kernel, Op::Binary { x: rrow, y: c, bop: BOp::Mul })
     };
     // The element's two coordinates, handed to the chain instead of the linear
     // index it would have to divide them back out of: the row/column is the
     // thread's row plus its step, the contraction element the vector's start —
     // plus the chunk's K origin, which the tile-local column does not carry.
-    let row = put(kernel, Op::Binary { x: tid_row, y: rrow, bop: BOp::Add });
-    let mut coord_k = put(kernel, Op::Binary { x: cterm, y: vector, bop: BOp::Add });
-    let mut row = row;
+    // A transposed view swaps which coordinate is the outer row.
+    let outer = put(kernel, Op::Binary { x: tid_row, y: rrow, bop: BOp::Add });
+    let inner = put(kernel, Op::Binary { x: cterm, y: vector, bop: BOp::Add });
+    let (mut row, mut coord_k) = if trans { (inner, outer) } else { (outer, inner) };
     if let Some(chain) = chain {
-        let ke = put(kernel, Op::Const(Constant::idx(chain.k_extent)));
-        let koff = put(kernel, Op::Binary { x: base, y: ke, bop: BOp::Mod });
-        let roff = put(kernel, Op::Binary { x: base, y: ke, bop: BOp::Div });
-        coord_k = put(kernel, Op::Binary { x: coord_k, y: koff, bop: BOp::Add });
-        row = put(kernel, Op::Binary { x: row, y: roff, bop: BOp::Add });
+        if trans {
+            let ke = put(kernel, Op::Const(Constant::idx(sc)));
+            let roff = put(kernel, Op::Binary { x: base, y: ke, bop: BOp::Mod });
+            let koff = put(kernel, Op::Binary { x: base, y: ke, bop: BOp::Div });
+            row = put(kernel, Op::Binary { x: row, y: roff, bop: BOp::Add });
+            coord_k = put(kernel, Op::Binary { x: coord_k, y: koff, bop: BOp::Add });
+        } else {
+            let ke = put(kernel, Op::Const(Constant::idx(chain.k_extent)));
+            let koff = put(kernel, Op::Binary { x: base, y: ke, bop: BOp::Mod });
+            let roff = put(kernel, Op::Binary { x: base, y: ke, bop: BOp::Div });
+            coord_k = put(kernel, Op::Binary { x: coord_k, y: koff, bop: BOp::Add });
+            row = put(kernel, Op::Binary { x: row, y: roff, bop: BOp::Add });
+        }
     }
     let value = match chain {
         Some(chain) => chain.clone_at_coords(kernel, before, row, coord_k),
@@ -1894,39 +1924,46 @@ fn coop_fill_load_with(
         }
     };
     // The shared slot is the k-block-major tile layout —
-    // `((k/8)*(rows/8) + (m/8))*64 + (m%8)*8 + (k%8)` — so a vector is one
-    // eight-half row of a k-block and its lanes are contiguous. Every other
-    // term is a shift or a mask, and the tile packs to `rows * chunk` halves
-    // with no padding: the reference's 16 KB per operand, and the 32 KB that
-    // keeps two blocks resident per SM.
+    // `((k/8)*(rows/8) + (o/8))*64 + ((o%8) ^ (cblk%8))*8 + (c%8)` — where `o`
+    // is the output row and `c` the contiguous axis (K for a row-major view,
+    // the output row for a transposed one), so a vector is one eight-half row
+    // of a block and its lanes are contiguous. Every other term is a shift or
+    // a mask, and the tile packs to `rows * chunk` halves with no padding: the
+    // reference's 16 KB per operand, and the 32 KB that keeps two blocks
+    // resident per SM.
     let three = put(kernel, Op::Const(Constant::idx(LDMATRIX_LOG2)));
     let seven = put(kernel, Op::Const(Constant::idx(LDMATRIX_EDGE - 1)));
-    let mblk = put(kernel, Op::Binary { x: row, y: three, bop: BOp::BitShiftRight });
-    let kblk = put(kernel, Op::Binary { x: cterm, y: three, bop: BOp::BitShiftRight });
+    let outer_blk = put(kernel, Op::Binary { x: outer, y: three, bop: BOp::BitShiftRight });
+    let inner_blk = put(kernel, Op::Binary { x: cterm, y: three, bop: BOp::BitShiftRight });
     // Row swizzle: the eight lanes of a store share a row of their 128-byte
-    // block and differ only in their k-block, so with a linear index every one
-    // of them lands on banks 0-3 (measured: 8-way conflict on each of the 16
-    // fill stores, `mio_throttle` the top stall). XORing the row field with the
-    // unit's k-block spreads them over the banks, and `coop_ldmatrix` mirrors it
-    // with the k-block of the unit it reads. The plain layout is the same pack
+    // block and differ only in their inner block, so with a linear index every
+    // one of them lands on banks 0-3 (measured: 8-way conflict on each of the
+    // 16 fill stores, `mio_throttle` the top stall). XORing the row field with
+    // the inner block spreads them over the banks, and `coop_ldmatrix` mirrors
+    // it with the block of the unit it reads. The plain layout is the same pack
     // without the XOR: the two are the staged layout's axis, and every read of
     // the tile takes the flag of the fill that wrote it.
-    let mrow = put(kernel, Op::Binary { x: row, y: seven, bop: BOp::BitAnd });
+    let mrow = put(kernel, Op::Binary { x: outer, y: seven, bop: BOp::BitAnd });
     let mrow = if swizzle {
-        let swz = put(kernel, Op::Binary { x: kblk, y: seven, bop: BOp::BitAnd });
+        let swz = put(kernel, Op::Binary { x: inner_blk, y: seven, bop: BOp::BitAnd });
         put(kernel, Op::Binary { x: mrow, y: swz, bop: BOp::BitXor })
     } else {
         mrow
     };
     let mrow = put(kernel, Op::Binary { x: mrow, y: three, bop: BOp::BitShiftLeft });
-    // The column's offset inside its eight-half block: the slot is
-    // `... + (k%8)`, and `vector` only covers the vector's own lanes. Without
+    // The inner axis' offset inside its eight-half block: the slot is
+    // `... + (c%8)`, and `vector` only covers the vector's own lanes. Without
     // this term every thread of a row writes the same eight halves, so a tile
     // holds one vector per row instead of the whole window.
     let kin = put(kernel, Op::Binary { x: cterm, y: seven, bop: BOp::BitAnd });
     let rblk = put(kernel, Op::Const(Constant::idx(rows / LDMATRIX_EDGE)));
-    let kblk = put(kernel, Op::Binary { x: kblk, y: rblk, bop: BOp::Mul });
-    let blk = put(kernel, Op::Binary { x: kblk, y: mblk, bop: BOp::Add });
+    let blk = if trans {
+        let kblk = put(kernel, Op::Binary { x: outer_blk, y: rblk, bop: BOp::Mul });
+        put(kernel, Op::Binary { x: kblk, y: inner_blk, bop: BOp::Add })
+    } else {
+        let kblk = put(kernel, Op::Binary { x: inner_blk, y: rblk, bop: BOp::Mul });
+        put(kernel, Op::Binary { x: kblk, y: outer_blk, bop: BOp::Add })
+    };
     let pack = put(kernel, Op::Const(Constant::idx(LDMATRIX_BLOCK)));
     let slot = put(kernel, Op::Binary { x: blk, y: pack, bop: BOp::Mul });
     let slot = put(kernel, Op::Binary { x: slot, y: mrow, bop: BOp::Add });
@@ -2277,6 +2314,7 @@ fn coop_ldmatrix(
     slot_base: OpId,
     lane_base: OpId,
     swizzle: bool,
+    trans: bool,
 ) -> OpId {
     let put = |kernel: &mut Kernel, op: Op| -> OpId {
         if before.is_null() {
@@ -2331,18 +2369,32 @@ fn coop_ldmatrix(
     let addr = if swizzle {
         let one = put(kernel, Op::Const(Constant::idx(1i64)));
         let eight = put(kernel, Op::Const(Constant::idx(LDMATRIX_EDGE)));
-        let kbh = put(kernel, Op::Const(Constant::idx(tile_rows / LDMATRIX_EDGE * LDMATRIX_BLOCK)));
-        let key = put(kernel, Op::Binary { x: addr, y: kbh, bop: BOp::Div });
-        // The key must be the k-block *inside the operand's tile*, the way the
-        // fill writes it: the absolute address also carries the tile's base, so
-        // the key is folded to the same width as the store's. The fill XORs the
-        // low *three* bits of the k-block into the row field (bits 3..5 of the
-        // element index); a tile with more than eight k-blocks therefore has to
-        // fold the read key the same way, or the XOR reaches bit 6 and names the
-        // wrong k-block.
-        let nkb = put(kernel, Op::Const(Constant::idx(kblocks.clamp(1, LDMATRIX_EDGE))));
-        let kmask = put(kernel, Op::Binary { x: nkb, y: one, bop: BOp::Sub });
-        let key = put(kernel, Op::Binary { x: key, y: kmask, bop: BOp::BitAnd });
+        let key = if trans {
+            // A transposed tile lays each 8x8 block out with K as the row
+            // field and the output rows as the contiguous column field, so
+            // the fill's swizzle key is the output-row block (`inner_blk`).
+            // The block index in the tile is `K_blk * N_blocks + N_blk`, so
+            // the key is that index modulo the tile's output-row blocks.
+            let pack = put(kernel, Op::Const(Constant::idx(LDMATRIX_BLOCK)));
+            let blk = put(kernel, Op::Binary { x: addr, y: pack, bop: BOp::Div });
+            let nblocks = put(kernel, Op::Const(Constant::idx(tile_rows / LDMATRIX_EDGE)));
+            let key = put(kernel, Op::Binary { x: blk, y: nblocks, bop: BOp::Mod });
+            let seven = put(kernel, Op::Const(Constant::idx(LDMATRIX_EDGE - 1)));
+            put(kernel, Op::Binary { x: key, y: seven, bop: BOp::BitAnd })
+        } else {
+            let kbh = put(kernel, Op::Const(Constant::idx(tile_rows / LDMATRIX_EDGE * LDMATRIX_BLOCK)));
+            let key = put(kernel, Op::Binary { x: addr, y: kbh, bop: BOp::Div });
+            // The key must be the k-block *inside the operand's tile*, the way the
+            // fill writes it: the absolute address also carries the tile's base, so
+            // the key is folded to the same width as the store's. The fill XORs the
+            // low *three* bits of the k-block into the row field (bits 3..5 of the
+            // element index); a tile with more than eight k-blocks therefore has to
+            // fold the read key the same way, or the XOR reaches bit 6 and names the
+            // wrong k-block.
+            let nkb = put(kernel, Op::Const(Constant::idx(kblocks.clamp(1, LDMATRIX_EDGE))));
+            let kmask = put(kernel, Op::Binary { x: nkb, y: one, bop: BOp::Sub });
+            put(kernel, Op::Binary { x: key, y: kmask, bop: BOp::BitAnd })
+        };
         let swz = put(kernel, Op::Binary { x: key, y: eight, bop: BOp::Mul });
         put(kernel, Op::Binary { x: addr, y: swz, bop: BOp::BitXor })
     } else {
@@ -2353,7 +2405,7 @@ fn coop_ldmatrix(
         Op::PTX(Box::new(PTXOp::VLdMatrix {
             dims: LdMatrixDims::m8n8,
             num: LdMatrixNum::from_words(frags),
-            trans: LdMatrixTrans::off,
+            trans: if trans { LdMatrixTrans::trans } else { LdMatrixTrans::off },
             dtype: LdMatrixType::b16,
             src: tile,
             addr,
@@ -2432,7 +2484,7 @@ fn tile_fit(
     info: &DeviceInfo,
     k_divides: impl Fn(u16) -> bool,
 ) -> Option<TileFit> {
-    let TileShape { mt, nt, kt, fm, fn_, fk, a_k, b_k, slots } = *shape;
+    let TileShape { mt, nt, kt, fm, fn_, fk, a_k: _, b_k: _, slots } = *shape;
     let warp = u32::from(info.warp_size);
     let chunk = kt * fk;
     // The block-wide form stages a window of two K steps (one `ldmatrix` per
@@ -2448,7 +2500,11 @@ fn tile_fit(
     let (wm, wn, wk) = layout;
     let cols = nt * fn_;
     let rows = if fn_ > fm { fn_ } else { fm };
-    let staged_form = staged && a_k == 1 && b_k == 1;
+    // The caller has already checked that each operand's view is fillable:
+    // either K-contiguous (`a_k`/`b_k` == 1) or transposed with a unit output
+    // stride (the fill and `ldmatrix.trans` handle both). So the requested
+    // staging level is the form's staging level.
+    let staged_form = staged;
     // The staged form holds one warp-private tile plus, for a K split, the
     // combine buffer `[output column][warp * rows + row]`, which needs the
     // block's output rows (`nt * fn_`) to be whole warp-wide stores.
@@ -3286,6 +3342,10 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
         // block barrier, then `ldmatrix` from each warp's own band of it and
         // the instructions. Every element is loaded from global once per
         // block and reused by every warp that needs it.
+        let a_trans = t.a_k != 1;
+        let b_trans = t.b_k != 1;
+        assert!(t.a_k == 1 || t.a_m == 1, "staged A needs a unit K or M stride");
+        assert!(t.b_k == 1 || t.b_n == 1, "staged B needs a unit K or N stride");
         let mt = mt_w as usize;
         let nt = nt_w as usize;
         let kt = t.kt as usize;
@@ -3404,6 +3464,7 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
                             sb,
                             OpId::NULL,
                             swizzle,
+                            a_trans,
                         );
                         a_frags[tm][tk] = slice(kernel, t.update, value, false, a_words);
                         a_frags[tm][tk + 1] = slice(kernel, t.update, value, true, a_words);
@@ -3422,6 +3483,7 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
                             sb,
                             OpId::NULL,
                             swizzle,
+                            a_trans,
                         );
                         tk += 1;
                     }
@@ -3492,6 +3554,7 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
                             sb,
                             OpId::NULL,
                             swizzle,
+                            b_trans,
                         );
                         for (step, frag) in [
                             (tk, slice(kernel, t.update, value, false, b_words)),
@@ -3526,6 +3589,7 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
                             sb,
                             OpId::NULL,
                             swizzle,
+                            b_trans,
                         );
                         for tm in 0..mt {
                             acc[tm] = kernel.insert_before(
@@ -3656,11 +3720,12 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
             let off_idx = kernel.insert_const_idx_before(t.update, 0i64);
             // The wrap span of the K offset: the whole contraction in the
             // operand's K stride. The loop length is an expression, so the
-            // span is one too.
+            // span is one too. The map strides are already element-space per
+            // chunk, so there is no extra `a_k`/`b_k` factor.
             let (a_span, b_span) = {
-                let sa = kernel.insert_const_idx_before(t.update, a_step * t.a_k);
+                let sa = kernel.insert_const_idx_before(t.update, a_step);
                 let a_span = kernel.insert_before(t.update, Op::Binary { x: loop_len_id, y: sa, bop: BOp::Mul });
-                let sb = kernel.insert_const_idx_before(t.update, b_step * t.b_k);
+                let sb = kernel.insert_const_idx_before(t.update, b_step);
                 let b_span = kernel.insert_before(t.update, Op::Binary { x: loop_len_id, y: sb, bop: BOp::Mul });
                 (a_span, b_span)
             };
@@ -3668,18 +3733,15 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
             let b_inc = win_k * t.b_k;
             // A's fill of the iteration reads the element one chunk past the
             // one the instructions consume: `loop * a_step + win_k`, in A's K
-            // stride.
+            // stride. The map strides are element-space per chunk, so only the
+            // `win_k` constant needs the `a_k` factor, never the loop term.
             let mut a_init = {
                 let st = kernel.insert_const_idx_before(t.update, a_step);
                 kernel.insert_before(t.update, Op::Binary { x: t.loop_id, y: st, bop: BOp::Mul })
             };
             {
-                let w = kernel.insert_const_idx_before(t.update, win_k);
+                let w = kernel.insert_const_idx_before(t.update, win_k * t.a_k);
                 a_init = kernel.insert_before(t.update, Op::Binary { x: a_init, y: w, bop: BOp::Add });
-            }
-            if t.a_k != 1 {
-                let s = kernel.insert_const_idx_before(t.update, t.a_k);
-                a_init = kernel.insert_before(t.update, Op::Binary { x: a_init, y: s, bop: BOp::Mul });
             }
             kernel.insert_before(t.update, Op::Store { dst: a_off_st, dst_idx: off_idx, src: a_init });
             // The same for B, in B's K stride.
@@ -3688,12 +3750,8 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
                 kernel.insert_before(t.update, Op::Binary { x: t.loop_id, y: st, bop: BOp::Mul })
             };
             {
-                let w = kernel.insert_const_idx_before(t.update, win_k);
+                let w = kernel.insert_const_idx_before(t.update, win_k * t.b_k);
                 b_init = kernel.insert_before(t.update, Op::Binary { x: b_init, y: w, bop: BOp::Add });
-            }
-            if t.b_k != 1 {
-                let s = kernel.insert_const_idx_before(t.update, t.b_k);
-                b_init = kernel.insert_before(t.update, Op::Binary { x: b_init, y: s, bop: BOp::Mul });
             }
             kernel.insert_before(t.update, Op::Store { dst: b_off_st, dst_idx: off_idx, src: b_init });
             // The warp's staged fragments: one section per `ldmatrix` lane
@@ -3824,38 +3882,41 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
                 let nlanes = 2 * npairs;
                 let ab_st =
                     insert_scoped_storage(kernel, DType::U32, MemScope::Register, Dim::from((nlanes * mt * wwidth) as i64));
-                let obl =
-                    kernel.insert_before(end, Op::Unroll { axis: 3, len: u16::try_from(nlanes).expect("operand-pair lane") });
                 let tlane = kernel.insert_before(end, Op::Unroll { axis: 0, len: u16::try_from(mt).expect("tile count") });
                 // The lane's slot: its pair section, its tile, and the warp's own
-                // band (A's rows for A's lanes, B's for B's). A section is the
-                // K steps its pair covers — two per `ldmatrix`, or the window's
-                // single step when it has no pair to share.
+                // band. A section is the K steps its pair covers — two per
+                // `ldmatrix`, or the window's single step when it has no pair to
+                // share.
                 let pair_k = i64::try_from(steps_here).expect("K steps per pair") * fk;
                 let ps = kernel.insert_const_idx_before(end, pair_k * a_rows);
-                let mut sb = kernel.insert_before(end, Op::Binary { x: obl, y: ps, bop: BOp::Mul });
                 let ts = kernel.insert_const_idx_before(end, fm * eight);
                 let toff = kernel.insert_before(end, Op::Binary { x: tlane, y: ts, bop: BOp::Mul });
-                sb = kernel.insert_before(end, Op::Binary { x: sb, y: toff, bop: BOp::Add });
-                if !warp_off_m.is_null() || !warp_off_n.is_null() {
-                    let wa = if warp_off_m.is_null() {
-                        kernel.insert_const_idx_before(end, 0i64)
-                    } else {
-                        let s = kernel.insert_const_idx_before(end, eight);
-                        kernel.insert_before(end, Op::Binary { x: warp_off_m, y: s, bop: BOp::Mul })
-                    };
-                    let wb = if warp_off_n.is_null() {
-                        kernel.insert_const_idx_before(end, 0i64)
-                    } else {
-                        let s = kernel.insert_const_idx_before(end, eight);
-                        kernel.insert_before(end, Op::Binary { x: warp_off_n, y: s, bop: BOp::Mul })
-                    };
-                    let half = kernel.insert_const_idx_before(end, Dim::from(npairs as i64));
-                    let is_b = kernel.insert_before(end, Op::Binary { x: obl, y: half, bop: BOp::Cmpge });
-                    let w = kernel.insert_before(end, Op::Select { cond: is_b, if_true: wb, if_false: wa });
-                    sb = kernel.insert_before(end, Op::Binary { x: sb, y: w, bop: BOp::Add });
-                }
+                let a_band_w = if warp_off_m.is_null() {
+                    kernel.insert_const_idx_before(end, 0i64)
+                } else {
+                    let s = kernel.insert_const_idx_before(end, eight);
+                    kernel.insert_before(end, Op::Binary { x: warp_off_m, y: s, bop: BOp::Mul })
+                };
+                let b_band_w = if warp_off_n.is_null() {
+                    kernel.insert_const_idx_before(end, 0i64)
+                } else {
+                    let s = kernel.insert_const_idx_before(end, eight);
+                    kernel.insert_before(end, Op::Binary { x: warp_off_n, y: s, bop: BOp::Mul })
+                };
+                // `[lane][tile][half]`: one contiguous run per tile, so one
+                // store per lane writes the whole `ldmatrix` result.
+                let sect = kernel.insert_const_idx_before(end, Dim::from((mt * wwidth) as i64));
+                let ws = kernel.insert_const_idx_before(end, Dim::from(wwidth as i64));
+                let tb = kernel.insert_before(end, Op::Binary { x: tlane, y: ws, bop: BOp::Mul });
+                let wl =
+                    kernel.insert_before(end, Op::Unroll { axis: 1, len: u16::try_from(wwidth).expect("fragment width") });
                 {
+                    // A: the K pairs are its outer lane, the tile grid its
+                    // inner one, and its own shared section starts at zero.
+                    let ap = kernel.insert_before(end, Op::Unroll { axis: 3, len: u16::try_from(npairs).expect("A pair lane") });
+                    let sb = kernel.insert_before(end, Op::Binary { x: ap, y: ps, bop: BOp::Mul });
+                    let sb = kernel.insert_before(end, Op::Binary { x: sb, y: toff, bop: BOp::Add });
+                    let sb = kernel.insert_before(end, Op::Binary { x: sb, y: a_band_w, bop: BOp::Add });
                     let value = coop_ldmatrix(
                         kernel,
                         end,
@@ -3865,23 +3926,46 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
                         if paired { fk * 2 } else { fk },
                         a_rows,
                         Dim::from(0),
-                        // The tile's k-block count: the read key is the k-block
-                        // *inside* the tile, so B's base (a whole tile further
-                        // in) must not shift it.
                         win_k / LDMATRIX_EDGE,
                         sb,
                         a_lb,
                         swizzle,
+                        a_trans,
                     );
-                    // `[lane][tile][half]`: one contiguous run per tile, so one
-                    // store per lane writes the whole `ldmatrix` result.
-                    let sect = kernel.insert_const_idx_before(end, Dim::from((mt * wwidth) as i64));
-                    let base = kernel.insert_before(end, Op::Binary { x: obl, y: sect, bop: BOp::Mul });
-                    let ws = kernel.insert_const_idx_before(end, Dim::from(wwidth as i64));
-                    let tb = kernel.insert_before(end, Op::Binary { x: tlane, y: ws, bop: BOp::Mul });
+                    let base = kernel.insert_before(end, Op::Binary { x: ap, y: sect, bop: BOp::Mul });
                     let base = kernel.insert_before(end, Op::Binary { x: base, y: tb, bop: BOp::Add });
-                    let wl =
-                        kernel.insert_before(end, Op::Unroll { axis: 1, len: u16::try_from(wwidth).expect("fragment width") });
+                    let idx = kernel.insert_before(end, Op::Binary { x: base, y: wl, bop: BOp::Add });
+                    kernel.insert_before(end, Op::Store { dst: ab_st, dst_idx: idx, src: value });
+                }
+                {
+                    // B: one A-section later in the same shared buffer, with
+                    // its own transposed/row order. It uses a separate pair
+                    // lane so the two operands can carry different `ldmatrix`
+                    // transpose flags.
+                    let bp = kernel.insert_before(end, Op::Unroll { axis: 4, len: u16::try_from(npairs).expect("B pair lane") });
+                    let sb = kernel.insert_before(end, Op::Binary { x: bp, y: ps, bop: BOp::Mul });
+                    let sb = kernel.insert_before(end, Op::Binary { x: sb, y: toff, bop: BOp::Add });
+                    let sb = kernel.insert_before(end, Op::Binary { x: sb, y: b_band_w, bop: BOp::Add });
+                    let sb = kernel.insert_before(end, Op::Binary { x: sb, y: a_win_c, bop: BOp::Add });
+                    let value = coop_ldmatrix(
+                        kernel,
+                        end,
+                        lane,
+                        ab_buf,
+                        fm,
+                        if paired { fk * 2 } else { fk },
+                        a_rows,
+                        Dim::from(0),
+                        win_k / LDMATRIX_EDGE,
+                        sb,
+                        a_lb,
+                        swizzle,
+                        b_trans,
+                    );
+                    let half = kernel.insert_const_idx_before(end, Dim::from(npairs as i64));
+                    let obl = kernel.insert_before(end, Op::Binary { x: bp, y: half, bop: BOp::Add });
+                    let base = kernel.insert_before(end, Op::Binary { x: obl, y: sect, bop: BOp::Mul });
+                    let base = kernel.insert_before(end, Op::Binary { x: base, y: tb, bop: BOp::Add });
                     let idx = kernel.insert_before(end, Op::Binary { x: base, y: wl, bop: BOp::Add });
                     kernel.insert_before(end, Op::Store { dst: ab_st, dst_idx: idx, src: value });
                 }
@@ -5171,14 +5255,20 @@ impl Kernel {
                     if chained && !staged && !s8_tiled {
                         continue;
                     }
-                    // A region's staged request is emitted as the direct form
-                    // when either operand's view is not K-contiguous
-                    // (`apply` demotes it): that is a different kernel, so the
-                    // requested form must be the emitted one.
-                    if let (true, Some(r)) = (staged, region)
-                        && (regions[r].a_k != 1 || regions[r].b_k != 1)
-                    {
-                        continue;
+                    // A staged request needs each operand's view to have a
+                    // contiguous fill axis: K-contiguous, or the transposed
+                    // view with a unit output stride. That is a different
+                    // kernel from the direct form, so an unfillable request is
+                    // not offered.
+                    if staged {
+                        let (a_m, a_k, b_n, b_k) = match (region, tiled_idx) {
+                            (Some(r), _) => (regions[r].a_m, regions[r].a_k, regions[r].b_n, regions[r].b_k),
+                            (None, Some(ti)) => (tiled[ti].a_m, tiled[ti].a_k, tiled[ti].b_n, tiled[ti].b_k),
+                            _ => unreachable!("a plan's shape comes from a region or a tiled form"),
+                        };
+                        if !(a_k == 1 || a_m == 1) || !(b_k == 1 || b_n == 1) {
+                            continue;
+                        }
                     }
                     if let (Some((shape, loop_len)), Some(ti)) = (&shape, tiled_idx) {
                         let t = &tiled[ti];
@@ -5459,11 +5549,12 @@ impl Kernel {
                                         // instruction tile per lane, both operands
                                         // plain K-contiguous.
                                         // The K strides the operands actually
-                                        // carry: a transposed view is not
-                                        // K-contiguous, and the staged form
-                                        // cannot address that.
+                                        // carry, and the output strides the
+                                        // staged transposed fill needs.
                                         let a_k = a_map.get(&loop_id).map_or(1, |&(_, s)| s);
                                         let b_k = b_map.get(&loop_id).map_or(1, |&(_, s)| s);
+                                        let a_m = a_map.get(&m_range).map_or(1, |&(_, s)| s);
+                                        let b_n = b_map.get(&n_range).map_or(1, |&(_, s)| s);
                                         let shape = TileShape {
                                             mt: Dim::from(mt),
                                             nt: Dim::from(nt),
@@ -5477,6 +5568,9 @@ impl Kernel {
                                         };
                                         for &layout in &layouts {
                                             for staged in [false, true] {
+                                                if staged && (!(a_k == 1 || a_m == 1) || !(b_k == 1 || b_n == 1)) {
+                                                    continue;
+                                                }
                                                 // The fragment-width identity: a staged
                                                 // `ldmatrix` hands the instruction exactly
                                                 // its operand words, or the device rejects

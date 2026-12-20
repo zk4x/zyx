@@ -1033,7 +1033,7 @@ pub(crate) fn eval_nodes(
                 // Lifting a dim (a symbolic scalar) into a length-1 shape
                 // vector is `stack`, not `unsqueeze`: the symbolic scalar has
                 // no buffer to reshape.
-                let mut out = if input.rank() == 0 {
+                let out = if input.rank() == 0 {
                     assert_eq!(
                         axes.len(),
                         1,
@@ -1865,39 +1865,6 @@ pub(crate) fn eval_nodes(
         }
     }
     Ok(())
-}
-
-fn broadcast_shape(shape_a: &[usize], shape_b: &[usize]) -> Result<Vec<usize>, ZyxError> {
-    let (longest, shortest) = if shape_a.len() > shape_b.len() {
-        (shape_a, shape_b)
-    } else {
-        (shape_b, shape_a)
-    };
-    let diff = longest.len() - shortest.len();
-    let mut target_shape = longest[0..diff].to_vec();
-    for (dim1, dim2) in longest[diff..].iter().zip(shortest.iter()) {
-        if *dim1 == *dim2 || *dim2 == 1 || *dim1 == 1 {
-            target_shape.push(usize::max(*dim1, *dim2));
-        } else {
-            panic!(
-                "Expand: incompatible shapes for broadcast, {:?} and {:?}",
-                shape_a,
-                shape_b
-            );
-        }
-    }
-    Ok(target_shape)
-}
-
-fn broadcast_shape_from_many(shapes: &[&[usize]]) -> Result<Vec<usize>, ZyxError> {
-    if shapes.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut shape_out = shapes[0].to_vec();
-    for shape in shapes[1..].iter() {
-        shape_out = broadcast_shape(&shape_out, shape)?;
-    }
-    Ok(shape_out)
 }
 
 // ---------------------------------------------------------------------------

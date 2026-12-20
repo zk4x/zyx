@@ -877,6 +877,62 @@ fn bench_mm1() -> Result<(), ZyxError> {
     Ok(())
 }
 
+/// Inspection harness for the staged-swizzle value bug: run with
+/// `ZYX_NO_CACHE=1 ZYX_SEQ=5:<cfg>` to force one plan, and prints where the
+/// wrong elements live (warp band, tile, fragment row/column) instead of
+/// panicking on the first one.
+#[allow(unused)]
+#[test]
+fn mm1_swizzle_pattern() -> Result<(), ZyxError> {
+    const N: usize = 4096;
+    let dtype = zyx::DType::F16;
+    let x = Tensor::rand([N as u64, N as u64], dtype)?;
+    let y = Tensor::rand([N as u64, N as u64], dtype)?;
+
+    let x_data: Vec<f32> = x.cast(zyx::DType::F32).clone().try_into()?;
+    let y_data: Vec<f32> = y.cast(zyx::DType::F32).clone().try_into()?;
+
+    let z = x.dot_dtype(&y, zyx::DType::F32)?;
+
+    let z_data: Vec<f16> = z.try_into()?;
+    let expected = matmul(&x_data, &y_data, N, N, N);
+    let mut count = 0usize;
+    let mut first: Vec<(usize, usize, f32, f32)> = Vec::new();
+    let mut by_i16 = [0usize; 16];
+    let mut by_j8 = [0usize; 8];
+    let mut by_imt = [0usize; 8];
+    let mut by_jnt = [0usize; 8];
+    let mut by_iw = [0usize; 64];
+    let mut by_jw = [0usize; 64];
+    for (idx, (a, e)) in z_data.iter().zip(expected.iter()).enumerate() {
+        let av = f32::from(*a);
+        if av.is_equal(*e) {
+            continue;
+        }
+        count += 1;
+        let i = idx / N;
+        let j = idx % N;
+        if first.len() < 8 {
+            first.push((i, j, av, *e));
+        }
+        by_i16[i % 16] += 1;
+        by_j8[j % 8] += 1;
+        by_imt[(i % 64) / 16] += 1;
+        by_jnt[(j % 64) / 8] += 1;
+        by_iw[i / 64] += 1;
+        by_jw[j / 64] += 1;
+    }
+    println!("mismatches: {count} / {}", N * N);
+    println!("first (i, j, actual, expected): {first:?}");
+    println!("i%16:        {by_i16:?}");
+    println!("j%8:         {by_j8:?}");
+    println!("(i%64)/16:   {by_imt:?}");
+    println!("(j%64)/8:    {by_jnt:?}");
+    println!("i/64:        {by_iw:?}");
+    println!("j/64:        {by_jw:?}");
+    Ok(())
+}
+
 #[test]
 fn matmul_f16() -> Result<(), ZyxError> {
     // 16 x 8 x 8 is exactly one m16n8k8 fragment per warp: the tensorization
