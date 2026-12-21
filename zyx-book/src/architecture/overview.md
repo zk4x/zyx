@@ -78,7 +78,7 @@ graph-level subset is the structural, device-agnostic vocabulary:
 | `Unary` / `Binary` / `Select` | Element-wise arithmetic |
 | `After` | Ordering edge between side-effecting values |
 | `ToDevice` | Move a value between devices |
-| `Contiguous` | Fusion-break hint: materialize an output |
+| `Contiguous` | Guaranteed materialization and kernel-fusion break (works in eager and tape) |
 | `Detach` | Autograd-break hint (value identity forward) |
 | `Program` | A compiled kernel boundary with a measured time |
 | `Kernel` | An opaque user custom kernel |

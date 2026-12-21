@@ -217,12 +217,19 @@ index arithmetic by `linearize`.
 ```rust,ignore
 Op::After { x: OpId, dep: OpId }          // x may not run before dep
 Op::ToDevice { x: OpId, device: Dev, time: u64 }
-Op::Contiguous { x: OpId }                // fusion-break hint
+Op::Contiguous { x: OpId }                // guaranteed materialization + fusion break
 Op::Detach { x: OpId }                    // autograd break; erased by kernelizer
 ```
 
-`After` and `ToDevice` survive extraction; `Contiguous` forces an output
-boundary; `Detach` is value identity and the kernelizer remaps it away.
+`After` and `ToDevice` survive extraction; `Contiguous` is a guaranteed
+materialization into its own buffer and a guaranteed output/fusion boundary
+(it works in eager mode and inside a tape; use it when manually breaking
+fusion); `Detach` is value identity and the kernelizer remaps it away.
+
+`Tensor::gather` and `Tensor::index_select` are fully optimized by the passes:
+the one-hot/reduce lookup form is folded into a pure index lookup, not a
+materialized one-hot tensor. Embedding/table lookups can use them directly in
+eager code and inside a `Tape`/`FrozenTape`.
 
 ### Opaque kernels and backend payloads
 

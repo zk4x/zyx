@@ -8,7 +8,7 @@ use rand::distr::weighted::WeightedIndex;
 use rand::distr::Distribution;
 use rand::SeedableRng;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tokenizers::Tokenizer;
 use zyx::{DType, Tensor, ZyxError};
 
@@ -17,26 +17,30 @@ use qwen4_35b_a3b::Qwen4;
 #[derive(Parser, Debug)]
 #[command(author, version, about)]
 struct Args {
-    /// Path to the GGUF model file.
-    model_path: String,
+    /// Path to the prepared trunk GGUF.
+    model_path: PathBuf,
+
+    /// Path to the engram (PLE) shard GGUF. Defaults to the Unsloth shard 2 beside the trunk.
+    #[arg(long)]
+    engram_file: Option<PathBuf>,
 
     /// Path to the tokenizer JSON file (optional).
     #[arg(long)]
     tokenizer_file: Option<String>,
 
     /// Prompt text or space-separated token IDs.
-    #[arg(long, default_value = "1 2 3")]
+    #[arg(long, default_value = "Hello")]
     prompt: String,
 
     /// Number of tokens to sample.
-    #[arg(long, default_value = "10")]
+    #[arg(long, default_value = "32")]
     sample_len: usize,
 
     /// Random seed.
     #[arg(long, default_value = "42")]
     seed: u64,
 
-    /// Sampling temperature.
+    /// Sampling temperature; 0 is greedy.
     #[arg(long, default_value = "0.8")]
     temperature: f64,
 
@@ -47,6 +51,14 @@ struct Args {
     /// Top-k sampling limit.
     #[arg(long, default_value = "40")]
     top_k: usize,
+
+    /// Full-attention KV cache length.
+    #[arg(long, default_value = "8192")]
+    max_context: i64,
+
+    /// Number of routed experts kept hot in VRAM.
+    #[arg(long, default_value = "100")]
+    hot_experts: usize,
 }
 
 struct Sampler {
@@ -90,7 +102,20 @@ impl Sampler {
             *p /= sum;
         }
         if self.top_p > 0.0 && self.top_p < 1.0 {
-            probs.truncate(probs.iter().take_while(|(_, p)| *p < self.top_p).count() + 1);
+            let mut cum = 0.0;
+            let mut keep = probs.len();
+            for (i, (_, p)) in probs.iter().enumerate() {
+                cum += *p;
+                if cum >= self.top_p {
+                    keep = i + 1;
+                    break;
+                }
+            }
+            probs.truncate(keep);
+            let sum: f64 = probs.iter().map(|(_, p)| p).sum();
+            for (_, p) in probs.iter_mut() {
+                *p /= sum;
+            }
         }
         let weights: Vec<f64> = probs.iter().map(|(_, p)| *p).collect();
         let dist = WeightedIndex::new(&weights).expect("positive sampling weights");
@@ -98,90 +123,115 @@ impl Sampler {
     }
 }
 
+fn find_engram(model_path: &Path) -> Result<PathBuf, ZyxError> {
+    let dir = model_path.parent().unwrap_or_else(|| Path::new("."));
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("gguf") {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if name.contains("00002-of-00002") {
+                    return Ok(path);
+                }
+            }
+        }
+    }
+    Err(ZyxError::parse_error(
+        format!(
+            "no *00002-of-00002.gguf engram shard in {}; pass --engram-file",
+            dir.display()
+        )
+        .into(),
+    ))
+}
+
 fn main() -> Result<(), ZyxError> {
     let args = Args::parse();
+    let engram_path = match &args.engram_file {
+        Some(p) => p.clone(),
+        None => find_engram(&args.model_path)?,
+    };
 
-    println!("Loading model from {}...", args.model_path);
-    let mut model = Qwen4::from_gguf(Path::new(&args.model_path))?;
-    println!("Model loaded with {} blocks", 40);
+    println!("Loading model from {}...", args.model_path.display());
+    let mut model = Qwen4::from_gguf(
+        &args.model_path,
+        &engram_path,
+        args.max_context,
+        args.hot_experts,
+    )?;
+    println!("Model loaded (engram {}, hot experts {})", engram_path.display(), args.hot_experts);
 
-    // Load tokenizer if provided.
-    let tokenizer =
-        if let Some(ref tok_path) = args.tokenizer_file {
-            println!("Loading tokenizer from {}...", tok_path);
+    let tokenizer = match &args.tokenizer_file {
+        Some(tok_path) => {
+            println!("Loading tokenizer from {tok_path}...");
             Some(Tokenizer::from_file(tok_path).map_err(|e| {
                 ZyxError::shape_error(format!("failed to load tokenizer: {e}").into())
             })?)
-        } else {
-            None
-        };
+        }
+        None => None,
+    };
 
-    // Encode prompt.
     let input_ids: Vec<u32> = if let Some(ref tok) = tokenizer {
         tok.encode(args.prompt.clone(), true)
             .map_err(|e| ZyxError::shape_error(format!("failed to encode prompt: {e}").into()))?
             .get_ids()
             .to_vec()
     } else {
-        // Parse as space-separated integers.
         args.prompt
             .split_whitespace()
             .filter_map(|s| s.parse().ok())
             .collect()
     };
-
     if input_ids.is_empty() {
         eprintln!("Error: empty input");
         std::process::exit(1);
     }
-
     println!("Input: {} tokens", input_ids.len());
 
-    // Run inference.
-    let mut generated = input_ids.clone();
+    let mut sampler = Sampler::new(args.seed, args.temperature, args.top_p, args.top_k);
+    let mut logits: Option<Tensor> = None;
     let start = std::time::Instant::now();
+    for &token in &input_ids {
+        logits = Some(model.forward_token(token)?);
+    }
+    let mut next = {
+        let logits = logits.expect("non-empty prompt");
+        let v = logits.squeeze([0]).cast(DType::F32).to_vec::<f32>()?;
+        sampler.sample(&v)
+    };
 
-    for _i in 0..args.sample_len {
-        let x = Tensor::from(generated.clone()).reshape([1, generated.len() as i64])?;
-        let pos_vec: Vec<i64> = (0..generated.len() as i64).collect();
-        let pos = Tensor::from(pos_vec).reshape([1, generated.len() as i64])?;
-        let logits = model.forward(&x, &pos, generated.len() as i64)?;
-
-        // Get logits for the last token.
-        let logits_last = logits
-            .squeeze([0])
-            .squeeze([0])
-            .cast(DType::F32)
-            .to_vec::<f32>()?;
-
-        // Sample next token.
-        let mut sampler = Sampler::new(args.seed, args.temperature, args.top_p, args.top_k);
-        let next_token = sampler.sample(&logits_last);
-
-        generated.push(next_token);
-
-        // Print incrementally.
+    let mut generated = 0usize;
+    for _ in 0..args.sample_len {
         if let Some(ref tok) = tokenizer {
-            if let Ok(decoded) = tok.decode(&[next_token], true) {
-                print!("{}", decoded);
+            if let Ok(decoded) = tok.decode(&[next], true) {
+                print!("{decoded}");
                 std::io::stdout().flush()?;
             }
+        } else {
+            print!("{next} ");
+            std::io::stdout().flush()?;
         }
-
-        // Check for EOS.
-        if next_token == 151645 || next_token == 248044 {
+        generated += 1;
+        if next == 248046 || next == 248044 {
             break;
         }
+        if generated == args.sample_len {
+            break;
+        }
+        let out = model.forward_token(next)?;
+        let v = out.squeeze([0]).cast(DType::F32).to_vec::<f32>()?;
+        next = sampler.sample(&v);
     }
+    println!();
 
     let elapsed = start.elapsed();
-    let tokens_per_sec = (generated.len() - input_ids.len()) as f64 / elapsed.as_secs_f64();
+    let (hits, misses) = model.cache_stats();
     eprintln!(
-        "\nGenerated {} tokens in {:.2}s ({:.2} tok/s)",
-        generated.len() - input_ids.len(),
+        "Generated {} tokens in {:.2}s ({:.2} tok/s), expert cache: {} hits / {} misses",
+        generated,
         elapsed.as_secs_f64(),
-        tokens_per_sec
+        generated as f64 / elapsed.as_secs_f64(),
+        hits,
+        misses
     );
-
     Ok(())
 }

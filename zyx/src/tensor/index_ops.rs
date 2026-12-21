@@ -302,6 +302,11 @@ impl Tensor {
     /// wrap to the end; out-of-bounds indices read 0. The result has the
     /// shape of `indices`.
     ///
+    /// The op is fully optimized by the zyx passes: the one-hot/reduce form it
+    /// is initially expressed in is folded into a pure index lookup, so no
+    /// one-hot tensor is materialized. Use it for row lookups freely, in eager
+    /// mode and inside a `Tape`/`FrozenTape`.
+    ///
     /// # Example
     ///
     /// ```rust
@@ -604,6 +609,10 @@ impl Tensor {
     /// Select rows along `dim` at the rows named by `index` (a 1-D integer
     /// tensor). The result has `self`'s shape with `dim` replaced by the number
     /// of indices.
+    ///
+    /// Fully optimized: delegates to [`Tensor::gather`], whose one-hot/reduce
+    /// form the passes fold into a pure index lookup. Use it for embedding /
+    /// table lookups freely, in eager mode and inside a `Tape`/`FrozenTape`.
     ///
     /// # Example
     ///

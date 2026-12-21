@@ -4114,8 +4114,14 @@ impl Tensor {
         Ok(Tensor { id })
     }
 
-    /// Materialize the tensor into its own contiguous buffer. This breaks kernel
-    /// fusion: downstream ops no longer fuse with the producer kernel.
+    /// Materialize the tensor into its own contiguous buffer, guaranteed.
+    ///
+    /// This is a guaranteed kernel-fusion break: the value is materialized into
+    /// its own buffer and downstream ops never fuse with the producer kernel.
+    /// Use it when you deliberately want to force materialization / end
+    /// fusion at a point (for example before an activation that the optimizer
+    /// must not absorb into the projection). It works in eager mode and inside
+    /// a `Tape`/`FrozenTape` graph alike.
     ///
     /// # Example
     ///
@@ -4712,6 +4718,14 @@ impl<T: Scalar> From<Vec<T>> for Tensor {
         let len = data.len() as Dim;
         let shape = Tensor::stack(&[Tensor::from(len)]).unwrap();
         Tensor { id: RT.lock().new_host_tensor(shape.id, data.into_boxed_slice()).unwrap() }
+    }
+}
+
+impl<T: Scalar + Clone> From<&[T]> for Tensor {
+    fn from(data: &[T]) -> Self {
+        let len = data.len() as Dim;
+        let shape = Tensor::stack(&[Tensor::from(len)]).unwrap();
+        Tensor { id: RT.lock().new_host_tensor(shape.id, Box::from(data)).unwrap() }
     }
 }
 

@@ -78,9 +78,16 @@ All inputs reference `OpId` — ops operate on equivalence classes. View ops
 (`Reshape`, `Expand`, `Permute`, `Pad`, `Flip`, `Narrow`) are per-axis and
 stackable; `Stack` builds vectors; `Index` selects an element; `Bitcast`
 reinterprets bits without value conversion; `Store` is an in-place write
-(assigns lower to it); `After` orders side-effecting ops; `Contiguous` forces a
-materialization boundary; `Detach` is value identity with no gradient; `Program`
-is a compiled-kernel boundary; `Kernel` wraps an opaque user custom kernel.
+(assigns lower to it); `After` orders side-effecting ops; `Contiguous` is a
+guaranteed materialization into its own contiguous buffer and a guaranteed
+kernel-fusion break, usable in eager mode and inside a tape; `Detach` is value
+identity with no gradient; `Program` is a compiled-kernel boundary; `Kernel`
+wraps an opaque user custom kernel.
+
+`gather` / `index_select` are tensor-level ops whose index lookup is fully
+optimized by the passes: the initial one-hot/reduce expression folds to a pure
+index lookup, so no one-hot tensor is materialized. They are the normal choice
+for embedding and row lookups in both eager and tape code.
 
 The reason to use `OpId` instead of `TensorId` is to get canonicalization for
 free.

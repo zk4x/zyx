@@ -1,89 +1,68 @@
 // Copyright (C) 2025 zk4x
 // SPDX-License-Identifier: LGPL-3.0-only WITH Classpath-exception-2.0
 
-//! Qwen4-35B-A3B: 40-block MoE model with GDN linear attention.
+//! Qwen4-35B-A3B inference (UD-IQ4_XS GGUF trunk + Unsloth PLE shard).
 //!
-//! Model: Qwen4-35B-A3B (UD-IQ4_XS)
-//! - 40 transformer blocks
-//! - 256 experts per block, 8 active per token
-//! - 2048 hidden dimension
-//! - 512 expert FFN length, 512 shared expert FFN length
-//! - Gated delta rule SSM (linear attention)
+//! Weights stay packed in their GGUF super-block form. Dense trunk weights
+//! live on the compute device; the engram table and the cold routed experts
+//! stay in host RAM; a small LRU cache of hot experts lives on the compute
+//! device in packed form. Dequantization is part of the traced matmul graph,
+//! so the egraph fuses it into the product on the card.
+//!
+//! One frozen tape is kept per block (split into the pre-routing half and the
+//! routed-expert half, because routing chooses the expert tensors that are
+//! rebound on replay), plus one for the embedding and one for the head.
 
 use std::collections::HashMap;
 use std::path::Path;
-use zyx::{DType, FrozenTape, Tensor, ZyxError, QDType};
-use zyx_derive::Module;
-use zyx_nn::RMSNorm;
+
+use zyx::{DType, Dev, FrozenTape, GGUFMetadata, QDType, Tape, Tensor, ZyxError};
 
 const N_BLOCKS: i64 = 40;
 const HIDDEN: i64 = 2048;
+const STREAMS: i64 = 4;
+const STREAM_WIDTH: i64 = HIDDEN * STREAMS;
+const HC_LOWRANK: i64 = 256;
+const EPS: f64 = 1e-6;
+
+const VOCAB: i64 = 248_320;
+const N_HEAD: i64 = 16;
+const N_KV: i64 = 2;
+const HEAD_DIM: i64 = 256;
+const ROT_DIM: i64 = 64;
+const ROPE_THETA: f64 = 10_000_000.0;
+
 const EXPERT_COUNT: i64 = 256;
-const EXPERT_USED: i64 = 8;
-const EXPERT_FFN: i64 = 512;
+const EXPERT_USED: usize = 8;
+const EXPERT_FF: i64 = 512;
+const SHARED_FF: i64 = 512;
 const FULL_ATTN_INTERVAL: i64 = 4;
 
-/// Check if a block is a full attention block (blocks 3, 7, 11, 15, ...).
-pub fn is_full_attention(block_idx: i64) -> bool {
-    block_idx % FULL_ATTN_INTERVAL == 3
-}
+const GDN_K_HEADS: i64 = 16;
+const GDN_V_HEADS: i64 = 32;
+const GDN_STATE: i64 = 128;
+const GDN_CONV: i64 = 4;
+const GDN_KEY_DIM: i64 = GDN_K_HEADS * GDN_STATE;
+const GDN_VALUE_DIM: i64 = GDN_V_HEADS * GDN_STATE;
+const GDN_CONV_DIM: i64 = 2 * GDN_KEY_DIM + GDN_VALUE_DIM;
 
-/// A weight that may be quantized or dense.
-///
-/// Quantized weights store raw U8 blocks + QDType + logical shape.
-/// Dequantization happens as a graph op (fused by the egraph with matmul).
-#[derive(Clone, Debug)]
-pub enum QWeight {
-    /// Dense weight (already in float format).
-    Dense(Tensor),
-    /// Quantized weight: raw U8 blocks + quantization type + logical shape.
-    Quant {
-        blocks: Tensor,
-        qdtype: QDType,
-        shape: Vec<i64>,
-    },
-}
+const PLE_LAYER: usize = 1;
+const PLE_DIM: i64 = 2048;
+const PLE_HEADS: usize = 16;
+const PLE_CONV: i64 = 4;
+const PLE_DILATION: i64 = 3;
+const PLE_PAST: i64 = (PLE_CONV - 1) * PLE_DILATION;
+const PLE_TABLE_ROWS: i64 = 160_003_584;
+const PLE_BLOCKS_PER_TOKEN: usize = PLE_HEADS * 4;
 
-impl QWeight {
-    /// Create from a loaded GGUF tensor, detecting quantization from dtype/shape.
-    /// `logical_shape` is the expected shape after dequantization (e.g., [248320, 2048] for embedding).
-    pub fn from_gguf(t: Tensor, logical_shape: Vec<i64>) -> Result<Self, ZyxError> {
-        if t.dtype() != DType::U8 {
-            return Ok(QWeight::Dense(t));
-        }
-        let shape = t.resolve_shape();
-        if shape.len() != 2 {
-            return Err(ZyxError::shape_error(
-                format!("quantized weight must be rank 2, got {shape:?}").into(),
-            ));
-        }
-        let block_bytes = shape[1];
-        let qdtype = detect_qdtype(block_bytes)
-            .ok_or_else(|| ZyxError::shape_error(
-                format!("unknown quantization: {block_bytes} bytes per block").into(),
-            ))?;
-        Ok(QWeight::Quant { blocks: t, qdtype, shape: logical_shape })
+fn compute_device() -> Dev {
+    if let Ok(s) = std::env::var("ZYX_QWEN4_DEVICE") {
+        return s.parse().unwrap_or_else(|e| panic!("ZYX_QWEN4_DEVICE: {e}"));
     }
-
-    /// Dequantize to a dense tensor (graph op).
-    pub fn dequantize(&self, dtype: DType) -> Result<Tensor, ZyxError> {
-        match self {
-            QWeight::Dense(t) => Ok(t.clone()),
-            QWeight::Quant { blocks, qdtype, shape } => {
-                let deq = blocks.dequantize(*qdtype, dtype)?;
-                // Reshape to logical shape if we have it.
-                if shape.len() == 2 {
-                    deq.reshape(shape.clone())
-                } else {
-                    Ok(deq)
-                }
-            }
-        }
-    }
+    Dev::all().into_iter().find(|d| !matches!(d, Dev::C)).unwrap_or(Dev::C)
 }
 
-/// Detect QDType from block bytes.
-pub fn detect_qdtype(block_bytes: i64) -> Option<QDType> {
+fn detect_qdtype(block_bytes: i64) -> Option<QDType> {
     match block_bytes {
         18 => Some(QDType::Q4_0),
         20 => Some(QDType::Q4_1),
@@ -107,776 +86,1170 @@ pub fn detect_qdtype(block_bytes: i64) -> Option<QDType> {
     }
 }
 
-/// Block type: GDN (linear attention) or Full (standard attention).
-pub enum Block {
-    GDN(Qwen4Block),
-    Full(FullAttentionBlock),
+#[derive(Clone)]
+struct QWeight {
+    blocks: Tensor,
+    qdtype: QDType,
+    shape: Vec<i64>,
 }
 
-impl FullAttentionBlock {
-    /// Forward pass for full attention block.
-    fn forward(&mut self, x: &Tensor, seq: i64) -> Result<Tensor, ZyxError> {
-        // Normalize input.
-        let h = self.hc_attn_norm.forward(x)?;
-
-        // Project to Q, K, V.
-        let q_w = self.q.dequantize(DType::F32)?;
-        let k_w = self.k.dequantize(DType::F32)?;
-        let v_w = self.v.dequantize(DType::F32)?;
-
-        let q = h.matmul(&q_w.t())?;
-        let k = h.matmul(&k_w.t())?;
-        let v = h.matmul(&v_w.t())?;
-
-        // Reshape to [seq, n_head, head_dim].
-        let n_head = 16i64;  // Qwen4 has 16 heads
-        let head_dim = 128i64;  // 2048 / 16
-        let q = q.reshape([seq, n_head, head_dim])?;
-        let k = k.reshape([seq, 2, head_dim])?;  // GQA: 2 KV heads
-        let v = v.reshape([seq, 2, head_dim])?;
-
-        // Apply QK norms.
-        let q = q * self.q_norm.unsqueeze(0)?;
-        let k = k * self.k_norm.unsqueeze(0)?;
-
-        // Repeat K/V for GQA (2 KV heads -> 16 Q heads).
-        let rep = n_head / 2;
-        let k = k.unsqueeze(1)?.expand([seq, rep, 2, head_dim])?.reshape([seq, n_head, head_dim])?;
-        let v = v.unsqueeze(1)?.expand([seq, rep, 2, head_dim])?.reshape([seq, n_head, head_dim])?;
-
-        // Transpose to [n_head, seq, head_dim] for attention.
-        let q = q.transpose(0, 1)?;
-        let k = k.transpose(0, 1)?;
-        let v = v.transpose(0, 1)?;
-
-        // Attention: softmax(q @ k.T * scale) @ v.
-        let out = q.attention(&k, &v, None, 0.0, DType::F32, DType::F32, DType::F32)?;
-
-        // Transpose back and reshape.
-        let out = out.transpose(0, 1)?.reshape([seq, n_head * head_dim])?;
-
-        // Output projection.
-        let o_w = self.o.dequantize(DType::F32)?;
-        let out = out.matmul(&o_w.t())?;
-
-        Ok(x + out)
+impl QWeight {
+    fn new(blocks: Tensor, qdtype: QDType, shape: Vec<i64>) -> Result<Self, ZyxError> {
+        let bshape = blocks.resolve_shape();
+        if blocks.dtype() != DType::U8 || bshape.len() != 2 {
+            return Err(ZyxError::shape_error(
+                format!("quantized weight must be rank-2 U8 blocks, got {bshape:?} {:?}", blocks.dtype()).into(),
+            ));
+        }
+        let elems_per_block = qdtype.elems_per_block();
+        let expected_blocks = shape.iter().product::<i64>() / elems_per_block;
+        if bshape[0] != expected_blocks {
+            return Err(ZyxError::shape_error(
+                format!(
+                    "quantized weight shape {:?} needs {} blocks of {elems_per_block} values, file has {}",
+                    shape, expected_blocks, bshape[0]
+                )
+                .into(),
+            ));
+        }
+        Ok(Self { blocks, qdtype, shape })
     }
 
-    /// Construct a full attention block directly from loaded weights.
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        dev: zyx::Dev,
-        max_context: i64,
-        q: QWeight,
-        k: QWeight,
-        v: QWeight,
-        o: QWeight,
-        q_norm: Tensor,
-        k_norm: Tensor,
-        gate_inp: QWeight,
-        gate_inp_shexp: QWeight,
-        gate_exp: QWeight,
-        up_exp: QWeight,
-        down_exp: QWeight,
-        gate_shexp: QWeight,
-        up_shexp: QWeight,
-        down_shexp: QWeight,
-        hc_attn_norm_weight: Tensor,
-        hc_attn_inject: QWeight,
-        hc_attn_up: QWeight,
-        hc_attn_down: QWeight,
-        hc_ffn_norm_weight: Tensor,
-        hc_ffn_inject: QWeight,
-        hc_ffn_up: QWeight,
-        hc_ffn_down: QWeight,
-    ) -> Result<Self, ZyxError> {
-        // KV cache for this block.
-        let cache_k = Tensor::zeros([max_context, 2, 256], DType::F32).to(dev)?;
-        let cache_v = Tensor::zeros([max_context, 2, 256], DType::F32).to(dev)?;
+    fn dequant(&self, dtype: DType) -> Result<Tensor, ZyxError> {
+        self.blocks.dequantize(self.qdtype, dtype)?.reshape(self.shape.clone())
+    }
 
+    fn linear(&self, x: &Tensor) -> Result<Tensor, ZyxError> {
+        let w = self.dequant(DType::F32)?;
+        x.cast(DType::F32).dot_dtype_output(&w.t(), DType::F32, DType::F32)
+    }
+}
+
+#[derive(Clone)]
+enum Weight {
+    Dense(Tensor),
+    Quant(QWeight),
+}
+
+impl Weight {
+    fn linear(&self, x: &Tensor) -> Result<Tensor, ZyxError> {
+        match self {
+            Weight::Dense(w) => {
+                let w = w.cast(DType::F32);
+                x.cast(DType::F32).dot_dtype_output(&w.t(), DType::F32, DType::F32)
+            }
+            Weight::Quant(w) => w.linear(x),
+        }
+    }
+
+    fn tensors(&self, out: &mut Vec<Tensor>) {
+        match self {
+            Weight::Dense(t) => out.push(t.clone()),
+            Weight::Quant(w) => out.push(w.blocks.clone()),
+        }
+    }
+}
+
+fn move_tensor(t: Tensor, dev: Dev) -> Result<Tensor, ZyxError> {
+    t.to(dev)
+}
+
+fn from_gguf_tensor(t: Tensor, logical_shape: Vec<i64>, dev: Dev) -> Result<Weight, ZyxError> {
+    if t.dtype() == DType::U8 {
+        let bshape = t.resolve_shape();
+        if bshape.len() != 2 {
+            return Err(ZyxError::shape_error(format!("quantized tensor is not rank-2: {bshape:?}").into()));
+        }
+        let qdtype = detect_qdtype(bshape[1]).ok_or_else(|| {
+            ZyxError::parse_error(format!("unsupported quant block size {} bytes", bshape[1]).into())
+        })?;
+        Ok(Weight::Quant(QWeight::new(t.to(dev)?, qdtype, logical_shape)?))
+    } else {
+        let t = move_tensor(t, dev)?;
+        let shape = logical_shape.clone();
+        let got = t.resolve_shape();
+        if got != shape {
+            if got.len() == 1 && shape.len() == 2 && shape[0] == 1 && got[0] == shape[1] {
+                return Ok(Weight::Dense(t.reshape(shape)?));
+            }
+            return Err(ZyxError::shape_error(
+                format!("dense tensor shape {got:?} does not match logical {shape:?}").into(),
+            ));
+        }
+        Ok(Weight::Dense(t))
+    }
+}
+
+fn rms_norm_last(x: &Tensor, w: &Tensor, eps: f64) -> Result<Tensor, ZyxError> {
+    let x = x.cast(DType::F32);
+    let ms = (&x * &x).mean_keepdim([-1])?;
+    let y = &x * (ms + eps).rsqrt();
+    Ok(y * w.cast(DType::F32))
+}
+
+fn l2_norm_last(x: &Tensor, eps: f64) -> Result<Tensor, ZyxError> {
+    let x = x.cast(DType::F32);
+    let sq = (&x * &x).sum_keepdim([-1])?;
+    Ok(&x * (sq + eps).rsqrt())
+}
+
+macro_rules! tsh {
+    ($($e:expr),+ $(,)?) => { vec![$(Tensor::from($e)),+] };
+}
+
+fn grouped_norm_2d(x: &Tensor, w: &Tensor, eps: f64) -> Result<Tensor, ZyxError> {
+    let [seq, _] = x.dims::<2>()?;
+    let x3 = x.cast(DType::F32).reshape(tsh![seq.clone(), STREAMS, HIDDEN])?;
+    let ms = (&x3 * &x3).mean_keepdim([-1])?;
+    let normed = &x3 * (ms + eps).rsqrt();
+    let w3 = w.cast(DType::F32).reshape(tsh![1, STREAMS, HIDDEN])?;
+    (normed * w3).reshape(tsh![seq, STREAM_WIDTH])
+}
+
+fn hyper_read(
+    x: &Tensor,
+    norm: &Tensor,
+    down: &Weight,
+    up: &Weight,
+    inject: Option<&Weight>,
+    eps: f64,
+) -> Result<(Tensor, Option<Tensor>), ZyxError> {
+    let [seq, _] = x.dims::<2>()?;
+    let xn = grouped_norm_2d(x, norm, eps)?;
+    let lo = down.linear(&xn)?;
+    let lo = (&lo / STREAMS as f32).swish();
+    let gate = up.linear(&lo)?;
+    let m = gate.sigmoid();
+    let gated = (&xn * &m).reshape(tsh![seq.clone(), STREAMS, HIDDEN])?;
+    let mixed = gated.mean([1])?;
+    let w = inject.map(|inj| -> Result<Tensor, ZyxError> {
+        let z = inj.linear(&xn)? / STREAMS as f32;
+        Ok(z.sigmoid() * 2.0f32)
+    }).transpose()?;
+    Ok((mixed, w))
+}
+
+fn hyper_write(x: &Tensor, y: &Tensor, w: &Tensor) -> Result<Tensor, ZyxError> {
+    let [seq, _] = x.dims::<2>()?;
+    let x3 = x.reshape(tsh![seq.clone(), STREAMS, HIDDEN])?;
+    let w3 = w.reshape(tsh![seq.clone(), STREAMS, 1])?;
+    let y3 = y.reshape(tsh![seq.clone(), 1, HIDDEN])?;
+    (x3 + w3 * y3).reshape(tsh![seq, STREAM_WIDTH])
+}
+
+struct Hyper {
+    norm: Tensor,
+    down: Weight,
+    up: Weight,
+    inject: Option<Weight>,
+}
+
+impl Hyper {
+    fn tensors(&self, out: &mut Vec<Tensor>) {
+        out.push(self.norm.clone());
+        self.down.tensors(out);
+        self.up.tensors(out);
+        if let Some(inj) = &self.inject {
+            inj.tensors(out);
+        }
+    }
+}
+
+struct Rope {
+    cos: Tensor,
+    sin: Tensor,
+}
+
+impl Rope {
+    fn new(max_context: i64, dev: Dev) -> Result<Self, ZyxError> {
+        let half = ROT_DIM / 2;
+        let exp_scale = Tensor::from(-2.0f32 * (ROPE_THETA as f32).ln() / ROT_DIM as f32);
+        let inv_freq = (Tensor::arange(0i64, half, 1i64)?.cast(DType::F32) * exp_scale)
+            .exp()
+            .reshape([1i64, half])?;
+        let positions = Tensor::arange(0i64, max_context, 1i64)?
+            .cast(DType::F32)
+            .reshape([max_context, 1i64])?;
+        let freqs = positions.matmul(&inv_freq)?;
         Ok(Self {
-            q,
-            k,
-            v,
-            o,
-            q_norm,
-            k_norm,
-            gate_inp,
-            gate_inp_shexp,
-            gate_exp,
-            up_exp,
-            down_exp,
-            gate_shexp,
-            up_shexp,
-            down_shexp,
-            hc_attn_norm: RMSNorm { weight: hc_attn_norm_weight, eps: 1e-6 },
-            hc_attn_inject,
-            hc_attn_up,
-            hc_attn_down,
-            hc_ffn_norm: RMSNorm { weight: hc_ffn_norm_weight, eps: 1e-6 },
-            hc_ffn_inject,
-            hc_ffn_up,
-            hc_ffn_down,
-            cache_k,
-            cache_v,
+            cos: freqs.cos().to(dev)?,
+            sin: freqs.sin().to(dev)?,
         })
     }
+
+    fn apply(&self, x: &Tensor, pos: &Tensor, _heads: i64) -> Result<Tensor, ZyxError> {
+        // x is [1, heads, HEAD_DIM]; zyx rope rotates the first ROT_DIM values.
+        let cos = self.cos.narrow(0, pos.clone(), 1i64)?;
+        let sin = self.sin.narrow(0, pos.clone(), 1i64)?;
+        let x4 = x.transpose(0, 1)?.unsqueeze(0)?;
+        let rotated = x4.narrow(3, 0i64, ROT_DIM)?;
+        let rest = x4.narrow(3, ROT_DIM, HEAD_DIM - ROT_DIM)?;
+        let rotated = rotated.rope(&cos, &sin)?;
+        Tensor::cat([&rotated, &rest], 3)?.squeeze([0]).transpose(0, 1)
+    }
 }
 
-/// Full attention block with MoE FFN.
-#[derive(Module)]
-pub struct FullAttentionBlock {
-    // Attention weights
-    q: QWeight,
-    k: QWeight,
-    v: QWeight,
-    o: QWeight,
-    q_norm: Tensor,
-    k_norm: Tensor,
-    // MoE weights (same as GDN)
-    gate_inp: QWeight,
-    gate_inp_shexp: QWeight,
-    gate_exp: QWeight,
-    up_exp: QWeight,
-    down_exp: QWeight,
-    gate_shexp: QWeight,
-    up_shexp: QWeight,
-    down_shexp: QWeight,
-    // Hyper connections (same as GDN)
-    hc_attn_norm: RMSNorm,
-    hc_attn_inject: QWeight,
-    hc_attn_up: QWeight,
-    hc_attn_down: QWeight,
-    hc_ffn_norm: RMSNorm,
-    hc_ffn_inject: QWeight,
-    hc_ffn_up: QWeight,
-    hc_ffn_down: QWeight,
-    // KV cache
-    cache_k: Tensor,
-    cache_v: Tensor,
-}
-
-/// Gated Delta Net block with MoE FFN.
-#[derive(Module)]
-pub struct Qwen4Block {
-    // GDN weights
-    norm: RMSNorm,
-    qkv: QWeight,
-    gate: QWeight,
-    beta: QWeight,
-    alpha: QWeight,
+struct Gdn {
+    qkv: Weight,
+    gate: Weight,
+    beta: Weight,
+    alpha: Weight,
     conv_w: Tensor,
     ssm_a: Tensor,
     ssm_dt: Tensor,
-    ssm_norm: RMSNorm,
-    ssm_out: QWeight,
-    // MoE weights
-    gate_inp: QWeight,
-    gate_inp_shexp: QWeight,
-    gate_exp: QWeight,
-    up_exp: QWeight,
-    down_exp: QWeight,
-    gate_shexp: QWeight,
-    up_shexp: QWeight,
-    down_shexp: QWeight,
-    // Hyper connections
-    hc_attn_norm: RMSNorm,
-    hc_attn_inject: QWeight,
-    hc_attn_up: QWeight,
-    hc_attn_down: QWeight,
-    hc_ffn_norm: RMSNorm,
-    hc_ffn_inject: QWeight,
-    hc_ffn_up: QWeight,
-    hc_ffn_down: QWeight,
-    // State
+    ssm_norm: Tensor,
+    ssm_out: Weight,
     conv_state: Tensor,
     state: Tensor,
 }
 
-impl Qwen4Block {
-    /// Construct a block directly from loaded weights.
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        dev: zyx::Dev,
-        norm_weight: Tensor,
-        qkv: QWeight,
-        gate: QWeight,
-        beta: QWeight,
-        alpha: QWeight,
-        conv_w: Tensor,
-        ssm_a: Tensor,
-        ssm_dt: Tensor,
-        ssm_norm_weight: Tensor,
-        ssm_out: QWeight,
-        gate_inp: QWeight,
-        gate_inp_shexp: QWeight,
-        gate_exp: QWeight,
-        up_exp: QWeight,
-        down_exp: QWeight,
-        gate_shexp: QWeight,
-        up_shexp: QWeight,
-        down_shexp: QWeight,
-        hc_attn_norm_weight: Tensor,
-        hc_attn_inject: QWeight,
-        hc_attn_up: QWeight,
-        hc_attn_down: QWeight,
-        hc_ffn_norm_weight: Tensor,
-        hc_ffn_inject: QWeight,
-        hc_ffn_up: QWeight,
-        hc_ffn_down: QWeight,
-    ) -> Result<Self, ZyxError> {
-        let conv_state = Tensor::zeros([8192i64, 3], DType::F32).to(dev)?;
-        let state = Tensor::zeros([32i64, 4], DType::F32).to(dev)?;
+impl Gdn {
+    fn tensors(&self, out: &mut Vec<Tensor>) {
+        self.qkv.tensors(out);
+        self.gate.tensors(out);
+        self.beta.tensors(out);
+        self.alpha.tensors(out);
+        out.push(self.conv_w.clone());
+        out.push(self.ssm_a.clone());
+        out.push(self.ssm_dt.clone());
+        out.push(self.ssm_norm.clone());
+        self.ssm_out.tensors(out);
+        out.push(self.conv_state.clone());
+        out.push(self.state.clone());
+    }
 
-        Ok(Self {
-            norm: RMSNorm { weight: norm_weight, eps: 1e-6 },
-            qkv,
-            gate,
-            beta,
-            alpha,
-            conv_w,
-            ssm_a,
-            ssm_dt,
-            ssm_norm: RMSNorm { weight: ssm_norm_weight, eps: 1e-6 },
-            ssm_out,
-            gate_inp,
-            gate_inp_shexp,
-            gate_exp,
-            up_exp,
-            down_exp,
-            gate_shexp,
-            up_shexp,
-            down_shexp,
-            hc_attn_norm: RMSNorm { weight: hc_attn_norm_weight, eps: 1e-6 },
-            hc_attn_inject,
-            hc_attn_up,
-            hc_attn_down,
-            hc_ffn_norm: RMSNorm { weight: hc_ffn_norm_weight, eps: 1e-6 },
-            hc_ffn_inject,
-            hc_ffn_up,
-            hc_ffn_down,
-            conv_state,
-            state,
+    fn delta_step(
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        g_log: &Tensor,
+        beta: &Tensor,
+        state: &Tensor,
+    ) -> Result<(Tensor, Tensor), ZyxError> {
+        let q = q.squeeze([0]);
+        let k = k.squeeze([0]);
+        let v = v.squeeze([0]);
+        let g = g_log.squeeze([0]).exp();
+        let b = beta.squeeze([0]);
+
+        let kv = (state * k.unsqueeze(2)?).sum([1])?;
+        let delta = (v - g.unsqueeze(1)? * kv) * b.unsqueeze(1)?;
+        let state = state * g.unsqueeze(1)?.unsqueeze(1)? + k.unsqueeze(2)? * delta.unsqueeze(1)?;
+        let core = (state.clone() * q.unsqueeze(2)?).sum([1])?;
+        Ok((core.unsqueeze(0)?, state))
+    }
+
+    fn forward(&mut self, h: &Tensor, pos: &Tensor) -> Result<Tensor, ZyxError> {
+        let qkv = self.qkv.linear(h)?;
+        let z = self.gate.linear(h)?;
+        let beta = self.beta.linear(h)?;
+        let alpha = self.alpha.linear(h)?;
+
+        let keep = Tensor::from(1.0f32) - pos.equal(0i64)?.cast(DType::F32);
+        let history = &self.conv_state * &keep;
+        let state_in = &self.state * &keep;
+
+        let cat = Tensor::cat([&history, &qkv], 0)?;
+        let mut mixed = cat.narrow(0, 0i64, 1i64)? * self.conv_w.narrow(1, 0i64, 1i64)?.t();
+        for k in 1..GDN_CONV {
+            mixed = mixed + cat.narrow(0, k, 1i64)? * self.conv_w.narrow(1, k, 1i64)?.t();
+        }
+        let mixed = mixed.swish();
+        let new_conv = cat.narrow(0, 1i64, GDN_CONV - 1)?.contiguous()?;
+        self.conv_state.clone().assign(&new_conv)?;
+
+        let q = mixed.narrow(1, 0i64, GDN_KEY_DIM)?.reshape([1, GDN_K_HEADS, GDN_STATE])?;
+        let k = mixed
+            .narrow(1, GDN_KEY_DIM, GDN_KEY_DIM)?
+            .reshape([1, GDN_K_HEADS, GDN_STATE])?;
+        let v = mixed
+            .narrow(1, 2 * GDN_KEY_DIM, GDN_VALUE_DIM)?
+            .reshape([1, GDN_V_HEADS, GDN_STATE])?;
+
+        let q = l2_norm_last(&q, EPS)? * (1.0f32 / (GDN_STATE as f32).sqrt());
+        let k = l2_norm_last(&k, EPS)?;
+        let rep = GDN_V_HEADS / GDN_K_HEADS;
+        let q = q
+            .unsqueeze(2)?
+            .expand([1, GDN_K_HEADS, rep, GDN_STATE])?
+            .reshape([1, GDN_V_HEADS, GDN_STATE])?;
+        let k = k
+            .unsqueeze(2)?
+            .expand([1, GDN_K_HEADS, rep, GDN_STATE])?
+            .reshape([1, GDN_V_HEADS, GDN_STATE])?;
+
+        let b = beta.sigmoid();
+        let g_log = (&alpha + &self.ssm_dt).softplus(1.0f32, 20.0f32) * &self.ssm_a;
+        let (core, new_state) = Self::delta_step(&q, &k, &v, &g_log, &b, &state_in)?;
+        self.state.clone().assign(&new_state)?;
+
+        let core = core.reshape([1, GDN_V_HEADS, GDN_STATE])?;
+        let z = z.reshape([1, GDN_V_HEADS, GDN_STATE])?;
+        let normed = rms_norm_last(&core, &self.ssm_norm, EPS)? * z.sigmoid();
+        let normed = normed.reshape([1, GDN_VALUE_DIM])?;
+        self.ssm_out.linear(&normed)
+    }
+}
+
+struct Full {
+    q: Weight,
+    k: Weight,
+    v: Weight,
+    o: Weight,
+    q_norm: Tensor,
+    k_norm: Tensor,
+    cache_k: Tensor,
+    cache_v: Tensor,
+    rope: Rope,
+}
+
+impl Full {
+    fn tensors(&self, out: &mut Vec<Tensor>) {
+        self.q.tensors(out);
+        self.k.tensors(out);
+        self.v.tensors(out);
+        self.o.tensors(out);
+        out.push(self.q_norm.clone());
+        out.push(self.k_norm.clone());
+        out.push(self.cache_k.clone());
+        out.push(self.cache_v.clone());
+        out.push(self.rope.cos.clone());
+        out.push(self.rope.sin.clone());
+    }
+
+    fn forward(&mut self, h: &Tensor, pos: &Tensor, cache_len: &Tensor) -> Result<Tensor, ZyxError> {
+        let qg = self.q.linear(h)?;
+        let qg = qg.reshape([1, N_HEAD, 2, HEAD_DIM])?;
+        let q = qg.narrow(2, 0i64, 1i64)?.squeeze([2]);
+        let gate = qg.narrow(2, 1i64, 1i64)?.squeeze([2]);
+        let q = rms_norm_last(&q, &self.q_norm, EPS)?;
+        let k = self.k.linear(h)?.reshape([1, N_KV, HEAD_DIM])?;
+        let k = rms_norm_last(&k, &self.k_norm, EPS)?;
+        let v = self.v.linear(h)?.reshape([1, N_KV, HEAD_DIM])?;
+
+        let q = self.rope.apply(&q, pos, N_HEAD)?;
+        let k = self.rope.apply(&k, pos, N_KV)?;
+
+        self.cache_k.clone().narrow(0, pos.clone(), 1i64)?.assign(&k)?;
+        self.cache_v.clone().narrow(0, pos.clone(), 1i64)?.assign(&v)?;
+
+        let kk = self.cache_k.narrow(0, 0i64, cache_len.clone())?.transpose(0, 1)?;
+        let vv = self.cache_v.narrow(0, 0i64, cache_len.clone())?.transpose(0, 1)?;
+        let rep = N_HEAD / N_KV;
+        let kk = kk
+            .unsqueeze(1)?
+            .expand([-1i64, rep, -1, -1])?
+            .reshape([Tensor::from(N_HEAD), cache_len.clone(), Tensor::from(HEAD_DIM)])?;
+        let vv = vv
+            .unsqueeze(1)?
+            .expand([-1i64, rep, -1, -1])?
+            .reshape([Tensor::from(N_HEAD), cache_len.clone(), Tensor::from(HEAD_DIM)])?;
+
+        let q = q.transpose(0, 1)?;
+        let out = q
+            .attention(&kk.transpose(1, 2)?, &vv, None, 0.0, DType::F32, DType::F32, DType::F32)?
+            .transpose(0, 1)?
+            .reshape([1, N_HEAD * HEAD_DIM])?;
+        let gate = gate.reshape([1, N_HEAD * HEAD_DIM])?;
+        let out = out * gate.sigmoid();
+        self.o.linear(&out)
+    }
+}
+
+enum Mixer {
+    Gdn(Gdn),
+    Full(Full),
+}
+
+impl Mixer {
+    fn tensors(&self, out: &mut Vec<Tensor>) {
+        match self {
+            Mixer::Gdn(g) => g.tensors(out),
+            Mixer::Full(f) => f.tensors(out),
+        }
+    }
+}
+
+struct Ple {
+    key: Weight,
+    value: Weight,
+    norm_key: Tensor,
+    norm_query: Tensor,
+    norm_conv: Tensor,
+    conv_w: Tensor,
+    conv_state: Tensor,
+}
+
+impl Ple {
+    fn tensors(&self, out: &mut Vec<Tensor>) {
+        self.key.tensors(out);
+        self.value.tensors(out);
+        out.push(self.norm_key.clone());
+        out.push(self.norm_query.clone());
+        out.push(self.norm_conv.clone());
+        out.push(self.conv_w.clone());
+        out.push(self.conv_state.clone());
+    }
+
+    fn forward(&mut self, x: &Tensor, row_blocks: &Tensor) -> Result<Tensor, ZyxError> {
+        let emb = row_blocks
+            .dequantize(QDType::IQ4_NL, DType::F32)?
+            .reshape([1, PLE_DIM])?;
+        let key = self.key.linear(&emb)?;
+        let value = self.value.linear(&emb)?;
+        let key = grouped_norm_2d(&key, &self.norm_key, EPS)?;
+        let query = grouped_norm_2d(x, &self.norm_query, EPS)?;
+        let key3 = key.reshape([1, STREAMS, HIDDEN])?;
+        let query3 = query.reshape([1, STREAMS, HIDDEN])?;
+        let s = (key3 * query3).sum_keepdim([-1])?;
+        let s = s * (1.0f32 / (HIDDEN as f32).sqrt());
+        let mag = s.abs().clamp(Tensor::from(1e-6f32), Tensor::from(1e30f32))?.sqrt();
+        let gate = (s.sign() * mag).sigmoid();
+        let value3 = value.reshape([1, 1, HIDDEN])?;
+        let gated = (value3 * gate).reshape([1, STREAM_WIDTH])?;
+        let normed = grouped_norm_2d(&gated, &self.norm_conv, EPS)?;
+        let padded = Tensor::cat([&self.conv_state, &normed], 0)?; // [past + 1, width]
+        let mut conv_out = padded.narrow(0, 0i64, 1i64)? * self.conv_w.narrow(1, 0i64, 1i64)?.t();
+        for j in 1..PLE_CONV {
+            conv_out = conv_out + padded.narrow(0, j * PLE_DILATION, 1i64)? * self.conv_w.narrow(1, j, 1i64)?.t();
+        }
+        let conv_out = conv_out.swish();
+        let new_state = padded.narrow(0, 1i64, PLE_PAST)?.contiguous()?;
+        self.conv_state.clone().assign(&new_state)?;
+        Ok(gated + conv_out)
+    }
+}
+
+struct ExpertHost {
+    gate: Tensor,
+    up: Tensor,
+    down: Tensor,
+    gate_qdtype: QDType,
+    up_qdtype: QDType,
+    down_qdtype: QDType,
+    gate_blocks: i64,
+    up_blocks: i64,
+    down_blocks: i64,
+}
+
+struct Moe {
+    gate_inp: Weight,
+    gate_inp_shexp: Weight,
+    gate_shexp: Weight,
+    up_shexp: Weight,
+    down_shexp: Weight,
+    host: ExpertHost,
+}
+
+impl Moe {
+    fn shared_tensors(&self, out: &mut Vec<Tensor>) {
+        self.gate_inp_shexp.tensors(out);
+        self.gate_shexp.tensors(out);
+        self.up_shexp.tensors(out);
+        self.down_shexp.tensors(out);
+    }
+
+    fn compute(
+        &self,
+        h: &Tensor,
+        x_after_attn: &Tensor,
+        w_ffn: &Tensor,
+        weights: &Tensor,
+        experts: &[CachedExpert],
+    ) -> Result<Tensor, ZyxError> {
+        let mut routed: Option<Tensor> = None;
+        for (i, e) in experts.iter().enumerate() {
+            let gate_w = QWeight { blocks: e.gate.clone(), qdtype: self.host.gate_qdtype, shape: vec![EXPERT_FF, HIDDEN] };
+            let up_w = QWeight { blocks: e.up.clone(), qdtype: self.host.up_qdtype, shape: vec![EXPERT_FF, HIDDEN] };
+            let down_w = QWeight { blocks: e.down.clone(), qdtype: self.host.down_qdtype, shape: vec![HIDDEN, EXPERT_FF] };
+            let gate = gate_w.linear(h)?;
+            let up = up_w.linear(h)?;
+            let act = gate.swish() * up;
+            let out = down_w.linear(&act)?;
+            let wi = weights.narrow(1, i as i64, 1i64)?;
+            let out = out * wi;
+            routed = Some(match routed {
+                Some(r) => r + out,
+                None => out,
+            });
+        }
+        let routed = routed.expect("eight routed experts");
+        let shared_gate = self.gate_shexp.linear(h)?;
+        let shared_up = self.up_shexp.linear(h)?;
+        let shared_act = shared_gate.swish() * shared_up;
+        let shared_out = self.down_shexp.linear(&shared_act)?;
+        let shared_scale = self.gate_inp_shexp.linear(h)?.sigmoid();
+        let ffn_out = routed + shared_out * shared_scale;
+        hyper_write(x_after_attn, &ffn_out, w_ffn)
+    }
+}
+
+#[derive(Clone)]
+struct CachedExpert {
+    gate: Tensor,
+    up: Tensor,
+    down: Tensor,
+}
+
+struct ExpertCache {
+    budget: usize,
+    tick: u64,
+    entries: HashMap<(usize, u32), (CachedExpert, u64)>,
+    hits: u64,
+    misses: u64,
+}
+
+impl ExpertCache {
+    fn new(budget: usize) -> Self {
+        Self {
+            budget,
+            tick: 0,
+            entries: HashMap::new(),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    fn get(
+        &mut self,
+        layer: usize,
+        expert: u32,
+        host: &ExpertHost,
+        dev: Dev,
+    ) -> Result<CachedExpert, ZyxError> {
+        let key = (layer, expert);
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some((entry, last)) = self.entries.get_mut(&key) {
+            *last = tick;
+            self.hits += 1;
+            return Ok(entry.clone());
+        }
+        self.misses += 1;
+        if self.entries.len() >= self.budget {
+            if let Some(cold) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last))| *last)
+                .map(|(k, _)| *k)
+            {
+                self.entries.remove(&cold);
+            }
+        }
+        let id = i64::from(expert);
+        let gate = host.gate.narrow(0, id * host.gate_blocks, host.gate_blocks)?.to(dev)?;
+        let up = host.up.narrow(0, id * host.up_blocks, host.up_blocks)?.to(dev)?;
+        let down = host.down.narrow(0, id * host.down_blocks, host.down_blocks)?.to(dev)?;
+        let entry = CachedExpert { gate, up, down };
+        self.entries.insert(key, (entry.clone(), tick));
+        Ok(entry)
+    }
+}
+
+struct Block {
+    hc_attn: Hyper,
+    hc_ffn: Hyper,
+    mixer: Mixer,
+    moe: Moe,
+    ple: Option<Ple>,
+    pre_plan: Option<FrozenTape>,
+    moe_plan: Option<FrozenTape>,
+}
+
+struct PreOut {
+    x_after_attn: Tensor,
+    h_ffn: Tensor,
+    w_ffn: Tensor,
+    router_weights: Tensor,
+    router_ids: Tensor,
+}
+
+impl Block {
+    fn pre_params(&self) -> Vec<Tensor> {
+        let mut out = Vec::new();
+        self.hc_attn.tensors(&mut out);
+        self.hc_ffn.tensors(&mut out);
+        self.mixer.tensors(&mut out);
+        self.moe.gate_inp.tensors(&mut out);
+        if let Some(ple) = &self.ple {
+            ple.tensors(&mut out);
+        }
+        out
+    }
+
+    fn moe_params(&self) -> Vec<Tensor> {
+        let mut out = Vec::new();
+        self.moe.shared_tensors(&mut out);
+        out
+    }
+
+    fn compute_pre(
+        &mut self,
+        x: &Tensor,
+        pos: &Tensor,
+        cache_len: &Tensor,
+        ple_blocks: Option<&Tensor>,
+    ) -> Result<PreOut, ZyxError> {
+        let streams = if let Some(ple) = &mut self.ple {
+            let rows = ple_blocks.expect("PLE row blocks input");
+            x + &ple.forward(x, rows)?
+        } else {
+            x.clone()
+        };
+        let (h, w_attn) = hyper_read(
+            &streams,
+            &self.hc_attn.norm,
+            &self.hc_attn.down,
+            &self.hc_attn.up,
+            self.hc_attn.inject.as_ref(),
+            EPS,
+        )?;
+        let w_attn = w_attn.expect("block attention inject");
+        let y = match &mut self.mixer {
+            Mixer::Gdn(g) => g.forward(&h, pos)?,
+            Mixer::Full(f) => f.forward(&h, pos, cache_len)?,
+        };
+        let x_after_attn = hyper_write(&streams, &y, &w_attn)?;
+        let (h_ffn, w_ffn) = hyper_read(
+            &x_after_attn,
+            &self.hc_ffn.norm,
+            &self.hc_ffn.down,
+            &self.hc_ffn.up,
+            self.hc_ffn.inject.as_ref(),
+            EPS,
+        )?;
+        let w_ffn = w_ffn.expect("block ffn inject");
+        let router_logits = self.moe.gate_inp.linear(&h_ffn)?;
+        let (topk_values, topk_ids) = router_logits.topk(EXPERT_USED as i64, 1)?;
+        let router_weights = topk_values.softmax([-1])?;
+        let router_ids = topk_ids.cast(DType::I32);
+        Ok(PreOut {
+            x_after_attn,
+            h_ffn,
+            w_ffn,
+            router_weights,
+            router_ids,
         })
     }
 
-    fn forward(&mut self, x: &Tensor, pos: &Tensor, seq: i64, layer_idx: i64, memory_manager: &mut ExpertMemoryManager) -> Result<Tensor, ZyxError> {
-        // GDN attention block
-        let h = self.norm.forward(x)?;
-        let keep = Tensor::from(1.0f32) - pos.equal(Tensor::from(0i64))?.cast(DType::F32);
-        let history = self.conv_state.clone() * keep.clone();
-        let state = self.state.clone() * keep;
-
-        // Dequantize weights on-the-fly (graph ops, fused by egraph).
-        let qkv_w = self.qkv.dequantize(DType::F32)?;
-        let gate_w = self.gate.dequantize(DType::F32)?;
-        let beta_w = self.beta.dequantize(DType::F32)?;
-        let alpha_w = self.alpha.dequantize(DType::F32)?;
-
-        let qkv = h.matmul(&qkv_w.t())?;
-        let z = h.matmul(&gate_w.t())?;
-        let beta = h.matmul(&beta_w.t())?;
-        let alpha = h.matmul(&alpha_w.t())?;
-
-        // Depthwise causal conv1d + SiLU
-        let conv_dim = qkv.resolve_shape()[1];
-        let cat = Tensor::cat(&[history, qkv], 0)?;
-        let mut mixed = Tensor::zeros([seq, conv_dim], DType::F32);
-        for k in 0..4i64 {
-            let window = cat.narrow(0, k, seq)?;
-            let weight = self.conv_w.narrow(1, k, 1)?.squeeze([1]);
-            mixed = mixed + (window * weight.unsqueeze(0)?);
+    fn pre_state_outputs(&self) -> Vec<Tensor> {
+        match &self.mixer {
+            Mixer::Gdn(g) => vec![g.conv_state.clone(), g.state.clone()],
+            Mixer::Full(f) => vec![f.cache_k.clone(), f.cache_v.clone()],
         }
-        mixed = mixed.swish();
+    }
 
-        let conv_state = cat.narrow(0, seq - 3, 3)?.contiguous()?;
-        self.conv_state.clone().assign(&conv_state)?;
-
-        // Split QKV and normalize
-        let k_heads = 32i64;
-        let head_dim = 4i64;
-        let k_dim = k_heads * head_dim;
-        let v_dim = 32i64 * head_dim;
-
-        let v = mixed.narrow(1, k_dim + k_dim, v_dim)?.reshape([seq, 32, head_dim])?;
-
-        // Delta rule SSM
-        let b = beta.sigmoid();
-        let g = (alpha + self.ssm_dt.clone()).softplus(1.0f32, 20.0f32) * self.ssm_a.clone();
-
-        // Simplified delta rule: core = v + state * g * b
-        // Full implementation would use delta_chunked or delta_step
-        let core = v.clone() + state.clone() * g.clone() * b.clone();
-        let new_state = state.clone() * g + v.clone() * b;
-        self.state.clone().assign(&new_state)?;
-
-        let core = core.reshape([seq, 32, head_dim])?;
-        let z = z.reshape([seq, 32, head_dim])?;
-        let normed = self.ssm_norm.forward(&core)?;
-        let normed = normed * z.swish();
-        let normed = normed.reshape([seq, 128])?;
-
-        let ssm_out_w = self.ssm_out.dequantize(DType::F32)?;
-        let o = normed.matmul(&ssm_out_w.t())?;
-        let attn_out = x + o;
-
-        // MoE FFN
-        let ffn_in = self.hc_ffn_norm.forward(&attn_out)?;
-        let gate_inp_w = self.gate_inp.dequantize(DType::F32)?;
-        let gate_inp_shexp_w = self.gate_inp_shexp.dequantize(DType::F32)?;
-        let gate_logits = ffn_in.matmul(&gate_inp_w.t())?;
-        let _shared_logits = ffn_in.matmul(&gate_inp_shexp_w.t())?;
-
-        // Expert selection (top-8) with softmax normalization
-        let (topk_values, expert_ids) = gate_logits.topk(EXPERT_USED, 1)?;
-        // Renormalize top-k weights (softmax over selected experts)
-        let topk_weights = topk_values.softmax([-1])?;
-
-        // Run shared expert
-        let gate_shexp_w = self.gate_shexp.dequantize(DType::F32)?;
-        let up_shexp_w = self.up_shexp.dequantize(DType::F32)?;
-        let down_shexp_w = self.down_shexp.dequantize(DType::F32)?;
-        let shared_gate = ffn_in.matmul(&gate_shexp_w.t())?;
-        let shared_up = ffn_in.matmul(&up_shexp_w.t())?;
-        let shared_act = shared_gate.swish() * shared_up;
-        let mut ffn_out = shared_act.matmul(&down_shexp_w.t())?;
-
-        // Run top-8 routed experts
-        // Expert weights are packed: [256 experts, 512, 2048] for gate/up, [256, 2048, 512] for down
-        let gate_exp_w = self.gate_exp.dequantize(DType::F32)?;
-        let up_exp_w = self.up_exp.dequantize(DType::F32)?;
-        let down_exp_w = self.down_exp.dequantize(DType::F32)?;
-
-        // Reshape to [256, 512, 2048] for gate/up, [256, 2048, 512] for down
-        let gate_exp_3d = gate_exp_w.reshape([EXPERT_COUNT, EXPERT_FFN, HIDDEN])?;
-        let up_exp_3d = up_exp_w.reshape([EXPERT_COUNT, EXPERT_FFN, HIDDEN])?;
-        let down_exp_3d = down_exp_w.reshape([EXPERT_COUNT, HIDDEN, EXPERT_FFN])?;
-
-        // Run top-8 routed experts in parallel (batched)
-        let expert_ids_vec = expert_ids.to_vec::<i32>()?;
-        let topk_weights_vec = topk_weights.reshape([EXPERT_USED])?.to_vec::<f32>()?;
-
-        // Compute expert outputs with proper cache hierarchy
-        let mut expert_outputs: Vec<Tensor> = Vec::with_capacity(EXPERT_USED as usize);
-
-        for expert_id_i32 in expert_ids_vec {
-            let expert_id = expert_id_i32 as i64;
-
-            // Track access
-            memory_manager.access(layer_idx, expert_id);
-
-            // Check if expert is in VRAM (cache hit)
-            let in_vram = memory_manager.is_in_vram(layer_idx, expert_id);
-
-            if !in_vram {
-                // Cache miss: promote to VRAM
-                // If VRAM is full, evict coldest expert first to make room
-                if memory_manager.is_full() {
-                    memory_manager.evict_coldest();
-                }
-                memory_manager.promote(layer_idx, expert_id);
+    fn forward_pre(
+        &mut self,
+        x: &Tensor,
+        pos: &Tensor,
+        cache_len: &Tensor,
+        ple_blocks: Option<&Tensor>,
+    ) -> Result<PreOut, ZyxError> {
+        if let Some(plan) = &self.pre_plan {
+            let mut inputs = vec![x, pos, cache_len];
+            if let Some(rows) = ple_blocks {
+                inputs.push(rows);
             }
-
-            // Extract weights (in real implementation, this would be VRAM-resident if promoted)
-            let gate_w = gate_exp_3d.narrow(0, expert_id, 1)?.squeeze([0]); // [512, 2048]
-            let up_w = up_exp_3d.narrow(0, expert_id, 1)?.squeeze([0]); // [512, 2048]
-            let down_w = down_exp_3d.narrow(0, expert_id, 1)?.squeeze([0]); // [2048, 512]
-
-            // Run expert FFN (dequant happens as part of matmul, fused by egraph)
-            let gate = ffn_in.matmul(&gate_w.t())?;
-            let up = ffn_in.matmul(&up_w.t())?;
-            let act = gate.swish() * up;
-            let expert_out = act.matmul(&down_w.t())?;
-
-            expert_outputs.push(expert_out);
+            let res = plan.replay(inputs)?;
+            return Ok(PreOut {
+                x_after_attn: res[0].clone(),
+                h_ffn: res[1].clone(),
+                w_ffn: res[2].clone(),
+                router_weights: res[3].clone(),
+                router_ids: res[4].clone(),
+            });
         }
+        let params = self.pre_params();
+        let tape = Tape::new(params.iter())?;
+        tape.add(x)?;
+        tape.add(pos)?;
+        tape.add(cache_len)?;
+        if let Some(rows) = ple_blocks {
+            tape.add(rows)?;
+        }
+        let out = self.compute_pre(x, pos, cache_len, ple_blocks)?;
+        let mut outputs = vec![
+            out.x_after_attn.clone(),
+            out.h_ffn.clone(),
+            out.w_ffn.clone(),
+            out.router_weights.clone(),
+            out.router_ids.clone(),
+        ];
+        outputs.extend(self.pre_state_outputs());
+        let plan = {
+            let mut inputs = vec![x, pos, cache_len];
+            if let Some(rows) = ple_blocks {
+                inputs.push(rows);
+            }
+            tape.freeze(inputs, &outputs)?
+        };
+        let mut inputs = vec![x, pos, cache_len];
+        if let Some(rows) = ple_blocks {
+            inputs.push(rows);
+        }
+        let res = plan.replay(inputs)?;
+        let out = PreOut {
+            x_after_attn: res[0].clone(),
+            h_ffn: res[1].clone(),
+            w_ffn: res[2].clone(),
+            router_weights: res[3].clone(),
+            router_ids: res[4].clone(),
+        };
+        self.pre_plan = Some(plan);
+        Ok(out)
+    }
 
-        // Stack expert outputs: [seq, 8, hidden]
-        let expert_stack = Tensor::stack_axis(&expert_outputs, 1i32)?;
-
-        // Weight by routing probabilities: [seq, 8, hidden] * [seq, 8, 1]
-        let weights_reshaped = Tensor::from(topk_weights_vec.clone())
-            .reshape([1, EXPERT_USED, 1])?
-            .expand([seq, EXPERT_USED, 1])?;
-        let weighted = expert_stack * weights_reshaped;
-
-        // Sum across expert dimension: [seq, hidden]
-        let ffn_routed = weighted.sum_keepdim([1i32])?.squeeze([1i32]);
-
-        ffn_out = ffn_out + ffn_routed;
-
-        Ok(attn_out + ffn_out)
+    fn forward_moe(
+        &mut self,
+        x_after_attn: &Tensor,
+        h_ffn: &Tensor,
+        w_ffn: &Tensor,
+        weights: &Tensor,
+        experts: &[CachedExpert],
+    ) -> Result<Tensor, ZyxError> {
+        if let Some(plan) = &self.moe_plan {
+            let mut inputs = vec![x_after_attn.clone(), h_ffn.clone(), w_ffn.clone(), weights.clone()];
+            for e in experts {
+                inputs.push(e.gate.clone());
+                inputs.push(e.up.clone());
+                inputs.push(e.down.clone());
+            }
+            let res = plan.replay(inputs.iter())?;
+            return Ok(res[0].clone());
+        }
+        let params = self.moe_params();
+        let tape = Tape::new(params.iter())?;
+        let mut inputs = vec![x_after_attn.clone(), h_ffn.clone(), w_ffn.clone(), weights.clone()];
+        for e in experts {
+            inputs.push(e.gate.clone());
+            inputs.push(e.up.clone());
+            inputs.push(e.down.clone());
+        }
+        for t in &inputs {
+            tape.add(t)?;
+        }
+        let out = self.moe.compute(h_ffn, x_after_attn, w_ffn, weights, experts)?;
+        let plan = tape.freeze(inputs.iter(), [&out])?;
+        let res = plan.replay(inputs.iter())?;
+        self.moe_plan = Some(plan);
+        Ok(res[0].clone())
     }
 }
 
-/// Memory tier for expert placement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MemoryTier {
-    Host,
-    VRAM,
+struct NgramHash {
+    multipliers: Vec<u64>,
+    offsets: Vec<u64>,
+    vocab_sizes: Vec<u64>,
+    heads_per_ngram: usize,
+    ngram: usize,
+    eos: u32,
+    history: Vec<u32>,
 }
 
-/// Expert hotness tracking and memory placement.
-pub struct ExpertMemoryManager {
-    /// Access counts per expert (layer_idx, expert_id) -> count.
-    access_counts: HashMap<(i64, i64), u64>,
-    /// Current placement: (layer_idx, expert_id) -> tier.
-    placements: HashMap<(i64, i64), MemoryTier>,
-    /// Maximum experts in VRAM (budget).
-    pub vram_budget: usize,
-    /// Currently promoted experts (in VRAM).
-    promoted: std::collections::HashSet<(i64, i64)>,
-}
-
-impl ExpertMemoryManager {
-    /// Check if an expert is currently in VRAM.
-    pub fn is_in_vram(&self, layer_idx: i64, expert_id: i64) -> bool {
-        self.promoted.contains(&(layer_idx, expert_id))
+impl NgramHash {
+    fn new(meta: &GGUFMetadata) -> Result<Self, ZyxError> {
+        let multipliers = meta.ints("qwen4exp.ple.layer_multipliers")?.into_iter().map(|v| v as u64).collect::<Vec<_>>();
+        let offsets = meta.ints("qwen4exp.ple.head_offsets")?.into_iter().map(|v| v as u64).collect::<Vec<_>>();
+        let vocab_sizes = meta.ints("qwen4exp.ple.head_vocab_sizes")?.into_iter().map(|v| v as u64).collect::<Vec<_>>();
+        let heads_per_ngram = meta.int("qwen4exp.ple.heads_per_ngram")? as usize;
+        let ngram = meta.int("qwen4exp.ple.ngram_size")? as usize;
+        let eos = meta.int("qwen4exp.ple.eos_token_id")? as u32;
+        let history = vec![eos; ngram - 1];
+        Ok(Self {
+            multipliers,
+            offsets,
+            vocab_sizes,
+            heads_per_ngram,
+            ngram,
+            eos,
+            history,
+        })
     }
 
-    /// Check if VRAM budget is full.
-    pub fn is_full(&self) -> bool {
-        self.promoted.len() >= self.vram_budget
-    }
-
-    /// Promote an expert to VRAM.
-    /// Assumes VRAM is not full (call is_full() and evict_coldest() first if needed).
-    pub fn promote(&mut self, layer_idx: i64, expert_id: i64) {
-        let key = (layer_idx, expert_id);
-        self.promoted.insert(key);
-        self.placements.insert(key, MemoryTier::VRAM);
-    }
-
-    /// Evict the coldest expert (lowest access count) from VRAM.
-    /// Returns the evicted expert, or None if VRAM is empty.
-    pub fn evict_coldest(&mut self) -> Option<(i64, i64)> {
-        if self.promoted.is_empty() {
-            return None;
+    fn row_ids(&mut self, token: u32) -> Vec<u64> {
+        let mut shifted = vec![token as u64; self.ngram];
+        let mut cut = false;
+        for p in 1..self.ngram {
+            let back = self.history[self.ngram - 1 - p];
+            cut |= back == self.eos;
+            shifted[p] = if cut { self.eos } else { back } as u64;
         }
-
-        // Find expert with lowest access count.
-        let coldest = self.promoted.iter()
-            .map(|&key| (key, self.access_counts.get(&key).copied().unwrap_or(0)))
-            .min_by_key(|&(_, count)| count)
-            .map(|(key, _)| key)?;
-
-        self.promoted.remove(&coldest);
-        self.placements.insert(coldest, MemoryTier::Host);
-        Some(coldest)
-    }
-}
-
-impl ExpertMemoryManager {
-    fn new(vram_budget: usize) -> Self {
-        Self {
-            access_counts: HashMap::new(),
-            placements: HashMap::new(),
-            vram_budget,
-            promoted: std::collections::HashSet::new(),
+        let mut mixed = shifted[0].wrapping_mul(self.multipliers[0]);
+        let mut out = Vec::with_capacity(self.offsets.len());
+        for order in 2..=self.ngram {
+            mixed ^= shifted[order - 1].wrapping_mul(self.multipliers[order - 1]);
+            let start = (order - 2) * self.heads_per_ngram;
+            let end = (order - 1) * self.heads_per_ngram;
+            for h in start..end {
+                out.push(mixed % self.vocab_sizes[h] + self.offsets[h]);
+            }
         }
-    }
-
-    /// Record an access to an expert and return its current tier.
-    fn access(&mut self, layer_idx: i64, expert_id: i64) -> MemoryTier {
-        let key = (layer_idx, expert_id);
-        *self.access_counts.entry(key).or_insert(0) += 1;
-
-        // Check if this expert is currently promoted.
-        if self.promoted.contains(&key) {
-            return MemoryTier::VRAM;
+        self.history.rotate_left(1);
+        if let Some(last) = self.history.last_mut() {
+            *last = token;
         }
-
-        MemoryTier::Host
-    }
-
-
-
-    /// Demote all experts except the top-K by access count.
-    fn demote_cold(&mut self, keep_top_k: usize) {
-        if self.promoted.len() <= keep_top_k {
-            return;
-        }
-
-        // Sort by access count descending.
-        let mut ranked: Vec<_> = self.promoted.iter()
-            .map(|&key| (key, self.access_counts.get(&key).copied().unwrap_or(0)))
-            .collect();
-        ranked.sort_by(|a, b| b.1.cmp(&a.1));
-
-        // Keep top-K, demote the rest.
-        let to_demote: std::collections::HashSet<_> = ranked.iter()
-            .skip(keep_top_k)
-            .map(|(key, _)| *key)
-            .collect();
-
-        for key in to_demote {
-            self.promoted.remove(&key);
-            self.placements.insert(key, MemoryTier::Host);
-        }
+        out
     }
 }
 
-/// Per-layer tape cache: layer_idx -> frozen tape.
-/// Each layer has its own tape that can be frozen once and replayed.
-pub struct LayerTapeCache {
-    tapes: HashMap<i64, FrozenTape>,
+struct EngramTable {
+    blocks: Tensor,
 }
 
-impl LayerTapeCache {
-    fn new() -> Self {
-        Self { tapes: HashMap::new() }
-    }
-
-    fn get_or_build(&mut self, layer_idx: i64, block: &mut Qwen4Block, x: &Tensor, pos: &Tensor, seq: i64, memory_manager: &mut ExpertMemoryManager) -> Result<Tensor, ZyxError> {
-        // If we have a frozen tape for this layer, replay it.
-        if let Some(frozen) = self.tapes.get(&layer_idx) {
-            let outputs = frozen.replay([x, pos])?;
-            return Ok(outputs[0].clone());
-        }
-
-        // Otherwise, build a new tape for this layer.
-        // Dequantize QWeight fields for the tape (the dequant is part of the graph).
-        let qkv_w = block.qkv.dequantize(DType::F32)?;
-        let gate_w = block.gate.dequantize(DType::F32)?;
-        let beta_w = block.beta.dequantize(DType::F32)?;
-        let alpha_w = block.alpha.dequantize(DType::F32)?;
-        let ssm_out_w = block.ssm_out.dequantize(DType::F32)?;
-
-        // Debug: print shapes before creating tape.
-        eprintln!("Tape inputs:");
-        eprintln!("  x: {:?}", x.resolve_shape());
-        eprintln!("  pos: {:?}", pos.resolve_shape());
-        eprintln!("  norm.weight: {:?}", block.norm.weight.resolve_shape());
-        eprintln!("  qkv_w: {:?}", qkv_w.resolve_shape());
-        eprintln!("  gate_w: {:?}", gate_w.resolve_shape());
-        eprintln!("  beta_w: {:?}", beta_w.resolve_shape());
-        eprintln!("  alpha_w: {:?}", alpha_w.resolve_shape());
-        eprintln!("  conv_w: {:?}", block.conv_w.resolve_shape());
-        eprintln!("  ssm_a: {:?}", block.ssm_a.resolve_shape());
-        eprintln!("  ssm_dt: {:?}", block.ssm_dt.resolve_shape());
-        eprintln!("  ssm_norm.weight: {:?}", block.ssm_norm.weight.resolve_shape());
-        eprintln!("  ssm_out_w: {:?}", ssm_out_w.resolve_shape());
-
-        let tape = zyx::Tape::new([x, pos, &block.norm.weight, &qkv_w, &gate_w, &beta_w, &alpha_w, &block.conv_w, &block.ssm_a, &block.ssm_dt, &block.ssm_norm.weight, &ssm_out_w])?;
-
-        let output = block.forward(x, pos, seq, layer_idx, memory_manager)?;
-        let frozen = tape.freeze([x, pos], [&output])?;
-        self.tapes.insert(layer_idx, frozen);
-
-        Ok(output)
+impl EngramTable {
+    fn lookup_blocks(&self, ids: &[u64], dev: Dev) -> Result<Tensor, ZyxError> {
+        let rows = Tensor::from(ids);
+        let starts = rows.reshape([PLE_HEADS as i64, 1i64])? * 4i64;
+        let offs = Tensor::arange(0i64, 4i64, 1i64)?.reshape([1i64, 4i64])?;
+        let index = (starts + offs).reshape([PLE_BLOCKS_PER_TOKEN as i64])?.cast(DType::I32);
+        self.blocks.index_select(0, index)?.to(dev)
     }
 }
 
-/// Qwen4-35B-A3B model.
+fn load_engram<B: AsRef<Path>>(path: B) -> Result<EngramTable, ZyxError> {
+    let (_, mut tensors) = Tensor::load_gguf(path)?;
+    let t = tensors
+        .remove("per_layer_token_embd.weight")
+        .ok_or_else(|| ZyxError::parse_error("engram gguf is missing per_layer_token_embd.weight".into()))?;
+    if t.dtype() != DType::U8 {
+        return Err(ZyxError::parse_error("engram table is not quantized U8".into()));
+    }
+    let shape = t.resolve_shape();
+    if shape != [PLE_TABLE_ROWS * 4, 18] {
+        return Err(ZyxError::parse_error(format!("engram table shape {shape:?}").into()));
+    }
+    Ok(EngramTable { blocks: t.to(Dev::C)? })
+}
+
 pub struct Qwen4 {
+    dev: Dev,
     blocks: Vec<Block>,
     emb: QWeight,
-    output: QWeight,
-    output_norm: RMSNorm,
-    tape_cache: LayerTapeCache,
-    memory_manager: ExpertMemoryManager,
+    emb_blocks_per_token: i64,
+    output: Weight,
+    hc_head: Hyper,
+    cache: ExpertCache,
+    max_context: i64,
+    pos: i64,
+    engram: EngramTable,
+    ngram: NgramHash,
+    embed_plan: Option<FrozenTape>,
+    head_plan: Option<FrozenTape>,
 }
 
 impl Qwen4 {
-    /// Load model from GGUF.
-    pub fn from_gguf<P: AsRef<Path>>(path: P) -> Result<Self, ZyxError> {
-        let (_metadata, tensors) = Tensor::load_gguf(path)?;
+    pub fn from_gguf(
+        trunk_path: impl AsRef<Path>,
+        engram_path: impl AsRef<Path>,
+        max_context: i64,
+        hot_experts: usize,
+    ) -> Result<Self, ZyxError> {
+        if hot_experts == 0 {
+            return Err(ZyxError::parse_error("hot_experts must be positive".into()));
+        }
+        let (metadata, mut host) = Tensor::load_gguf(trunk_path)?;
+        let block_count = metadata.int("qwen4exp.block_count")?;
+        if block_count != N_BLOCKS {
+            return Err(ZyxError::parse_error(format!("block_count {block_count}, expected {N_BLOCKS}").into()));
+        }
+        let engram = load_engram(&engram_path)?;
+        let ngram = NgramHash::new(&metadata)?;
+        let dev = compute_device();
 
-        // Use CPU device (model is too large for most GPUs)
-        let dev = zyx::Dev::C;
-        let mut weights = HashMap::new();
-        for (name, tensor) in tensors {
-            weights.insert(name, tensor.to(dev)?);
+        fn take_weight(
+            host: &mut HashMap<String, Tensor>,
+            name: &str,
+            shape: Vec<i64>,
+            dev: Dev,
+        ) -> Result<Weight, ZyxError> {
+            let t = host
+                .remove(name)
+                .ok_or_else(|| ZyxError::parse_error(format!("gguf is missing tensor `{name}`").into()))?;
+            from_gguf_tensor(t, shape, dev)
+        }
+        fn take_f32(host: &mut HashMap<String, Tensor>, name: &str, dev: Dev) -> Result<Tensor, ZyxError> {
+            let t = host
+                .remove(name)
+                .ok_or_else(|| ZyxError::parse_error(format!("gguf is missing tensor `{name}`").into()))?;
+            move_tensor(t, dev)
+        }
+        fn take_expert(
+            host: &mut HashMap<String, Tensor>,
+            name: &str,
+        ) -> Result<(Tensor, QDType, i64), ZyxError> {
+            let t = host
+                .remove(name)
+                .ok_or_else(|| ZyxError::parse_error(format!("gguf is missing tensor `{name}`").into()))?;
+            if t.dtype() != DType::U8 {
+                return Err(ZyxError::parse_error(format!("{name} is not quantized").into()));
+            }
+            let shape = t.resolve_shape();
+            if shape.len() != 2 {
+                return Err(ZyxError::parse_error(format!("{name} is not rank-2 blocks").into()));
+            }
+            let row_bytes = shape[1];
+            let qdtype = detect_qdtype(row_bytes).ok_or_else(|| {
+                ZyxError::parse_error(format!("{name}: unsupported quant row {row_bytes}").into())
+            })?;
+            let total_blocks = shape[0];
+            let blocks_per_expert = total_blocks / EXPERT_COUNT;
+            let expected = (EXPERT_FF * HIDDEN) / qdtype.elems_per_block();
+            if blocks_per_expert != expected {
+                return Err(ZyxError::parse_error(
+                    format!("{name}: {blocks_per_expert} blocks/expert, expected {expected}").into(),
+                ));
+            }
+            Ok((t.to(Dev::C)?, qdtype, blocks_per_expert))
         }
 
-        // Embedding: [248320, 2048] (vocab_size, hidden)
-        let emb = QWeight::from_gguf(
-            weights.get("token_embd.weight")
-                .cloned()
-                .ok_or_else(|| ZyxError::ShapeError("Missing token_embd.weight".into()))?,
-            vec![248320, 2048]
-        )?;
-        // Output: [248320, 2048] (same as embedding)
-        let output = QWeight::from_gguf(
-            weights.get("output.weight")
-                .cloned()
-                .ok_or_else(|| ZyxError::ShapeError("Missing output.weight".into()))?,
-            vec![248320, 2048]
-        )?;
-        let output_norm_weight = weights
-            .get("output_hc_norm.weight")
-            .cloned()
-            .ok_or_else(|| ZyxError::ShapeError("Missing output_hc_norm.weight".into()))?;
-        let output_norm = RMSNorm { weight: output_norm_weight, eps: 1e-6 };
+        let emb_blocks = host
+            .remove("token_embd.weight")
+            .ok_or_else(|| ZyxError::parse_error("missing token_embd.weight".into()))?;
+        let emb_bshape = emb_blocks.resolve_shape();
+        let emb_qdtype = detect_qdtype(emb_bshape[1])
+            .ok_or_else(|| ZyxError::parse_error("unknown token_embd quant".into()))?;
+        let emb = QWeight::new(emb_blocks.to(dev)?, emb_qdtype, vec![VOCAB, HIDDEN])?;
+        let emb_blocks_per_token = HIDDEN / emb_qdtype.elems_per_block();
 
-        let mut blocks = Vec::new();
+        let output = take_weight(&mut host, "output.weight", vec![VOCAB, HIDDEN], dev)?;
+
+        let hc_head = Hyper {
+            norm: take_f32(&mut host, "output_hc_norm.weight", dev)?,
+            down: take_weight(&mut host, "output_hc_down.weight", vec![HC_LOWRANK, STREAM_WIDTH], dev)?,
+            up: take_weight(&mut host, "output_hc_up.weight", vec![STREAM_WIDTH, HC_LOWRANK], dev)?,
+            inject: None,
+        };
+
+        let rope = Rope::new(max_context, dev)?;
+        let mut blocks = Vec::with_capacity(N_BLOCKS as usize);
         for i in 0..N_BLOCKS {
             let pre = format!("blk.{i}.");
+            let add = |name: &str| format!("{pre}{name}");
 
-            // Helper to load a QWeight with explicit logical shape.
-            let load_quant = |name: &str, shape: Vec<i64>| -> Result<QWeight, ZyxError> {
-                let tensor = weights.get(&(pre.to_string() + name))
-                    .ok_or_else(|| ZyxError::ShapeError(format!("missing {pre}{name}").into()))?
-                    .clone();
-                QWeight::from_gguf(tensor, shape)
-            };
-
-            // Helper to load a dense tensor.
-            let load_tensor = |name: &str| -> Result<Tensor, ZyxError> {
-                weights.get(&(pre.to_string() + name))
-                    .cloned()
-                    .ok_or_else(|| ZyxError::ShapeError(format!("missing {pre}{name}").into()))
-            };
-
-            // Load shared weights (FFN + hyper connections).
-            let gate_inp = load_quant("ffn_gate_inp.weight", vec![256, 2048])?;
-            let gate_inp_shexp = load_quant("ffn_gate_inp_shexp.weight", vec![1, 2048])?;
-            let gate_exp = load_quant("ffn_gate_exps.weight", vec![256, 512, 2048])?;
-            let up_exp = load_quant("ffn_up_exps.weight", vec![256, 512, 2048])?;
-            let down_exp = load_quant("ffn_down_exps.weight", vec![256, 2048, 512])?;
-            let gate_shexp = load_quant("ffn_gate_shexp.weight", vec![512, 2048])?;
-            let up_shexp = load_quant("ffn_up_shexp.weight", vec![512, 2048])?;
-            let down_shexp = load_quant("ffn_down_shexp.weight", vec![2048, 512])?;
-            let hc_attn_norm_weight = load_tensor("hc_attn_norm.weight")?;
-            let hc_attn_inject = load_quant("hc_attn_inject.weight", vec![2048, 2048])?;
-            let hc_attn_up = load_quant("hc_attn_up.weight", vec![2048, 2048])?;
-            let hc_attn_down = load_quant("hc_attn_down.weight", vec![2048, 2048])?;
-            let hc_ffn_norm_weight = load_tensor("hc_ffn_norm.weight")?;
-            let hc_ffn_inject = load_quant("hc_ffn_inject.weight", vec![2048, 2048])?;
-            let hc_ffn_up = load_quant("hc_ffn_up.weight", vec![2048, 2048])?;
-            let hc_ffn_down = load_quant("hc_ffn_down.weight", vec![2048, 2048])?;
-
-            if is_full_attention(i) {
-                // Full attention block.
-                let block = FullAttentionBlock::new(
+            let hc_attn = Hyper {
+                norm: take_f32(&mut host, &add("hc_attn_norm.weight"), dev)?,
+                down: take_weight(&mut host, &add("hc_attn_down.weight"), vec![HC_LOWRANK, STREAM_WIDTH], dev)?,
+                up: take_weight(&mut host, &add("hc_attn_up.weight"), vec![STREAM_WIDTH, HC_LOWRANK], dev)?,
+                inject: Some(take_weight(
+                    &mut host,
+                    &add("hc_attn_inject.weight"),
+                    vec![STREAMS, STREAM_WIDTH],
                     dev,
-                    8192,  // max_context
-                    load_quant("attn_q.weight", vec![2048, 2048])?,
-                    load_quant("attn_k.weight", vec![512, 2048])?,
-                    load_quant("attn_v.weight", vec![512, 2048])?,
-                    load_quant("attn_output.weight", vec![2048, 2048])?,
-                    load_tensor("attn_q_norm.weight")?,
-                    load_tensor("attn_k_norm.weight")?,
-                    gate_inp,
-                    gate_inp_shexp,
-                    gate_exp,
-                    up_exp,
-                    down_exp,
-                    gate_shexp,
-                    up_shexp,
-                    down_shexp,
-                    hc_attn_norm_weight.clone(),
-                    hc_attn_inject,
-                    hc_attn_up,
-                    hc_attn_down,
-                    hc_ffn_norm_weight,
-                    hc_ffn_inject,
-                    hc_ffn_up,
-                    hc_ffn_down,
-                )?;
-                blocks.push(Block::Full(block));
+                )?),
+            };
+            let hc_ffn = Hyper {
+                norm: take_f32(&mut host, &add("hc_ffn_norm.weight"), dev)?,
+                down: take_weight(&mut host, &add("hc_ffn_down.weight"), vec![HC_LOWRANK, STREAM_WIDTH], dev)?,
+                up: take_weight(&mut host, &add("hc_ffn_up.weight"), vec![STREAM_WIDTH, HC_LOWRANK], dev)?,
+                inject: Some(take_weight(
+                    &mut host,
+                    &add("hc_ffn_inject.weight"),
+                    vec![STREAMS, STREAM_WIDTH],
+                    dev,
+                )?),
+            };
+
+            let mixer = if (i + 1) % FULL_ATTN_INTERVAL == 0 {
+                Mixer::Full(Full {
+                    q: take_weight(&mut host, &add("attn_q.weight"), vec![2 * N_HEAD * HEAD_DIM, HIDDEN], dev)?,
+                    k: take_weight(&mut host, &add("attn_k.weight"), vec![N_KV * HEAD_DIM, HIDDEN], dev)?,
+                    v: take_weight(&mut host, &add("attn_v.weight"), vec![N_KV * HEAD_DIM, HIDDEN], dev)?,
+                    o: take_weight(&mut host, &add("attn_output.weight"), vec![HIDDEN, N_HEAD * HEAD_DIM], dev)?,
+                    q_norm: take_f32(&mut host, &add("attn_q_norm.weight"), dev)?,
+                    k_norm: take_f32(&mut host, &add("attn_k_norm.weight"), dev)?,
+                    cache_k: Tensor::zeros([max_context, N_KV, HEAD_DIM], DType::F32).contiguous()?.to(dev)?,
+                    cache_v: Tensor::zeros([max_context, N_KV, HEAD_DIM], DType::F32).contiguous()?.to(dev)?,
+                    rope: Rope { cos: rope.cos.clone(), sin: rope.sin.clone() },
+                })
             } else {
-                // GDN block.
-                let block = Qwen4Block::new(
-                    dev,
-                    hc_attn_norm_weight.clone(),
-                    load_quant("attn_qkv.weight", vec![8192, 2048])?,
-                    load_quant("attn_gate.weight", vec![8192, 2048])?,
-                    load_quant("ssm_beta.weight", vec![32, 2048])?,
-                    load_quant("ssm_alpha.weight", vec![32, 2048])?,
-                    load_tensor("ssm_conv1d.weight")?,
-                    load_tensor("ssm_a")?,
-                    load_tensor("ssm_dt.bias")?,
-                    load_tensor("ssm_norm.weight")?,
-                    load_quant("ssm_out.weight", vec![2048, 128])?,
-                    gate_inp,
-                    gate_inp_shexp,
-                    gate_exp,
-                    up_exp,
-                    down_exp,
-                    gate_shexp,
-                    up_shexp,
-                    down_shexp,
-                    hc_attn_norm_weight,
-                    hc_attn_inject,
-                    hc_attn_up,
-                    hc_attn_down,
-                    hc_ffn_norm_weight,
-                    hc_ffn_inject,
-                    hc_ffn_up,
-                    hc_ffn_down,
-                )?;
-                blocks.push(Block::GDN(block));
-            }
+                Mixer::Gdn(Gdn {
+                    qkv: take_weight(&mut host, &add("attn_qkv.weight"), vec![GDN_CONV_DIM, HIDDEN], dev)?,
+                    gate: take_weight(&mut host, &add("attn_gate.weight"), vec![GDN_VALUE_DIM, HIDDEN], dev)?,
+                    beta: take_weight(&mut host, &add("ssm_beta.weight"), vec![GDN_V_HEADS, HIDDEN], dev)?,
+                    alpha: take_weight(&mut host, &add("ssm_alpha.weight"), vec![GDN_V_HEADS, HIDDEN], dev)?,
+                    conv_w: take_f32(&mut host, &add("ssm_conv1d.weight"), dev)?,
+                    ssm_a: take_f32(&mut host, &add("ssm_a"), dev)?,
+                    ssm_dt: take_f32(&mut host, &add("ssm_dt.bias"), dev)?,
+                    ssm_norm: take_f32(&mut host, &add("ssm_norm.weight"), dev)?,
+                    ssm_out: take_weight(&mut host, &add("ssm_out.weight"), vec![HIDDEN, GDN_VALUE_DIM], dev)?,
+                    conv_state: Tensor::zeros([GDN_CONV - 1, GDN_CONV_DIM], DType::F32).contiguous()?.to(dev)?,
+                    state: Tensor::zeros([GDN_V_HEADS, GDN_STATE, GDN_STATE], DType::F32).contiguous()?.to(dev)?,
+                })
+            };
+
+            let gate_inp = take_weight(&mut host, &add("ffn_gate_inp.weight"), vec![EXPERT_COUNT, HIDDEN], dev)?;
+            let gate_inp_shexp = take_weight(&mut host, &add("ffn_gate_inp_shexp.weight"), vec![1, HIDDEN], dev)?;
+            let gate_shexp = take_weight(&mut host, &add("ffn_gate_shexp.weight"), vec![SHARED_FF, HIDDEN], dev)?;
+            let up_shexp = take_weight(&mut host, &add("ffn_up_shexp.weight"), vec![SHARED_FF, HIDDEN], dev)?;
+            let down_shexp = take_weight(&mut host, &add("ffn_down_shexp.weight"), vec![HIDDEN, SHARED_FF], dev)?;
+            let (gate_exp, gate_qdtype, gate_blocks) = take_expert(&mut host, &add("ffn_gate_exps.weight"))?;
+            let (up_exp, up_qdtype, up_blocks) = take_expert(&mut host, &add("ffn_up_exps.weight"))?;
+            let (down_exp, down_qdtype, down_blocks) = take_expert(&mut host, &add("ffn_down_exps.weight"))?;
+            let moe = Moe {
+                gate_inp,
+                gate_inp_shexp,
+                gate_shexp,
+                up_shexp,
+                down_shexp,
+                host: ExpertHost {
+                    gate: gate_exp,
+                    up: up_exp,
+                    down: down_exp,
+                    gate_qdtype,
+                    up_qdtype,
+                    down_qdtype,
+                    gate_blocks,
+                    up_blocks,
+                    down_blocks,
+                },
+            };
+
+            let ple = if i as usize == PLE_LAYER {
+                Some(Ple {
+                    key: take_weight(&mut host, &add("ple_key.weight"), vec![STREAM_WIDTH, PLE_DIM], dev)?,
+                    value: take_weight(&mut host, &add("ple_value.weight"), vec![HIDDEN, PLE_DIM], dev)?,
+                    norm_key: take_f32(&mut host, &add("ple_norm_key.weight"), dev)?,
+                    norm_query: take_f32(&mut host, &add("ple_norm_query.weight"), dev)?,
+                    norm_conv: take_f32(&mut host, &add("ple_norm_conv.weight"), dev)?,
+                    conv_w: take_f32(&mut host, &add("ple_conv1d.weight"), dev)?,
+                    conv_state: Tensor::zeros([PLE_PAST, STREAM_WIDTH], DType::F32).contiguous()?.to(dev)?,
+                })
+            } else {
+                None
+            };
+
+            blocks.push(Block {
+                hc_attn,
+                hc_ffn,
+                mixer,
+                moe,
+                ple,
+                pre_plan: None,
+                moe_plan: None,
+            });
         }
 
-        // Memory manager: budget for ~100 experts in VRAM (tunable).
-        let memory_manager = ExpertMemoryManager::new(100);
-
         Ok(Self {
+            dev,
             blocks,
             emb,
+            emb_blocks_per_token,
             output,
-            output_norm,
-            tape_cache: LayerTapeCache::new(),
-            memory_manager,
+            hc_head,
+            cache: ExpertCache::new(hot_experts),
+            max_context,
+            pos: 0,
+            engram,
+            ngram,
+            embed_plan: None,
+            head_plan: None,
         })
     }
 
-    /// Forward pass for one sequence.
-    pub fn forward(&mut self, input_ids: &Tensor, pos: &Tensor, seq: i64) -> Result<Tensor, ZyxError> {
-        // Embedding lookup: gather blocks by token ID, then dequantize.
-        // input_ids has shape [seq], emb has shape [vocab, hidden].
-        // Each token's embedding spans multiple blocks (hidden / elems_per_block).
-        match &self.emb {
-            QWeight::Dense(t) => {
-                let mut x = t.index_select(0, input_ids)?;
-                x = x.reshape([seq, HIDDEN])?;
-                self.forward_impl(x, pos, seq)
-            }
-            QWeight::Quant { blocks, qdtype, shape: _ } => {
-                // Calculate blocks per token.
-                let elems_per_block = qdtype.elems_per_block();
-                let blocks_per_token = HIDDEN / elems_per_block;
-
-                // For each token ID, calculate which blocks correspond to its embedding.
-                let row = input_ids.reshape([seq, 1])? * blocks_per_token;
-                let col = Tensor::arange(0, blocks_per_token, 1)?;
-                let index = (row + col).reshape([seq * blocks_per_token])?;
-
-                // Select the blocks and dequantize.
-                let picked = blocks.index_select(0, index)?;
-                let emb_w = picked.dequantize(*qdtype, DType::F32)?;
-                let x = emb_w.reshape([seq, HIDDEN])?;
-                self.forward_impl(x, pos, seq)
-            }
+    fn embed(&mut self, token: u32) -> Result<Tensor, ZyxError> {
+        let ids = Tensor::from(token as i64).to(self.dev)?;
+        if let Some(plan) = &self.embed_plan {
+            return Ok(plan.replay([&ids])?.remove(0));
         }
+        let params = vec![self.emb.blocks.clone()];
+        let tape = Tape::new(params.iter())?;
+        tape.add(&ids)?;
+        let out = self.embed_compute(&ids)?;
+        let plan = tape.freeze([&ids], [&out])?;
+        let res = plan.replay([&ids])?.remove(0);
+        self.embed_plan = Some(plan);
+        Ok(res)
     }
 
-    fn forward_impl(&mut self, mut x: Tensor, pos: &Tensor, seq: i64) -> Result<Tensor, ZyxError> {
-        // Run through all blocks with per-layer tape caching
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            match block {
-                Block::GDN(b) => {
-                    x = self.tape_cache.get_or_build(i as i64, b, &x, pos, seq, &mut self.memory_manager)?;
-                }
-                Block::Full(b) => {
-                    // TODO: Implement tape caching for full attention blocks.
-                    // Full attention blocks don't have MoE routing, so no memory_manager needed.
-                    x = b.forward(&x, seq)?;
-                }
+    fn embed_compute(&self, ids: &Tensor) -> Result<Tensor, ZyxError> {
+        let row = ids.clone() * self.emb_blocks_per_token;
+        let col = Tensor::arange(0i64, self.emb_blocks_per_token, 1i64)?;
+        let index = (row + col).cast(DType::I32);
+        let picked = self.emb.blocks.index_select(0, index)?;
+        let x = picked.dequantize(self.emb.qdtype, DType::F32)?.reshape([1, HIDDEN])?;
+        x.unsqueeze(1)?.expand([1, STREAMS, HIDDEN])?.reshape([1, STREAM_WIDTH])
+    }
+
+    fn head_forward(&mut self, streams: &Tensor) -> Result<Tensor, ZyxError> {
+        if let Some(plan) = &self.head_plan {
+            return Ok(plan.replay([streams])?.remove(0));
+        }
+        let mut params = Vec::new();
+        self.hc_head.tensors(&mut params);
+        self.output.tensors(&mut params);
+        let tape = Tape::new(params.iter())?;
+        tape.add(streams)?;
+        let out = self.head_compute(streams)?;
+        let plan = tape.freeze([streams], [&out])?;
+        let res = plan.replay([streams])?.remove(0);
+        self.head_plan = Some(plan);
+        Ok(res)
+    }
+
+    fn head_compute(&self, streams: &Tensor) -> Result<Tensor, ZyxError> {
+        let (mixed, _) = hyper_read(
+            streams,
+            &self.hc_head.norm,
+            &self.hc_head.down,
+            &self.hc_head.up,
+            self.hc_head.inject.as_ref(),
+            EPS,
+        )?;
+        self.output.linear(&mixed)
+    }
+
+    /// Runs one token through the model and returns logits `[1, vocab]`.
+    pub fn forward_token(&mut self, token: u32) -> Result<Tensor, ZyxError> {
+        if self.pos >= self.max_context {
+            return Err(ZyxError::shape_error(
+                format!("position {} reached max_context {}", self.pos, self.max_context).into(),
+            ));
+        }
+        let mut x = self.embed(token)?;
+        let pos = Tensor::variable(self.pos);
+        let cache_len = Tensor::variable(self.pos + 1);
+
+        let mut ple_blocks: Option<Tensor> = None;
+        if let Some(block) = self.blocks.get(PLE_LAYER) {
+            if block.ple.is_some() {
+                let ids = self.ngram.row_ids(token);
+                ple_blocks = Some(self.engram.lookup_blocks(&ids, self.dev)?);
             }
+        } else {
+            let _ = self.ngram.row_ids(token);
         }
 
-        // Demote cold experts to make room for hot ones (every forward pass)
-        // Keep top 50% of promoted experts by access count
-        let budget = self.memory_manager.vram_budget;
-        let keep_top_k = (budget as f64 * 0.5).ceil() as usize;
-        self.memory_manager.demote_cold(keep_top_k);
+        for i in 0..self.blocks.len() {
+            let pre = {
+                let block = &mut self.blocks[i];
+                let rows = if i == PLE_LAYER { ple_blocks.as_ref() } else { None };
+                block.forward_pre(&x, &pos, &cache_len, rows)?
+            };
+            let ids = pre.router_ids.reshape([EXPERT_USED as i64])?.to_vec::<i32>()?;
+            let selected = {
+                let host = &self.blocks[i].moe.host;
+                let mut experts = Vec::with_capacity(EXPERT_USED);
+                for &id in ids.iter() {
+                    experts.push(self.cache.get(i, id as u32, host, self.dev)?);
+                }
+                experts
+            };
+            let block = &mut self.blocks[i];
+            x = block.forward_moe(
+                &pre.x_after_attn,
+                &pre.h_ffn,
+                &pre.w_ffn,
+                &pre.router_weights,
+                &selected,
+            )?;
+        }
 
-        // Output norm and projection (dequantize on-the-fly).
-        x = self.output_norm.forward(&x)?;
-        let output_w = self.output.dequantize(DType::F32)?;
-        x.matmul(&output_w.t())
+        self.pos += 1;
+        self.head_forward(&x)
+    }
+
+    pub fn cache_stats(&self) -> (u64, u64) {
+        (self.cache.hits, self.cache.misses)
     }
 }
