@@ -138,6 +138,7 @@ mod local_reduce;
 mod local_staging;
 mod merge;
 mod mma;
+mod mma2;
 mod ops;
 mod pad;
 mod pat;
