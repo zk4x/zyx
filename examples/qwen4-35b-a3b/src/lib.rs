@@ -746,8 +746,12 @@ impl Block {
         cache_len: &Tensor,
         ple_blocks: Option<&Tensor>,
     ) -> Result<PreOut, ZyxError> {
+        let uses_cache_len = matches!(self.mixer, Mixer::Full(_));
         if let Some(plan) = &self.pre_plan {
-            let mut inputs = vec![x, pos, cache_len];
+            let mut inputs = vec![x, pos];
+            if uses_cache_len {
+                inputs.push(cache_len);
+            }
             if let Some(rows) = ple_blocks {
                 inputs.push(rows);
             }
@@ -763,8 +767,6 @@ impl Block {
         let params = self.pre_params();
         let tape = Tape::new(params.iter())?;
         tape.add(x)?;
-        tape.add(pos)?;
-        tape.add(cache_len)?;
         if let Some(rows) = ple_blocks {
             tape.add(rows)?;
         }
@@ -778,13 +780,19 @@ impl Block {
         ];
         outputs.extend(self.pre_state_outputs());
         let plan = {
-            let mut inputs = vec![x, pos, cache_len];
+            let mut inputs = vec![x, pos];
+            if uses_cache_len {
+                inputs.push(cache_len);
+            }
             if let Some(rows) = ple_blocks {
                 inputs.push(rows);
             }
             tape.freeze(inputs, &outputs)?
         };
-        let mut inputs = vec![x, pos, cache_len];
+        let mut inputs = vec![x, pos];
+        if uses_cache_len {
+            inputs.push(cache_len);
+        }
         if let Some(rows) = ple_blocks {
             inputs.push(rows);
         }
@@ -1148,23 +1156,24 @@ impl Qwen4 {
     }
 
     fn embed(&mut self, token: u32) -> Result<Tensor, ZyxError> {
-        let ids = Tensor::from(token as i64).to(self.dev)?;
+        let ids = Tensor::variable(token as i64);
         if let Some(plan) = &self.embed_plan {
             return Ok(plan.replay([&ids])?.remove(0));
         }
+        let input = Tensor::variable(token as i64);
         let params = vec![self.emb.blocks.clone()];
         let tape = Tape::new(params.iter())?;
         tape.add(&ids)?;
         let out = self.embed_compute(&ids)?;
-        let plan = tape.freeze([&ids], [&out])?;
-        let res = plan.replay([&ids])?.remove(0);
+        let plan = tape.freeze([&input], [&out])?;
+        let res = plan.replay([&input])?.remove(0);
         self.embed_plan = Some(plan);
         Ok(res)
     }
 
     fn embed_compute(&self, ids: &Tensor) -> Result<Tensor, ZyxError> {
         let row = ids.clone() * self.emb_blocks_per_token;
-        let col = Tensor::arange(0i64, self.emb_blocks_per_token, 1i64)?;
+        let col = Tensor::arange(0i64, self.emb_blocks_per_token, 1i64)?.to(self.dev)?;
         let index = (row + col).cast(DType::I32);
         let picked = self.emb.blocks.index_select(0, index)?;
         let x = picked.dequantize(self.emb.qdtype, DType::F32)?.reshape([1, HIDDEN])?;

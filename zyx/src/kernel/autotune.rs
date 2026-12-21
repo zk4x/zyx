@@ -34,6 +34,7 @@ use crate::shape::Dim;
 use crate::{DebugMask, Set, Tensor, ZyxError};
 use nanoserde::{DeBin, SerBin};
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A kernel optimization the autotuner can apply.
 ///
@@ -274,6 +275,102 @@ struct OptSeq {
     cost: u64,
 }
 
+/// One candidate expanded from a beam-search state.
+struct ExpandedCandidate {
+    /// `(opt_id, config_id)` applied on top of the parent state.
+    suffix: Vec<(usize, u64)>,
+    /// Hash of the resulting kernel after the epilogue.
+    hash: u64,
+    /// Cost-model estimate of the resulting kernel.
+    cost: u64,
+    /// Number of ops in the resulting kernel.
+    ops_len: u32,
+}
+
+/// Expand every single-optimization child of `state` in parallel.
+///
+/// The expansion is pure CPU work (kernel clone, optimization apply, epilogue,
+/// hash, cost) so it runs across worker threads. Results are returned in the
+/// original `(opt_id, config_id)` order so the caller's visited-set insertion
+/// and beam contents are identical to a serial expansion.
+fn expand_state(
+    state: &Kernel,
+    optimizations: &[MakeOpt],
+    epilogue: &(impl Fn(&mut Kernel) + Sync),
+    cost: &(impl Fn(&Kernel) -> u64 + Sync),
+    budget: usize,
+) -> Vec<ExpandedCandidate> {
+    let n_configs: Vec<u64> = optimizations.iter().map(|make| make(state).nconfigs()).collect();
+    let total_configs: u64 = n_configs.iter().sum();
+    if total_configs == 0 {
+        return Vec::new();
+    }
+    let mult = budget.min(total_configs as usize) as u64;
+    let mut tasks: Vec<(usize, u64)> = Vec::new();
+    for (opt_id, &count) in n_configs.iter().enumerate() {
+        if count == 0 {
+            continue;
+        }
+        let n_try = ((count * mult) as f32 / total_configs as f32).ceil() as u64;
+        for config_id in 0..n_try {
+            tasks.push((opt_id, config_id));
+        }
+    }
+    if tasks.is_empty() {
+        return Vec::new();
+    }
+
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(tasks.len()).max(1);
+    let next = AtomicUsize::new(0);
+    let collected = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            handles.push(scope.spawn(|| {
+                let mut local: Vec<(usize, ExpandedCandidate)> = Vec::new();
+                let mut cached: Vec<(usize, Box<dyn Optimization>)> = Vec::new();
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= tasks.len() {
+                        break;
+                    }
+                    let (opt_id, config_id) = tasks[i];
+                    let cached_idx = match cached.iter().position(|(id, _)| *id == opt_id) {
+                        Some(p) => p,
+                        None => {
+                            cached.push((opt_id, optimizations[opt_id](state)));
+                            cached.len() - 1
+                        }
+                    };
+                    let opt = &cached[cached_idx].1;
+                    let mut new_kernel = state.clone();
+                    opt.apply(&mut new_kernel, config_id);
+                    epilogue(&mut new_kernel);
+                    let hash = new_kernel.get_hash();
+                    let candidate = ExpandedCandidate {
+                        suffix: vec![(opt_id, config_id)],
+                        hash,
+                        cost: cost(&new_kernel),
+                        ops_len: new_kernel.ops.len().0,
+                    };
+                    local.push((i, candidate));
+                }
+                local
+            }));
+        }
+        let mut collected: Vec<(usize, ExpandedCandidate)> = Vec::new();
+        for handle in handles {
+            collected.extend(handle.join().expect("autotune expansion worker panicked"));
+        }
+        collected
+    });
+
+    let mut ordered: Vec<Option<ExpandedCandidate>> = (0..tasks.len()).map(|_| None).collect();
+    for (i, candidate) in collected {
+        ordered[i] = Some(candidate);
+    }
+    ordered.into_iter().map(|c| c.expect("autotune expansion task missing")).collect()
+}
+
 /// Apply an optimization sequence to the kernel, running the epilogue after
 /// each step: `state_{i+1} = epilogue(opt_i(state_i))`. This is the
 /// deterministic repro of a searched kernel state.
@@ -397,8 +494,8 @@ impl BeamSearch {
         seeds: impl IntoIterator<Item = Kernel>,
         tensors: &[&Tensor],
         optimizations: &[MakeOpt],
-        epilogue: impl Fn(&mut Kernel),
-        cost: impl Fn(&Kernel) -> u64,
+        epilogue: impl Fn(&mut Kernel) + Sync,
+        cost: impl Fn(&Kernel) -> u64 + Sync,
     ) -> Result<(Kernel, u64), ZyxError> {
         let rt = crate::RT.lock();
         let mut args: Vec<LaunchArg> = Vec::with_capacity(tensors.len());
@@ -438,8 +535,8 @@ impl BeamSearch {
         seeds: impl IntoIterator<Item = Kernel>,
         args: &[LaunchArg],
         optimizations: &[MakeOpt],
-        epilogue: impl Fn(&mut Kernel),
-        cost: impl Fn(&Kernel) -> u64,
+        epilogue: impl Fn(&mut Kernel) + Sync,
+        cost: impl Fn(&Kernel) -> u64 + Sync,
     ) -> Result<(Kernel, u64), ZyxError> {
         let debug = crate::debug_mask();
         let seeds: Vec<Kernel> = seeds.into_iter().collect();
@@ -530,24 +627,13 @@ impl BeamSearch {
             }
 
             // Initial candidates: one optimization applied to state_0.
-            let avail_configs: Vec<Box<dyn Optimization>> = optimizations.iter().map(|make| make(&base)).collect();
-            let total_configs: u64 = avail_configs.iter().map(|opt| opt.nconfigs()).sum();
-            let mult = self.n_seeds.min(total_configs as usize) as u64;
             if forced.is_none() {
-                for (opt_id, opt) in avail_configs.iter().enumerate() {
-                    let n_configs = opt.nconfigs();
-                    let n_configs_to_try = ((n_configs * mult) as f32 / total_configs as f32).ceil() as u64;
-                    for config_id in 0..n_configs_to_try {
-                        let mut new_kernel = base.clone();
-                        opt.apply(&mut new_kernel, config_id);
-                        epilogue(&mut new_kernel);
-                        let hash = new_kernel.get_hash();
-                        if visited.contains(&hash) {
-                            continue;
-                        }
-                        visited.insert(hash);
-                        items.push(OptSeq { opts: vec![(opt_id, config_id)], cost: cost(&new_kernel) });
+                for candidate in expand_state(&base, optimizations, &epilogue, &cost, self.n_seeds) {
+                    if visited.contains(&candidate.hash) {
+                        continue;
                     }
+                    visited.insert(candidate.hash);
+                    items.push(OptSeq { opts: candidate.suffix, cost: candidate.cost });
                 }
             }
 
@@ -562,41 +648,28 @@ impl BeamSearch {
                 let mut thread_kernel = base.clone();
                 apply_seq(&mut thread_kernel, &opt_seq, optimizations, &epilogue);
 
-                let avail_configs: Vec<Box<dyn Optimization>> = optimizations.iter().map(|make| make(&thread_kernel)).collect();
-                let total_configs: u64 = avail_configs.iter().map(|opt| opt.nconfigs()).sum();
-                let mult = self.n_added_per_step.min(total_configs as usize) as u64;
-
                 let mut added = 0;
-                for (opt_id, opt) in avail_configs.iter().enumerate() {
-                    let n_configs = opt.nconfigs();
-                    let n_configs_to_try = ((n_configs * mult) as f32 / total_configs as f32).ceil() as u64;
-                    for config_id in 0..n_configs_to_try {
-                        let mut opts = opt_seq.opts.clone();
-                        opts.push((opt_id, config_id));
-
-                        let mut new_kernel = thread_kernel.clone();
-                        opt.apply(&mut new_kernel, config_id);
-                        epilogue(&mut new_kernel);
-                        let hash = new_kernel.get_hash();
-                        if visited.contains(&hash) {
-                            continue;
-                        }
-                        visited.insert(hash);
-
-                        let new_seq = OptSeq { opts, cost: cost(&new_kernel) };
-                        if new_kernel.ops.len().0 > 10000 {
-                            exhausted.insert(new_seq.clone());
-                        }
-
-                        // `n_total_opts` caps the list here: once it is full
-                        // nothing more is pushed, so this step adds nothing,
-                        // and `added == 0` ends the search.
-                        if items.len() >= self.n_total_opts {
-                            break;
-                        }
-                        items.push(new_seq);
-                        added += 1;
+                for candidate in expand_state(&thread_kernel, optimizations, &epilogue, &cost, self.n_added_per_step) {
+                    if visited.contains(&candidate.hash) {
+                        continue;
                     }
+                    visited.insert(candidate.hash);
+
+                    let mut opts = opt_seq.opts.clone();
+                    opts.extend(candidate.suffix);
+                    let new_seq = OptSeq { opts, cost: candidate.cost };
+                    if candidate.ops_len > 10000 {
+                        exhausted.insert(new_seq.clone());
+                    }
+
+                    // `n_total_opts` caps the list here: once it is full
+                    // nothing more is pushed, so this step adds nothing,
+                    // and `added == 0` ends the search.
+                    if items.len() >= self.n_total_opts {
+                        break;
+                    }
+                    items.push(new_seq);
+                    added += 1;
                 }
 
                 if added == 0 {

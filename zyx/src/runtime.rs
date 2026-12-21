@@ -4587,11 +4587,23 @@ impl Runtime {
         // `Variable` load has no buffer and is skipped on both sides. Dropped
         // shards keep their refs until the launch, like every other load.
         let dedup_dropped: Vec<TensorId> = {
-            let load_keys: Vec<Arc<Placement>> = self.kernels[kid]
+            let load_keys: Vec<(usize, ExprId)> = self.kernels[kid]
                 .loads
                 .iter()
                 .filter(|t| !matches!(self.tensors[**t], TensorData::Symbolic { .. }))
-                .map(|&t| self.leaf_buffer(t).expect("dedup: a Global load must have a buffer"))
+                .map(|&t| {
+                    let buf = self.leaf_buffer(t).expect("dedup: a Global load must have a buffer");
+                    let shape = match self.tensors[t] {
+                        TensorData::Eager { shape_id, .. }
+                        | TensorData::Leaf { shape_id, .. }
+                        | TensorData::PendingLeaf { shape_id, .. }
+                        | TensorData::GraphLeaf { shape_id, .. }
+                        | TensorData::Graph { shape_id, .. }
+                        | TensorData::Promoted { shape_id, .. } => shape_id,
+                        TensorData::Symbolic { .. } => unreachable!("filtered above"),
+                    };
+                    (Arc::as_ptr(&buf) as usize, shape)
+                })
                 .collect();
             let KernelData { kernel, loads, .. } = &mut self.kernels[kid];
             kernel.dedup_params(loads, &load_keys)

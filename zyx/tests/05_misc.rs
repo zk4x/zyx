@@ -1662,3 +1662,34 @@ fn assign_never_read_panics_on_drop() {
     let b = Tensor::from([1.0f32]);
     a.assign(b).unwrap();
 }
+
+#[test]
+fn topk_1d_values_and_indices() -> Result<(), ZyxError> {
+    let x = Tensor::from([3i32, 1, 4, 1, 5]);
+    let (values, indices) = x.topk(3, 0)?;
+    assert_eq!(values.to_vec::<i32>()?, vec![5, 4, 3]);
+    assert_eq!(indices.to_vec::<i32>()?, vec![4, 2, 0]);
+    Ok(())
+}
+
+#[test]
+fn topk_2d_last_axis() -> Result<(), ZyxError> {
+    let x = Tensor::from([[1i32, 5, 3], [9, 2, 7]]);
+    let (values, indices) = x.topk(2, -1)?;
+    assert_eq!(values.resolve_shape(), [2, 2]);
+    assert_eq!(indices.resolve_shape(), [2, 2]);
+    assert_eq!(values.to_vec::<i32>()?, vec![5, 3, 9, 7]);
+    assert_eq!(indices.to_vec::<i32>()?, vec![1, 2, 0, 2]);
+    Ok(())
+}
+
+#[test]
+fn topk_2d_axis_zero() -> Result<(), ZyxError> {
+    let x = Tensor::from([[1i32, 7, 3], [9, 2, 5], [4, 8, 6]]);
+    let (values, indices) = x.topk(2, 0)?;
+    assert_eq!(values.resolve_shape(), [2, 3]);
+    assert_eq!(indices.resolve_shape(), [2, 3]);
+    assert_eq!(values.to_vec::<i32>()?, vec![9, 8, 6, 4, 7, 5]);
+    assert_eq!(indices.to_vec::<i32>()?, vec![1, 2, 2, 2, 0, 1]);
+    Ok(())
+}

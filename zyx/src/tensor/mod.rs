@@ -2967,49 +2967,43 @@ impl Tensor {
         }
         let mut x = x.reshape(unflatten_shape)?;
         
-        // Bitonic sort stages
+        // Bitonic sort stages (tinygrad's bitonic network)
         for stage in 1..=n_stages {
             if stage != n_stages {
-                // Crossover: flip and concatenate
-                let crossover_dim = uaxis + n_stages - stage;
+                // Flip the green box so its arrows point the same way as blue.
+                let crossover_dim = uaxis + n_stages - stage - 1;
                 let splits = x.split([1, 1], crossover_dim as isize)?;
                 let (blue_box, green_box) = (splits[0].clone(), splits[1].clone());
-                
-                let mut flip_axes = Vec::new();
-                for i in 1..=stage {
-                    flip_axes.push(-(i as Axis));
-                }
+                let flip_count = stage + (rank as UAxis - uaxis);
+                let flip_axes: Vec<Axis> = (1..=flip_count).map(|i| -(i as Axis)).collect();
                 let green_flipped = green_box.flip(flip_axes)?;
-                x = Tensor::cat(&[blue_box, green_flipped], crossover_dim as Axis)?;
+                x = Tensor::cat(&[blue_box, green_flipped], crossover_dim as Axis)?.contiguous()?;
             }
-            
+
             // Substages: compare and swap
             for substage in (0..stage).rev() {
-                let partner_dim = uaxis + n_stages - substage;
+                let partner_dim = uaxis + n_stages - substage - 1;
                 let splits = x.split([1, 1], partner_dim as isize)?;
                 let x_top = splits[0].clone();
                 let x_bottom = splits[1].clone();
-                
+
                 let x_larger = x_top.maximum(x_bottom.clone())?;
                 let x_smaller = x_top.minimum(x_bottom)?;
-                
+
                 if descending {
-                    x = Tensor::cat(&[x_larger, x_smaller], partner_dim as Axis)?;
+                    x = Tensor::cat(&[x_larger, x_smaller], partner_dim as Axis)?.contiguous()?;
                 } else {
-                    x = Tensor::cat(&[x_smaller, x_larger], partner_dim as Axis)?;
+                    x = Tensor::cat(&[x_smaller, x_larger], partner_dim as Axis)?.contiguous()?;
                 }
             }
-            
+
             if stage != n_stages {
-                // Flip wires back
-                let crossover_dim = uaxis + n_stages - stage;
+                // Flip wires back to undo the crossover.
+                let crossover_dim = uaxis + n_stages - stage - 1;
                 let splits = x.split([1, 1], crossover_dim as isize)?;
                 let (blue_box, flipped_green_box) = (splits[0].clone(), splits[1].clone());
-                
-                let mut flip_axes = Vec::new();
-                for i in 1..=stage {
-                    flip_axes.push(-(i as Axis));
-                }
+                let flip_count = stage + (rank as UAxis - uaxis);
+                let flip_axes: Vec<Axis> = (1..=flip_count).map(|i| -(i as Axis)).collect();
                 let green_unflipped = flipped_green_box.flip(flip_axes)?;
                 x = Tensor::cat(&[blue_box, green_unflipped], crossover_dim as Axis)?;
             }
@@ -3045,7 +3039,7 @@ impl Tensor {
             let t2 = t.unsqueeze((uaxis + 1) as Axis)?;
             let eq = t1.equal(t2)?;
             let and = mask.logical_and(eq)?;
-            and.sum([(uaxis + 1) as Axis])
+            and.cast(DType::I64).sum([(uaxis + 1) as Axis])
         };
         
         let count_orig = compute_counts(self)?;

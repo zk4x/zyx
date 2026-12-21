@@ -864,6 +864,8 @@ impl Tensor {
     ///
     /// Returns an error if the tensors are non-broadcastable.
     pub fn minimum(&self, rhs: impl Into<Tensor>) -> Result<Tensor, ZyxError> {
-        Ok(-(-self).maximum(-rhs.into())?)
+        let (x, y) = Tensor::broadcast(self.clone(), rhs)?;
+        let x_lt_y = x.cmplt(y.clone())?;
+        x_lt_y.select(x, y)
     }
 }
