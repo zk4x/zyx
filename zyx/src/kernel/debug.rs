@@ -507,6 +507,7 @@ impl Kernel {
                         BOp::Cmplt => ("", " < ", ""),
                         BOp::Cmpgt => ("", " > ", ""),
                         BOp::Cmpge => ("", " >= ", ""),
+                        BOp::Cmple => ("", " <= ", ""),
                         BOp::Max => ("max(", ", ", ")"),
                         BOp::Or => ("", " || ", ""),
                         BOp::And => ("", " && ", ""),

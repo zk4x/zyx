@@ -1435,6 +1435,14 @@ impl Kernel {
                         let upper = Dim::from((always || maybe) as u8);
                         (lower, upper)
                     }
+                    BOp::Cmple => {
+                        let always = max_x <= min_y;
+                        let never = min_x > max_y;
+                        let maybe = !always && !never;
+                        let lower = Dim::from(always as u8);
+                        let upper = Dim::from((always || maybe) as u8);
+                        (lower, upper)
+                    }
                     BOp::Cmplt => {
                         let always = max_x < min_y;
                         let never = max_y <= min_x;

@@ -465,6 +465,7 @@ impl Kernel {
                         BOp::Cmplt => format!("{xs} < {ys}"),
                         BOp::Cmpgt => format!("{xs} > {ys}"),
                         BOp::Cmpge => format!("{xs} >= {ys}"),
+                        BOp::Cmple => format!("{xs} <= {ys}"),
                         BOp::Eq => format!("{xs} == {ys}"),
                         BOp::NotEq => format!("{xs} != {ys}"),
                         BOp::Or => format!("{xs} || {ys}"),

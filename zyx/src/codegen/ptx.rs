@@ -189,6 +189,7 @@ impl Compiler {
             BOp::Cmplt => "setp.lt",
             BOp::Cmpgt => "setp.gt",
             BOp::Cmpge => "setp.ge",
+            BOp::Cmple => "setp.le",
             BOp::Max => "max",
             BOp::Or => "or",
             BOp::And => "and",

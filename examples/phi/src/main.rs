@@ -347,20 +347,9 @@ impl Attention {
         let key_states = repeat_kv(key_states, num_kv_groups.clone());
         let value_states = repeat_kv(value_states, num_kv_groups);
 
-        let attn_output = {
-            let scale = Tensor::from(1f64 / f64::sqrt(self.head_dim.item::<f64>())).cast(DType::F16);
-            let attn_weights = query_states
-                .matmul(key_states.transpose(2, 3).unwrap())
-                .unwrap()
-                * scale;
-
-            let attn_weights = match attention_mask {
-                None => attn_weights,
-                Some(mask) => attn_weights + mask,
-            };
-            let attn_weights = attn_weights.softmax([-1]).unwrap();
-            attn_weights.matmul(&value_states).unwrap()
-        };
+        let attn_output = query_states
+            .attention(&key_states, &value_states, attention_mask.as_ref(), 0.0)
+            .unwrap();
         let attn_output = attn_output.transpose(1, 2).unwrap();
         let d: i64 = attn_output
             .shape()[2..]

@@ -145,9 +145,12 @@ pub enum OpCode {
     OpSGreaterThan = 173,
     OpUGreaterThanEqual = 174,
     OpSGreaterThanEqual = 175,
+    OpULessThanEqual = 178,
+    OpSLessThanEqual = 179,
     OpFOrdLessThan = 184,
     OpFOrdGreaterThan = 186,
     OpFOrdGreaterThanEqual = 190,
+    OpFOrdLessThanEqual = 191,
     OpFOrdEqual = 180,
     OpFOrdNotEqual = 182,
     OpConvertFToU = 109,
@@ -1787,6 +1790,17 @@ impl Kernel {
                                     Some(OpSGreaterThanEqual)
                                 } else {
                                     Some(OpUGreaterThanEqual)
+                                },
+                                None,
+                            ),
+                            BOp::Cmple => (
+                                Some(OpFOrdLessThanEqual),
+                                if dt.is_float() {
+                                    None
+                                } else if matches!(dt, DType::I8 | DType::I16 | DType::I32 | DType::I64) {
+                                    Some(OpSLessThanEqual)
+                                } else {
+                                    Some(OpULessThanEqual)
                                 },
                                 None,
                             ),

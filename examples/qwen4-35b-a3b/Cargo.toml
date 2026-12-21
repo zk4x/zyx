@@ -1,0 +1,16 @@
+[package]
+name = "qwen4-35b-a3b"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+zyx = { path = "../../zyx" }
+zyx-derive = { path = "../../zyx-derive" }
+zyx-nn = { path = "../../zyx-nn" }
+tokenizers = "0.21"
+clap = { version = "4", features = ["derive"] }
+rand = "*"
+
+[[bin]]
+name = "qwen4-35b-a3b"
+path = "src/main.rs"

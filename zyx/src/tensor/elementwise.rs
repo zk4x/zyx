@@ -809,6 +809,26 @@ impl Tensor {
         Ok(Tensor { id })
     }
 
+    /// Element-wise `self <= rhs` (broadcastable), as a bool tensor.
+    ///
+    /// # Example
+    ///
+    /// ```rust no_run
+    /// # use zyx::{Tensor, DType};
+    /// let a = Tensor::from([1.0f32, 2.0, 3.0]);
+    /// let y = a.cmple(Tensor::from([2.0f32, 2.0, 2.0]))?;
+    /// # Ok::<(), zyx::ZyxError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the tensors are non-broadcastable.
+    pub fn cmple(&self, rhs: impl Into<Tensor>) -> Result<Tensor, ZyxError> {
+        let (x, y) = Tensor::broadcast(self.clone(), rhs)?;
+        let id = RT.lock().binary(x.id, y.id, crate::kernel::BOp::Cmple)?;
+        Ok(Tensor { id })
+    }
+
     /// Element-wise `max(self, rhs)` (broadcastable).
     ///
     /// # Example

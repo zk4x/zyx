@@ -1644,6 +1644,8 @@ pub enum BOp {
     Cmpgt,
     /// Compare greater than or equal: x >= y
     Cmpge,
+    /// Compare less than or equal: x <= y
+    Cmple,
     /// Maximum: max(x, y)
     Max,
     /// Bitwise OR: x | y
@@ -1683,8 +1685,8 @@ impl BOp {
 
     /// Returns true if the operation produces a boolean result.
     pub const fn returns_bool(self) -> bool {
-        use BOp::{And, Cmpge, Cmpgt, Cmplt, Eq, NotEq, Or};
-        matches!(self, Cmpgt | Cmpge | Cmplt | NotEq | Eq | And | Or)
+        use BOp::{And, Cmple, Cmpge, Cmpgt, Cmplt, Eq, NotEq, Or};
+        matches!(self, Cmpgt | Cmpge | Cmple | Cmplt | NotEq | Eq | And | Or)
     }
 }
 

@@ -75,6 +75,7 @@ fn bop(b: BOp) -> Result<&'static str, BackendError> {
         BOp::Cmplt => "cmplt",
         BOp::Cmpgt => "cmpgt",
         BOp::Cmpge => "cmpge",
+        BOp::Cmple => "cmple",
         BOp::Max => "max",
         BOp::Or => "or",
         BOp::And => "and",

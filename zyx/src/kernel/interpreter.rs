@@ -748,6 +748,7 @@ fn binary(bop: BOp, dtype: DType, x: Constant, y: Constant) -> Constant {
             BOp::Cmplt => return Constant::Bool(a < b),
             BOp::Cmpgt => return Constant::Bool(a > b),
             BOp::Cmpge => return Constant::Bool(a >= b),
+            BOp::Cmple => return Constant::Bool(a <= b),
             ref other => todo!("interpret: float {other:?}"),
         };
         from_f64(dtype, r)
@@ -766,6 +767,7 @@ fn binary(bop: BOp, dtype: DType, x: Constant, y: Constant) -> Constant {
             BOp::Cmplt => return Constant::Bool(a < b),
             BOp::Cmpgt => return Constant::Bool(a > b),
             BOp::Cmpge => return Constant::Bool(a >= b),
+            BOp::Cmple => return Constant::Bool(a <= b),
             ref other => todo!("interpret: integer {other:?}"),
         };
         from_i64(dtype, r)

@@ -686,6 +686,7 @@ impl Kernel {
                                     BOp::Cmplt => writeln!(source, "{indent}r{reg}.{c} = (unsigned int)({x} < {y});"),
                                     BOp::Cmpgt => writeln!(source, "{indent}r{reg}.{c} = (unsigned int)({x} > {y});"),
                                     BOp::Cmpge => writeln!(source, "{indent}r{reg}.{c} = (unsigned int)({x} >= {y});"),
+                                    BOp::Cmple => writeln!(source, "{indent}r{reg}.{c} = (unsigned int)({x} <= {y});"),
                                     BOp::Max if dtype.0 == DType::F16 => {
                                         writeln!(source, "{indent}r{reg}.{c} = (half)fmaxf((float){x}, (float){y});")
                                     }
@@ -717,6 +718,7 @@ impl Kernel {
                                 BOp::Cmplt => writeln!(source, "{indent}r{reg} = {x} < {y};"),
                                 BOp::Cmpgt => writeln!(source, "{indent}r{reg} = {x} > {y};"),
                                 BOp::Cmpge => writeln!(source, "{indent}r{reg} = {x} >= {y};"),
+                                BOp::Cmple => writeln!(source, "{indent}r{reg} = {x} <= {y};"),
                                 BOp::Max if dtype.0 == DType::F16 => {
                                     writeln!(source, "{indent}r{reg} = (half)fmaxf((float){x}, (float){y});")
                                 }

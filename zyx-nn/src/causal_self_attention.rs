@@ -41,19 +41,9 @@ impl CausalSelfAttention {
         q = q.reshape([&b, &t, &self.n_head, &head_dim])?.transpose(1, 2)?;
         v = v.reshape([&b, &t, &self.n_head, &head_dim])?.transpose(1, 2)?;
 
-        let scale = (1.0 / (head_dim.item::<f32>().sqrt())) as f32;
-        //println!("scale = {scale}");
-        let mut att = q.dot(k.t())? * scale;
-        //println!("{att}");
-        //panic!();
-
         // TODO add self.bias
-        //att = att.masked_fill(self.bias.slice((.., .., ..t, ..t))?.equals(0), f32::INFINITY)?;
-        att = att.softmax([-1])?;
-        //println!("{att}");
-        // TODO enable dropout
-        att = att.dropout(self.dropout_p);
-        let mut y = att.dot(v)?;
+        // att = att.masked_fill(self.bias.slice((.., .., ..t, ..t))?.equals(0), f32::INFINITY)?;
+        let mut y = q.attention(&k, &v, None, self.dropout_p, DType::F32, DType::F32, DType::F32)?;
         y = y.transpose(1, 2)?.reshape([&b, &t, &c])?;
         y = self.c_proj.forward(y)?;
         //y = y.dropout(self.dropout_p)?;
