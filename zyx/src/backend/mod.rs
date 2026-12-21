@@ -35,8 +35,8 @@ use crate::{
     slab::SlabId,
 };
 use nanoserde::{DeBin, DeBinErr, DeJson, SerBin};
-use std::sync::Mutex;
-use std::{hash::BuildHasherDefault, sync::Arc};
+use std::sync::{Mutex, OnceLock};
+use std::{hash::BuildHasherDefault, sync::Arc, time::Instant};
 
 mod c;
 mod cuda;
@@ -893,6 +893,181 @@ impl Dev {
             Dev::TT(id) => dlock(self, tenstorrent::device(id).expect("TT device unavailable")).launch_timed(program_id, args),
             #[cfg(feature = "wgpu")]
             Dev::WGPU(id) => dlock(self, &wgpu::device(id).expect("WGPU device unavailable")).launch_timed(program_id, args),
+        }
+    }
+}
+
+/// Measured copy performance between two memory pools.
+///
+/// A transfer is modelled as a fixed latency plus a byte-rate term:
+/// `latency_ns + bytes / bytes_per_ns`. The two constants come from timing a
+/// small and a large copy through the same path the planner uses for real
+/// transfers, so the fixed per-transfer cost (worker roundtrip, driver call)
+/// and the steady-state bandwidth are both represented.
+#[derive(Clone, Copy)]
+struct CopySpeed {
+    latency_ns: f64,
+    bytes_per_ns: f64,
+}
+
+impl CopySpeed {
+    fn cost_ns(self, bytes: Dim) -> u64 {
+        if bytes <= 0 {
+            return 0;
+        }
+        let nanos = self.latency_ns + bytes as f64 / self.bytes_per_ns;
+        if nanos <= 0.0 {
+            0
+        } else if nanos >= u64::MAX as f64 {
+            u64::MAX
+        } else {
+            nanos.ceil() as u64
+        }
+    }
+}
+
+/// Lazy timing table: one `(latency, bandwidth)` entry per ordered pool pair.
+/// `None` marks a pair whose copy path could not be measured (for example an
+/// unsupported cross-vendor route); extraction charges such a pair an
+/// effectively infinite cost so it never chooses a path that would fail.
+static COPY_SPEED: OnceLock<Mutex<Map<(Pool, Pool), Option<CopySpeed>>>> = OnceLock::new();
+
+/// Transfer cost in nanoseconds between two pools for a `bytes`-sized value.
+///
+/// Same-pool transfers cost zero (no copy is scheduled). Cross-pool timings
+/// are measured once per ordered pool pair on first use: a small copy gives
+/// the fixed latency, a large copy gives the incremental byte rate. Under
+/// `ZYX_DRY_RUN` no copy is executed and every transfer gets the same fixed
+/// placeholder as a timed kernel launch.
+#[must_use]
+pub(crate) fn copy_cost(src: Pool, dst: Pool, bytes: Dim) -> u64 {
+    if src == dst || bytes <= 0 {
+        return 0;
+    }
+    if std::env::var("ZYX_DRY_RUN").is_ok() {
+        return 1_000_000_000;
+    }
+    let table = COPY_SPEED.get_or_init(|| Mutex::new(Map::default()));
+    let mut guard = table.lock().expect("copy timing table poisoned");
+    let speed = *guard.entry((src, dst)).or_insert_with(|| measure_copy_speed(src, dst));
+    match speed {
+        Some(speed) => speed.cost_ns(bytes),
+        // Unsupported route: still produce a finite cost so the solver can
+        // report a plan, but never prefer it over a working path.
+        None => u64::MAX / 4,
+    }
+}
+
+fn copy_supported(src: Pool, dst: Pool) -> bool {
+    if src == dst {
+        return true;
+    }
+    match dst {
+        Pool::Disk => false,
+        Pool::Host => matches!(src, Pool::Host | Pool::Disk | Pool::Cuda(_) | Pool::OpenCL(_) | Pool::TT(_)),
+        Pool::Cuda(_) => matches!(src, Pool::Host | Pool::Cuda(_) | Pool::Disk),
+        Pool::OpenCL(_) => matches!(src, Pool::Host | Pool::OpenCL(_) | Pool::Disk),
+        Pool::Vulkan(_) | Pool::TT(_) => true,
+        #[cfg(feature = "wgpu")]
+        Pool::WGPU(_) => true,
+    }
+}
+
+fn measure_copy_speed(src_pool: Pool, dst_pool: Pool) -> Option<CopySpeed> {
+    if !copy_supported(src_pool, dst_pool) {
+        return None;
+    }
+    // Disk chunks are read-only file mappings; there is no allocatable disk
+    // buffer to benchmark against. Model them as host-memory copies (the
+    // mapped pages are read through the same host path).
+    let bench_src = if src_pool == Pool::Disk { Pool::Host } else { src_pool };
+    if dst_pool == Pool::Disk {
+        return None;
+    }
+    const SMALL: Dim = 4096;
+    let mut large = 1024 * 1024;
+    while large >= SMALL * 8 {
+        let Some((src, dst)) = allocate_pair(bench_src, dst_pool, large) else {
+            large /= 4;
+            continue;
+        };
+        // Warm up once so lazy device workers / first-touch mappings are not
+        // part of either measurement.
+        if copy_to_placement(&src, &dst, large).is_err() {
+            return None;
+        }
+        let small = match allocate_pair(bench_src, dst_pool, SMALL) {
+            Some(pair) => pair,
+            None => return None,
+        };
+        let mut min_small = u64::MAX;
+        for _ in 0..5 {
+            let start = Instant::now();
+            if copy_to_placement(&small.0, &small.1, SMALL).is_err() {
+                return None;
+            }
+            min_small = min_small.min(start.elapsed().as_nanos() as u64);
+        }
+        let mut min_large = u64::MAX;
+        for _ in 0..3 {
+            let start = Instant::now();
+            if copy_to_placement(&src, &dst, large).is_err() {
+                return None;
+            }
+            min_large = min_large.min(start.elapsed().as_nanos() as u64);
+        }
+        let (latency_ns, bytes_per_ns) = if min_large > min_small && large > SMALL {
+            let bw = (large - SMALL) as f64 / (min_large - min_small) as f64;
+            let lat = (min_small as f64 - SMALL as f64 / bw).max(0.0);
+            (lat, bw)
+        } else {
+            (min_small as f64, large as f64 / min_large.max(1) as f64)
+        };
+        return Some(CopySpeed { latency_ns, bytes_per_ns });
+    }
+    None
+}
+
+fn allocate_pair(src_pool: Pool, dst_pool: Pool, bytes: Dim) -> Option<(Arc<Placement>, Arc<Placement>)> {
+    let make = |pool: Pool| -> Option<Arc<Placement>> {
+        let chunk = pool.allocate(bytes).ok()?;
+        Some(Arc::new(Placement { shards: vec![Shard { pool, chunk, offset: 0, len: bytes as usize }] }))
+    };
+    Some((make(src_pool)?, make(dst_pool)?))
+}
+
+fn copy_to_placement(src: &Arc<Placement>, dst: &Arc<Placement>, bytes: Dim) -> Result<(), BackendError> {
+    let [dst_shard] = &dst.shards[..] else {
+        todo!("copy timing of multi-shard destination placement")
+    };
+    match dst_shard.pool {
+        Pool::Host => host::copy(src, dst, bytes),
+        Pool::Cuda(id) => {
+            let device = cuda::device(id)?;
+            let dev = dlock(Dev::Cuda(id), device);
+            dev.copy(src, dst, bytes)
+        }
+        Pool::OpenCL(id) => {
+            let device = opencl::device(id)?;
+            let dev = dlock(Dev::OpenCL(id), device);
+            dev.copy(src, dst, bytes)
+        }
+        Pool::Vulkan(id) => {
+            let device = vulkan::device(id)?;
+            let dev = dlock(Dev::Vulkan(id), device);
+            dev.copy(src, dst, bytes)
+        }
+        Pool::TT(id) => {
+            let device = tenstorrent::device(id)?;
+            let dev = dlock(Dev::TT(id), device);
+            dev.copy(src, dst, bytes)
+        }
+        Pool::Disk => todo!("copy timing into the disk pool"),
+        #[cfg(feature = "wgpu")]
+        Pool::WGPU(id) => {
+            let device = wgpu::device(id)?;
+            let mut dev = dlock(Dev::WGPU(id), &device);
+            dev.copy(src, dst, bytes)
         }
     }
 }

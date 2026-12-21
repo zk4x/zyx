@@ -2105,78 +2105,79 @@ impl Kernel {
         // Slot value: resolved dim length, 0 = unset, 1 = scalar, -1 =
         // symbolic (unresolvable). Only `Unroll` sets slots; loops and
         // ranges are scalar iterators and set nothing.
-        //
-        // Allocation budget: one stack `Vec`, one visited `Map`, one
-        // result `Vec`. Everything else borrows (`Stack`/descriptor
-        // dims iterate by reference, never `to_vec`).
-        fn resolve_dim(k: &Kernel, id: OpId) -> i32 {
-            k.resolve_const(id).and_then(crate::dtype::Constant::as_dim).map(|d| d as i32).unwrap_or(-1)
+        fn resolve_dim(k: &Kernel, id: OpId) -> Dim {
+            k.resolve_const(id).and_then(crate::dtype::Constant::as_dim).unwrap_or(-1)
         }
         if op_id.is_null() {
             return Vec::new();
         }
         let mut stack = vec![op_id];
-        let mut visited: Map<OpId, [i32; 8]> = Map::default();
+        // Shapes live in one flat arena; `visited` stores (offset, len) per
+        // resolved op so no per-op Vec is allocated.
+        let mut visited: Map<OpId, (u32, u32)> = Map::default();
+        let mut arena: Vec<Dim> = Vec::new();
+        let mut scratch: Vec<Dim> = Vec::new();
         for _ in 0..250_000 {
             let Some(id) = stack.pop() else {
-                let slots = visited[&op_id];
-                return slots.iter().filter(|&&d| d != 0).map(|&d| d as Dim).collect();
+                let (off, len) = visited[&op_id];
+                return arena[off as usize..(off + len) as usize]
+                    .iter()
+                    .copied()
+                    .filter(|&d| d != 0)
+                    .collect();
             };
             if visited.contains_key(&id) {
                 continue;
             }
             match self.ops[id].op {
                 Op::Const(_) => {
-                    visited.insert(id, [0; 8]);
+                    visited.insert(id, (arena.len() as u32, 0));
                 }
                 // Only unroll sets slots: one dim of `len` lanes on `axis`.
                 Op::Unroll { axis, len } => {
-                    let mut dims = [0; 8];
-                    dims[axis as usize] = i32::from(len);
-                    visited.insert(id, dims);
+                    scratch.clear();
+                    scratch.resize(axis as usize + 1, 0);
+                    scratch[axis as usize] = Dim::from(len);
+                    let start = arena.len() as u32;
+                    arena.extend_from_slice(&scratch);
+                    visited.insert(id, (start, scratch.len() as u32));
                 }
                 // Buffer shapes are positional: slot[i] = dim[i], -1 where
                 // symbolic. The descriptor borrows, never allocates.
                 Op::Param { shape, .. } => {
-                    let mut dims = [0; 8];
+                    scratch.clear();
                     if !shape.is_null() {
                         match self.ops[shape].op {
                             Op::Stack { ref ops } => {
-                                for (i, &d) in ops.iter().enumerate() {
-                                    if i >= dims.len() {
-                                        break;
-                                    }
-                                    dims[i] = resolve_dim(self, d);
-                                }
+                                scratch.extend(ops.iter().map(|&d| resolve_dim(self, d)));
                             }
-                            _ => {
-                                dims[0] = resolve_dim(self, shape);
-                            }
+                            _ => scratch.push(resolve_dim(self, shape)),
                         }
                     }
-                    visited.insert(id, dims);
+                    let start = arena.len() as u32;
+                    arena.extend_from_slice(&scratch);
+                    visited.insert(id, (start, scratch.len() as u32));
                 }
                 // Stacks of IDX_T dims are shape descriptors (positional,
                 // like params); value stacks carry their length in slot 0.
                 Op::Stack { ref ops } => {
                     if ops.iter().all(|&o| self.dtype(o) == IDX_T) {
-                        let mut dims = [0; 8];
-                        for (i, &d) in ops.iter().enumerate() {
-                            if i >= dims.len() {
-                                break;
-                            }
-                            dims[i] = resolve_dim(self, d);
-                        }
-                        visited.insert(id, dims);
+                        scratch.clear();
+                        scratch.extend(ops.iter().map(|&d| resolve_dim(self, d)));
+                        let start = arena.len() as u32;
+                        arena.extend_from_slice(&scratch);
+                        visited.insert(id, (start, scratch.len() as u32));
                     } else {
                         // Value stack: slot 0 is the count, the tail is the
                         // operand's own dims (same as the tensor shape).
-                        match visited.get(&ops[0]) {
-                            Some(&first) => {
-                                let mut dims = [0; 8];
-                                dims[0] = ops.len() as i32;
-                                dims[1..].copy_from_slice(&first[..7]);
-                                visited.insert(id, dims);
+                        match visited.get(&ops[0]).copied() {
+                            Some((off, len)) => {
+                                scratch.clear();
+                                scratch.push(ops.len() as Dim);
+                                scratch.extend_from_slice(&arena[off as usize..(off + len) as usize]);
+                                let start = arena.len() as u32;
+                                arena.extend_from_slice(&scratch);
+                                visited.insert(id, (start, scratch.len() as u32));
                             }
                             None => {
                                 stack.push(id);
@@ -2186,121 +2187,62 @@ impl Kernel {
                     }
                 }
                 Op::Reshape { shape, .. } | Op::Expand { shape, .. } => {
-                    let mut dims = [0; 8];
+                    scratch.clear();
                     if !shape.is_null() {
                         match self.ops[shape].op {
                             Op::Stack { ref ops } => {
-                                for (i, &d) in ops.iter().enumerate() {
-                                    if i >= dims.len() {
-                                        break;
-                                    }
-                                    dims[i] = resolve_dim(self, d);
-                                }
+                                scratch.extend(ops.iter().map(|&d| resolve_dim(self, d)));
                             }
-                            _ => {
-                                dims[0] = resolve_dim(self, shape);
-                            }
+                            _ => scratch.push(resolve_dim(self, shape)),
                         }
                     }
-                    visited.insert(id, dims);
+                    let start = arena.len() as u32;
+                    arena.extend_from_slice(&scratch);
+                    visited.insert(id, (start, scratch.len() as u32));
                 }
-                Op::Permute { x, ref axes } => match visited.get(&x) {
-                    Some(dims) => {
-                        // In-place permute into a fresh array: no Vec.
-                        let dims = *dims;
-                        let mut out = [0; 8];
-                        for (i, &a) in axes.iter().enumerate() {
-                            if i >= out.len() {
-                                break;
+                Op::Permute { x, ref axes } => match visited.get(&x).copied() {
+                    Some((off, len)) => {
+                        scratch.clear();
+                        for &a in axes.iter() {
+                            let a = a as usize;
+                            scratch.push(if a < len as usize { arena[off as usize + a] } else { 0 });
+                        }
+                        let start = arena.len() as u32;
+                        arena.extend_from_slice(&scratch);
+                        visited.insert(id, (start, scratch.len() as u32));
+                    }
+                    None => {
+                        stack.push(id);
+                        stack.push(x);
+                    }
+                },
+                Op::Flip { x, .. }
+                | Op::Store { src: x, .. }
+                | Op::Cast { x, .. }
+                | Op::Bitcast { x, .. }
+                | Op::Unary { x, .. } => match visited.get(&x).copied() {
+                    Some((off, len)) => {
+                        let start = arena.len() as u32;
+                        arena.extend_from_within(off as usize..(off + len) as usize);
+                        visited.insert(id, (start, len));
+                    }
+                    None => {
+                        stack.push(id);
+                        stack.push(x);
+                    }
+                },
+                Op::Narrow { x, axis, len, .. } | Op::Pad { x, axis, len, .. } => {
+                    match visited.get(&x).copied() {
+                        Some((off, plen)) => {
+                            scratch.clear();
+                            scratch.extend_from_slice(&arena[off as usize..(off + plen) as usize]);
+                            if scratch.len() <= axis as usize {
+                                scratch.resize(axis as usize + 1, 0);
                             }
-                            out[i] = dims[a as usize];
-                        }
-                        visited.insert(id, out);
-                    }
-                    None => {
-                        stack.push(id);
-                        stack.push(x);
-                    }
-                },
-                Op::Flip { x, .. } => match visited.get(&x) {
-                    Some(dims) => {
-                        visited.insert(id, *dims);
-                    }
-                    None => {
-                        stack.push(id);
-                        stack.push(x);
-                    }
-                },
-                Op::Narrow { x, axis, len, .. } | Op::Pad { x, axis, len, .. } => match visited.get(&x).cloned() {
-                    Some(mut dims) => {
-                        dims[axis as usize] = resolve_dim(self, len);
-                        visited.insert(id, dims);
-                    }
-                    None => {
-                        stack.push(id);
-                        stack.push(x);
-                    }
-                },
-                // Binary is implicit broadcast, per slot: equal slots
-                // agree; a -1 (symbolic), 0 (unset) or 1 (scalar) side
-                // takes the max; two differing concrete dims panic.
-                Op::Binary { x, y, .. } => {
-                    let x_done = visited.contains_key(&x);
-                    let y_done = visited.contains_key(&y);
-                    if !x_done || !y_done {
-                        // Not both operands resolved yet: revisit after.
-                        stack.push(id);
-                        if !x_done {
-                            stack.push(x);
-                        }
-                        if !y_done {
-                            stack.push(y);
-                        }
-                        continue;
-                    }
-                    let xd = visited[&x];
-                    let yd = visited[&y];
-                    let mut dims = [0; 8];
-                    for i in 0..dims.len() {
-                        let (a, b) = (xd[i], yd[i]);
-                        dims[i] = if a == b {
-                            a
-                        } else if a == -1 || a == 0 || a == 1 || b == -1 || b == 0 || b == 1 {
-                            a.max(b)
-                        } else {
-                            panic!("binary with unequal dims {a} vs {b}");
-                        };
-                    }
-                    visited.insert(id, dims);
-                }
-                // Reduce zeroes the reduced lane's slot when the axis is
-                // an `Op::Unroll`, otherwise it drops the last dim.
-                Op::Reduce { x, reduce_axis, .. } => match visited.get(&x).cloned() {
-                    Some(mut dims) => {
-                        match (!reduce_axis.is_null()).then(|| &self.ops[reduce_axis].op) {
-                            Some(Op::Unroll { axis, .. }) => {
-                                dims[*axis as usize] = 0;
-                            }
-                            _ => {
-                                for i in (0..dims.len()).rev() {
-                                    if dims[i] != 0 {
-                                        dims[i] = 0;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        visited.insert(id, dims);
-                    }
-                    None => {
-                        stack.push(id);
-                        stack.push(x);
-                    }
-                },
-                Op::Store { src: x, .. } | Op::Cast { x, .. } | Op::Bitcast { x, .. } | Op::Unary { x, .. } => {
-                    match visited.get(&x) {
-                        Some(dims) => {
-                            visited.insert(id, *dims);
+                            scratch[axis as usize] = resolve_dim(self, len);
+                            let start = arena.len() as u32;
+                            arena.extend_from_slice(&scratch);
+                            visited.insert(id, (start, scratch.len() as u32));
                         }
                         None => {
                             stack.push(id);
@@ -2308,6 +2250,71 @@ impl Kernel {
                         }
                     }
                 }
+                // Binary is implicit broadcast, per slot: equal slots
+                // agree; a -1 (symbolic), 0 (unset) or 1 (scalar) side
+                // takes the max; two differing concrete dims panic.
+                Op::Binary { x, y, .. } => {
+                    let xd = visited.get(&x).copied();
+                    let yd = visited.get(&y).copied();
+                    let (Some((xoff, xlen)), Some((yoff, ylen))) = (xd, yd) else {
+                        stack.push(id);
+                        if xd.is_none() {
+                            stack.push(x);
+                        }
+                        if yd.is_none() {
+                            stack.push(y);
+                        }
+                        continue;
+                    };
+                    let n = (xlen as usize).max(ylen as usize);
+                    scratch.clear();
+                    scratch.resize(n, 0);
+                    for i in 0..n {
+                        let a = if i < xlen as usize { arena[xoff as usize + i] } else { 0 };
+                        let b = if i < ylen as usize { arena[yoff as usize + i] } else { 0 };
+                        scratch[i] = if a == b {
+                            a
+                        } else if a == -1 || a == 0 || a == 1 || b == -1 || b == 0 || b == 1 {
+                            a.max(b)
+                        } else {
+                            panic!("binary with unequal dims {a} vs {b}");
+                        };
+                    }
+                    let start = arena.len() as u32;
+                    arena.extend_from_slice(&scratch);
+                    visited.insert(id, (start, scratch.len() as u32));
+                }
+                // Reduce zeroes the reduced lane's slot when the axis is
+                // an `Op::Unroll`, otherwise it drops the last dim.
+                Op::Reduce { x, reduce_axis, .. } => match visited.get(&x).copied() {
+                    Some((off, plen)) => {
+                        scratch.clear();
+                        scratch.extend_from_slice(&arena[off as usize..(off + plen) as usize]);
+                        match (!reduce_axis.is_null()).then(|| &self.ops[reduce_axis].op) {
+                            Some(Op::Unroll { axis, .. }) => {
+                                if scratch.len() <= *axis as usize {
+                                    scratch.resize(*axis as usize + 1, 0);
+                                }
+                                scratch[*axis as usize] = 0;
+                            }
+                            _ => {
+                                for i in (0..scratch.len()).rev() {
+                                    if scratch[i] != 0 {
+                                        scratch[i] = 0;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let start = arena.len() as u32;
+                        arena.extend_from_slice(&scratch);
+                        visited.insert(id, (start, scratch.len() as u32));
+                    }
+                    None => {
+                        stack.push(id);
+                        stack.push(x);
+                    }
+                },
                 // Select merges the cond and both value arms (same
                 // broadcast merge as Binary above, applied twice:
                 // scalars broadcast). The cond contributes lanes exactly
@@ -2316,28 +2323,31 @@ impl Kernel {
                 // and view propagation treats a vector select as a scalar
                 // read.
                 Op::Select { cond: c, if_true: x, if_false: y } => {
-                    let x_done = visited.contains_key(&x);
-                    let y_done = visited.contains_key(&y);
-                    let c_done = visited.contains_key(&c);
-                    if !x_done || !y_done || !c_done {
+                    let xd = visited.get(&x).copied();
+                    let yd = visited.get(&y).copied();
+                    let cd = visited.get(&c).copied();
+                    if xd.is_none() || yd.is_none() || cd.is_none() {
                         stack.push(id);
-                        if !x_done {
+                        if xd.is_none() {
                             stack.push(x);
                         }
-                        if !y_done {
+                        if yd.is_none() {
                             stack.push(y);
                         }
-                        if !c_done {
+                        if cd.is_none() {
                             stack.push(c);
                         }
                         continue;
                     }
-                    let xd = visited[&x];
-                    let yd = visited[&y];
-                    let cd = visited[&c];
-                    let mut dims = [0; 8];
-                    for i in 0..dims.len() {
-                        let (a, b) = (cd[i], xd[i]);
+                    let (xoff, xlen) = xd.unwrap();
+                    let (yoff, ylen) = yd.unwrap();
+                    let (coff, clen) = cd.unwrap();
+                    let n = (xlen as usize).max(ylen as usize).max(clen as usize);
+                    scratch.clear();
+                    scratch.resize(n, 0);
+                    for i in 0..n {
+                        let a = if i < clen as usize { arena[coff as usize + i] } else { 0 };
+                        let b = if i < xlen as usize { arena[xoff as usize + i] } else { 0 };
                         let m = if a == b {
                             a
                         } else if a == -1 || a == 0 || a == 1 || b == -1 || b == 0 || b == 1 {
@@ -2345,8 +2355,8 @@ impl Kernel {
                         } else {
                             panic!("select with unequal dims {a} vs {b}");
                         };
-                        let d = yd[i];
-                        dims[i] = if m == d {
+                        let d = if i < ylen as usize { arena[yoff as usize + i] } else { 0 };
+                        scratch[i] = if m == d {
                             m
                         } else if m == -1 || m == 0 || m == 1 || d == -1 || d == 0 || d == 1 {
                             m.max(d)
@@ -2354,19 +2364,27 @@ impl Kernel {
                             panic!("select with unequal dims {m} vs {d}");
                         };
                     }
-                    visited.insert(id, dims);
+                    let start = arena.len() as u32;
+                    arena.extend_from_slice(&scratch);
+                    visited.insert(id, (start, scratch.len() as u32));
                 }
                 Op::TT(TTOp::Unpacr { .. }) => {
-                    visited.insert(id, [32, 32, 0, 0, 0, 0, 0, 0]);
+                    let start = arena.len() as u32;
+                    arena.extend_from_slice(&[32, 32]);
+                    visited.insert(id, (start, 2));
                 }
                 Op::TT(TTOp::Setrwc { .. }) => {
-                    visited.insert(id, [32, 32, 0, 0, 0, 0, 0, 0]);
+                    let start = arena.len() as u32;
+                    arena.extend_from_slice(&[32, 32]);
+                    visited.insert(id, (start, 2));
                 }
                 // An elementwise SFPU op keeps its first input's shape:
                 // a rank-1 row stays rank-1, a tile stays a tile.
-                Op::TT(TTOp::Sfpu { a, .. }) => match visited.get(&a) {
-                    Some(dims) => {
-                        visited.insert(id, *dims);
+                Op::TT(TTOp::Sfpu { a, .. }) => match visited.get(&a).copied() {
+                    Some((off, len)) => {
+                        let start = arena.len() as u32;
+                        arena.extend_from_within(off as usize..(off + len) as usize);
+                        visited.insert(id, (start, len));
                     }
                     None => {
                         stack.push(id);
@@ -2374,18 +2392,22 @@ impl Kernel {
                     }
                 },
                 // A row op's value is the tile it touches.
-                Op::TT(TTOp::SfpLoad(ref load)) => match visited.get(&load.slot) {
-                    Some(dims) => {
-                        visited.insert(id, *dims);
+                Op::TT(TTOp::SfpLoad(ref load)) => match visited.get(&load.slot).copied() {
+                    Some((off, len)) => {
+                        let start = arena.len() as u32;
+                        arena.extend_from_within(off as usize..(off + len) as usize);
+                        visited.insert(id, (start, len));
                     }
                     None => {
                         stack.push(id);
                         stack.push(load.slot);
                     }
                 },
-                Op::TT(TTOp::SfpStore(ref store)) => match visited.get(&store.slot) {
-                    Some(dims) => {
-                        visited.insert(id, *dims);
+                Op::TT(TTOp::SfpStore(ref store)) => match visited.get(&store.slot).copied() {
+                    Some((off, len)) => {
+                        let start = arena.len() as u32;
+                        arena.extend_from_within(off as usize..(off + len) as usize);
+                        visited.insert(id, (start, len));
                     }
                     None => {
                         stack.push(id);
@@ -2394,12 +2416,16 @@ impl Kernel {
                 },
                 // Lane extraction clears the leading set axis (unset axes
                 // stay unset so later axes keep their positions).
-                Op::Index { vec: x, .. } => match visited.get(&x).cloned() {
-                    Some(mut dims) => {
-                        if let Some(axis) = dims.iter().position(|&d| d != 0) {
-                            dims[axis] = 0;
+                Op::Index { vec: x, .. } => match visited.get(&x).copied() {
+                    Some((off, plen)) => {
+                        scratch.clear();
+                        scratch.extend_from_slice(&arena[off as usize..(off + plen) as usize]);
+                        if let Some(axis) = scratch.iter().position(|&d| d != 0) {
+                            scratch[axis] = 0;
                         }
-                        visited.insert(id, dims);
+                        let start = arena.len() as u32;
+                        arena.extend_from_slice(&scratch);
+                        visited.insert(id, (start, scratch.len() as u32));
                     }
                     None => {
                         stack.push(id);
@@ -2409,8 +2435,7 @@ impl Kernel {
                 // A fragment value has its native width in slot 0
                 // (widths match the hardware's native fragment sizes).
                 Op::Wmma { dims, .. } => {
-                    let mut out = [0; 8];
-                    out[0] = match dims {
+                    let width = match dims {
                         MMADims::m8n8k16 => 2,
                         MMADims::m16n8k8 => 4,
                         MMADims::m16n8k16 => 4,
@@ -2419,55 +2444,43 @@ impl Kernel {
                         MMADims::m8n8k32 => 2,
                         MMADims::m8n8k128 => 2,
                     };
-                    visited.insert(id, out);
+                    let start = arena.len() as u32;
+                    arena.push(width);
+                    visited.insert(id, (start, 1));
                 }
                 // Loops and ranges are scalar iterators: no slots.
                 Op::Range { .. } | Op::Loop { .. } => {
-                    visited.insert(id, [0; 8]);
+                    visited.insert(id, (arena.len() as u32, 0));
                 }
                 // Loads and copies ride their index expression; a null
                 // index is scalar by form.
-                Op::Load { src_idx, .. } => {
+                Op::Load { src_idx, .. } | Op::Copy { src_idx, .. } => {
                     if src_idx.is_null() {
-                        visited.insert(id, [0; 8]);
+                        visited.insert(id, (arena.len() as u32, 0));
                     } else {
-                        match visited.get(&src_idx).cloned() {
-                            Some(dims) => {
-                                visited.insert(id, dims);
+                        match visited.get(&src_idx).copied() {
+                            Some((off, len)) => {
+                                let start = arena.len() as u32;
+                                arena.extend_from_within(off as usize..(off + len) as usize);
+                                visited.insert(id, (start, len));
                             }
                             None => {
                                 stack.push(id);
                                 stack.push(src_idx);
                                 continue;
                             }
-                        };
-                    }
-                }
-                Op::Copy { src_idx, .. } => {
-                    if src_idx.is_null() {
-                        visited.insert(id, [0; 8]);
-                    } else {
-                        match visited.get(&src_idx).cloned() {
-                            Some(dims) => {
-                                visited.insert(id, dims);
-                            }
-                            None => {
-                                stack.push(id);
-                                stack.push(src_idx);
-                                continue;
-                            }
-                        };
+                        }
                     }
                 }
                 // A buffer's element count sits in slot 0.
                 Op::Storage { len, .. } => {
-                    let mut dims = [0; 8];
-                    dims[0] = len as i32;
-                    visited.insert(id, dims);
+                    let start = arena.len() as u32;
+                    arena.push(len as Dim);
+                    visited.insert(id, (start, 1));
                 }
                 // Effect-only and embedded ops carry no value shape.
                 _ => {
-                    visited.insert(id, [0; 8]);
+                    visited.insert(id, (arena.len() as u32, 0));
                 }
             }
         }

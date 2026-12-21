@@ -2237,7 +2237,8 @@ impl Runtime {
             | TensorData::Graph { class_id, graph_id, shape_id, .. }
             | TensorData::Promoted { class_id, graph_id, shape_id, .. } => {
                 assert!(!self.graphs[graph_id].dead, "tape scope has ended (tensor belongs to a dead tape scope");
-                // TODO measure actual time by running a test copy
+                // Timing is modeled at compile time from the measured pool-pair
+                // bandwidth/latency table once the source placement is known.
                 let cid = self.push_op(graph_id, Op::ToDevice { x: class_id, device, time: 0 });
                 self.graphs[graph_id].ref_count += 1;
                 // Shape-preserving op: share the input's shape expression.
