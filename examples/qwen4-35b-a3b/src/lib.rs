@@ -21,7 +21,6 @@ const HIDDEN: i64 = 2048;
 const EXPERT_COUNT: i64 = 256;
 const EXPERT_USED: i64 = 8;
 const EXPERT_FFN: i64 = 512;
-const SHARED_EXPERT_FFN: i64 = 512;
 const FULL_ATTN_INTERVAL: i64 = 4;
 
 /// Check if a block is a full attention block (blocks 3, 7, 11, 15, ...).
@@ -108,7 +107,6 @@ pub fn detect_qdtype(block_bytes: i64) -> Option<QDType> {
     }
 }
 
-
 /// Block type: GDN (linear attention) or Full (standard attention).
 pub enum Block {
     GDN(Qwen4Block),
@@ -117,7 +115,7 @@ pub enum Block {
 
 impl FullAttentionBlock {
     /// Forward pass for full attention block.
-    fn forward(&mut self, x: &Tensor, pos: &Tensor, seq: i64) -> Result<Tensor, ZyxError> {
+    fn forward(&mut self, x: &Tensor, seq: i64) -> Result<Tensor, ZyxError> {
         // Normalize input.
         let h = self.hc_attn_norm.forward(x)?;
 
@@ -400,15 +398,7 @@ impl Qwen4Block {
         let k_dim = k_heads * head_dim;
         let v_dim = 32i64 * head_dim;
 
-        let q = mixed.narrow(1, 0, k_dim)?.reshape([seq, k_heads, head_dim])?;
-        let k = mixed.narrow(1, k_dim, k_dim)?.reshape([seq, k_heads, head_dim])?;
         let v = mixed.narrow(1, k_dim + k_dim, v_dim)?.reshape([seq, 32, head_dim])?;
-
-        let eps = 1e-6f32;
-        let q = q.clone() * (q.square().sum_keepdim([-1])? + Tensor::from(eps)).rsqrt();
-        let k = k.clone() * (k.square().sum_keepdim([-1])? + Tensor::from(eps)).rsqrt();
-        let scale = Tensor::from(1.0f32 / (32.0f32).sqrt());
-        let q = q * scale;
 
         // Delta rule SSM
         let b = beta.sigmoid();
@@ -466,20 +456,28 @@ impl Qwen4Block {
         let expert_ids_vec = expert_ids.to_vec::<i32>()?;
         let topk_weights_vec = topk_weights.reshape([EXPERT_USED])?.to_vec::<f32>()?;
 
-        // Compute all expert outputs in parallel
+        // Compute expert outputs with proper cache hierarchy
         let mut expert_outputs: Vec<Tensor> = Vec::with_capacity(EXPERT_USED as usize);
-        for (k, &expert_id_i32) in expert_ids_vec.iter().enumerate() {
+
+        for expert_id_i32 in expert_ids_vec {
             let expert_id = expert_id_i32 as i64;
 
-            // Track expert access and promote hot experts to VRAM
-            let tier = memory_manager.access(layer_idx, expert_id);
+            // Track access
+            memory_manager.access(layer_idx, expert_id);
 
-            // If expert is in Host memory, try to promote it to VRAM
-            if tier == MemoryTier::Host {
-                memory_manager.try_promote(layer_idx, expert_id);
+            // Check if expert is in VRAM (cache hit)
+            let in_vram = memory_manager.is_in_vram(layer_idx, expert_id);
+
+            if !in_vram {
+                // Cache miss: promote to VRAM
+                // If VRAM is full, evict coldest expert first to make room
+                if memory_manager.is_full() {
+                    memory_manager.evict_coldest();
+                }
+                memory_manager.promote(layer_idx, expert_id);
             }
 
-            // Extract this expert's weights (still quantized, dequant fused by egraph)
+            // Extract weights (in real implementation, this would be VRAM-resident if promoted)
             let gate_w = gate_exp_3d.narrow(0, expert_id, 1)?.squeeze([0]); // [512, 2048]
             let up_w = up_exp_3d.narrow(0, expert_id, 1)?.squeeze([0]); // [512, 2048]
             let down_w = down_exp_3d.narrow(0, expert_id, 1)?.squeeze([0]); // [2048, 512]
@@ -526,8 +524,46 @@ pub struct ExpertMemoryManager {
     placements: HashMap<(i64, i64), MemoryTier>,
     /// Maximum experts in VRAM (budget).
     pub vram_budget: usize,
-    /// Currently promoted experts.
+    /// Currently promoted experts (in VRAM).
     promoted: std::collections::HashSet<(i64, i64)>,
+}
+
+impl ExpertMemoryManager {
+    /// Check if an expert is currently in VRAM.
+    pub fn is_in_vram(&self, layer_idx: i64, expert_id: i64) -> bool {
+        self.promoted.contains(&(layer_idx, expert_id))
+    }
+
+    /// Check if VRAM budget is full.
+    pub fn is_full(&self) -> bool {
+        self.promoted.len() >= self.vram_budget
+    }
+
+    /// Promote an expert to VRAM.
+    /// Assumes VRAM is not full (call is_full() and evict_coldest() first if needed).
+    pub fn promote(&mut self, layer_idx: i64, expert_id: i64) {
+        let key = (layer_idx, expert_id);
+        self.promoted.insert(key);
+        self.placements.insert(key, MemoryTier::VRAM);
+    }
+
+    /// Evict the coldest expert (lowest access count) from VRAM.
+    /// Returns the evicted expert, or None if VRAM is empty.
+    pub fn evict_coldest(&mut self) -> Option<(i64, i64)> {
+        if self.promoted.is_empty() {
+            return None;
+        }
+
+        // Find expert with lowest access count.
+        let coldest = self.promoted.iter()
+            .map(|&key| (key, self.access_counts.get(&key).copied().unwrap_or(0)))
+            .min_by_key(|&(_, count)| count)
+            .map(|(key, _)| key)?;
+
+        self.promoted.remove(&coldest);
+        self.placements.insert(coldest, MemoryTier::Host);
+        Some(coldest)
+    }
 }
 
 impl ExpertMemoryManager {
@@ -553,24 +589,7 @@ impl ExpertMemoryManager {
         MemoryTier::Host
     }
 
-    /// Try to promote an expert to VRAM. Returns true if promoted.
-    fn try_promote(&mut self, layer_idx: i64, expert_id: i64) -> bool {
-        let key = (layer_idx, expert_id);
 
-        // Already promoted?
-        if self.promoted.contains(&key) {
-            return true;
-        }
-
-        // Check budget.
-        if self.promoted.len() >= self.vram_budget {
-            return false;
-        }
-
-        self.promoted.insert(key);
-        self.placements.insert(key, MemoryTier::VRAM);
-        true
-    }
 
     /// Demote all experts except the top-K by access count.
     fn demote_cold(&mut self, keep_top_k: usize) {
@@ -695,7 +714,7 @@ impl Qwen4 {
             let pre = format!("blk.{i}.");
 
             // Helper to load a QWeight with explicit logical shape.
-            let mut load_quant = |name: &str, shape: Vec<i64>| -> Result<QWeight, ZyxError> {
+            let load_quant = |name: &str, shape: Vec<i64>| -> Result<QWeight, ZyxError> {
                 let tensor = weights.get(&(pre.to_string() + name))
                     .ok_or_else(|| ZyxError::ShapeError(format!("missing {pre}{name}").into()))?
                     .clone();
@@ -703,7 +722,7 @@ impl Qwen4 {
             };
 
             // Helper to load a dense tensor.
-            let mut load_tensor = |name: &str| -> Result<Tensor, ZyxError> {
+            let load_tensor = |name: &str| -> Result<Tensor, ZyxError> {
                 weights.get(&(pre.to_string() + name))
                     .cloned()
                     .ok_or_else(|| ZyxError::ShapeError(format!("missing {pre}{name}").into()))
@@ -828,7 +847,7 @@ impl Qwen4 {
                 // Select the blocks and dequantize.
                 let picked = blocks.index_select(0, index)?;
                 let emb_w = picked.dequantize(*qdtype, DType::F32)?;
-                let mut x = emb_w.reshape([seq, HIDDEN])?;
+                let x = emb_w.reshape([seq, HIDDEN])?;
                 self.forward_impl(x, pos, seq)
             }
         }
@@ -844,7 +863,7 @@ impl Qwen4 {
                 Block::Full(b) => {
                     // TODO: Implement tape caching for full attention blocks.
                     // Full attention blocks don't have MoE routing, so no memory_manager needed.
-                    x = b.forward(&x, pos, seq)?;
+                    x = b.forward(&x, seq)?;
                 }
             }
         }
