@@ -119,7 +119,9 @@ pub struct Config {
 
 impl Config {
     fn num_key_value_heads(&self) -> Tensor {
-        self.num_key_value_heads.clone().unwrap_or(self.num_attention_heads.clone())
+        self.num_key_value_heads
+            .clone()
+            .unwrap_or(self.num_attention_heads.clone())
     }
 
     fn head_dim(&self) -> Tensor {
@@ -259,9 +261,23 @@ impl Attention {
         let rotary_emb = RotaryEmbedding::new(cfg).unwrap();
         let (q_layernorm, k_layernorm) = if cfg.qk_layernorm {
             //let q_layernorm = layer_norm(head_dim, cfg.layer_norm_eps, vb.pp("q_layernorm")).unwrap();
-            let q_layernorm = LayerNorm::new([head_dim.clone()], cfg.layer_norm_eps, true, true, DType::F16).unwrap();
+            let q_layernorm = LayerNorm::new(
+                [head_dim.clone()],
+                cfg.layer_norm_eps,
+                true,
+                true,
+                DType::F16,
+            )
+            .unwrap();
             //let k_layernorm = layer_norm(head_dim, cfg.layer_norm_eps, vb.pp("k_layernorm")).unwrap();
-            let k_layernorm = LayerNorm::new([head_dim.clone()], cfg.layer_norm_eps, true, true, DType::F16).unwrap();
+            let k_layernorm = LayerNorm::new(
+                [head_dim.clone()],
+                cfg.layer_norm_eps,
+                true,
+                true,
+                DType::F16,
+            )
+            .unwrap();
             (Some(q_layernorm), Some(k_layernorm))
         } else {
             (None, None)
@@ -348,15 +364,24 @@ impl Attention {
         let value_states = repeat_kv(value_states, num_kv_groups);
 
         let attn_output = query_states
-            .attention(&key_states, &value_states, attention_mask.as_ref(), 0.0)
+            .attention(
+                &key_states,
+                &value_states,
+                attention_mask,
+                0.0,
+                DType::F16,
+                DType::F16,
+                DType::F32,
+            )
             .unwrap();
         let attn_output = attn_output.transpose(1, 2).unwrap();
-        let d: i64 = attn_output
-            .shape()[2..]
+        let d: i64 = attn_output.shape()[2..]
             .iter()
             .map(|d| d.item::<i64>())
             .product();
-        let attn_output = attn_output.reshape([b_size, seq_len, Tensor::from(d)]).unwrap();
+        let attn_output = attn_output
+            .reshape([b_size, seq_len, Tensor::from(d)])
+            .unwrap();
         self.o_proj.forward(attn_output).unwrap()
     }
 
@@ -931,7 +956,8 @@ fn main() -> Result<(), ZyxError> {
 
     let model = {
         //let vb = unsafe { VarBuilder::from_mmaped_safetensors(filename, dtype)? };
-        let mut vb: HashMap<String, Tensor> = Tensor::load(models.join("model.safetensors")).unwrap();
+        let mut vb: HashMap<String, Tensor> =
+            Tensor::load(models.join("model.safetensors")).unwrap();
         //let mut keys: Vec<String> = vb.keys().cloned().collect();
         //keys.sort();
         //println!("{:?}", keys);

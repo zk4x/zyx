@@ -12,7 +12,6 @@ members = [
     "llama",
     "bonsai-27b",
     "qwen4-35b-a3b",
-    "tt_gemm",
     "onnx-resnet",
     "onnx-yolo",
     "onnx-bert",

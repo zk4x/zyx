@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use zyx::{DType, FrozenTape, Module, Tensor, ZyxError, QDType};
+use zyx::{DType, FrozenTape, Tensor, ZyxError, QDType};
 use zyx_derive::Module;
 use zyx_nn::RMSNorm;
 
@@ -465,46 +465,46 @@ impl Qwen4Block {
         // Run top-8 routed experts in parallel (batched)
         let expert_ids_vec = expert_ids.to_vec::<i32>()?;
         let topk_weights_vec = topk_weights.reshape([EXPERT_USED])?.to_vec::<f32>()?;
-        
+
         // Compute all expert outputs in parallel
         let mut expert_outputs: Vec<Tensor> = Vec::with_capacity(EXPERT_USED as usize);
         for (k, &expert_id_i32) in expert_ids_vec.iter().enumerate() {
             let expert_id = expert_id_i32 as i64;
-            
+
             // Track expert access and promote hot experts to VRAM
             let tier = memory_manager.access(layer_idx, expert_id);
-            
+
             // If expert is in Host memory, try to promote it to VRAM
             if tier == MemoryTier::Host {
                 memory_manager.try_promote(layer_idx, expert_id);
             }
-            
+
             // Extract this expert's weights (still quantized, dequant fused by egraph)
             let gate_w = gate_exp_3d.narrow(0, expert_id, 1)?.squeeze([0]); // [512, 2048]
             let up_w = up_exp_3d.narrow(0, expert_id, 1)?.squeeze([0]); // [512, 2048]
             let down_w = down_exp_3d.narrow(0, expert_id, 1)?.squeeze([0]); // [2048, 512]
-            
+
             // Run expert FFN (dequant happens as part of matmul, fused by egraph)
             let gate = ffn_in.matmul(&gate_w.t())?;
             let up = ffn_in.matmul(&up_w.t())?;
             let act = gate.swish() * up;
             let expert_out = act.matmul(&down_w.t())?;
-            
+
             expert_outputs.push(expert_out);
         }
-        
+
         // Stack expert outputs: [seq, 8, hidden]
         let expert_stack = Tensor::stack_axis(&expert_outputs, 1i32)?;
-        
+
         // Weight by routing probabilities: [seq, 8, hidden] * [seq, 8, 1]
         let weights_reshaped = Tensor::from(topk_weights_vec.clone())
             .reshape([1, EXPERT_USED, 1])?
             .expand([seq, EXPERT_USED, 1])?;
         let weighted = expert_stack * weights_reshaped;
-        
+
         // Sum across expert dimension: [seq, hidden]
         let ffn_routed = weighted.sum_keepdim([1i32])?.squeeze([1i32]);
-        
+
         ffn_out = ffn_out + ffn_routed;
 
         Ok(attn_out + ffn_out)
@@ -848,7 +848,7 @@ impl Qwen4 {
                 }
             }
         }
-        
+
         // Demote cold experts to make room for hot ones (every forward pass)
         // Keep top 50% of promoted experts by access count
         let budget = self.memory_manager.vram_budget;
