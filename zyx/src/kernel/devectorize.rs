@@ -403,10 +403,11 @@ impl Kernel {
         // each clone one slot, and its value is that one element — never the
         // whole fragment the lane selects from. A broadcast value or an access
         // that is not a run keeps the value whole (its own lanes carry it).
-        let sliced: Set<OpId> = if unroll.is_some() {
+        let (sliced, plain_slice): (Set<OpId>, Set<OpId>) = if unroll.is_some() {
             let lane = space[0].0;
             let width: Dim = Dim::from(i64::try_from(total).expect("devectorize: lane count exceeds Dim"));
             let mut sliced = Set::default();
+            let mut plain_slice = Set::default();
             if width > Dim::from(1) {
                 for (id, op) in self.iter_unordered() {
                     let Op::Store { dst, dst_idx, src } = op else {
@@ -418,37 +419,46 @@ impl Kernel {
                     {
                         continue;
                     }
-                    let addr = match self.at(*src) {
-                        Op::PTX(p) => match p.as_ref() {
-                            PTXOp::VLdMatrix { addr, .. } | PTXOp::LdMatrix { addr, .. } => Some(*addr),
-                            _ => None,
-                        },
-                        _ => None,
-                    };
-                    let rank_one = addr.is_some_and(|addr| {
-                        let mut stack = vec![addr];
-                        let mut seen = Set::default();
-                        while let Some(x) = stack.pop() {
-                            if !seen.insert(x) {
-                                continue;
+                    match self.at(*src) {
+                        Op::PTX(p) => {
+                            let addr = match p.as_ref() {
+                                PTXOp::VLdMatrix { addr, .. } | PTXOp::LdMatrix { addr, .. } => *addr,
+                                _ => continue,
+                            };
+                            let mut stack = vec![addr];
+                            let mut seen = Set::default();
+                            let mut rank_one = true;
+                            while let Some(x) = stack.pop() {
+                                if !seen.insert(x) {
+                                    continue;
+                                }
+                                match self.at(x) {
+                                    // Any lane in the address is a dimension of the
+                                    // value in front of its words.
+                                    Op::Unroll { .. } => {
+                                        rank_one = false;
+                                        break;
+                                    }
+                                    _ => stack.extend(self.at(x).parameters().filter(|p| !p.is_null())),
+                                }
                             }
-                            match self.at(x) {
-                                // Any lane in the address is a dimension of the
-                                // value in front of its words.
-                                Op::Unroll { .. } => return false,
-                                _ => stack.extend(self.at(x).parameters().filter(|p| !p.is_null())),
+                            if rank_one {
+                                sliced.insert(id);
                             }
                         }
-                        true
-                    });
-                    if rank_one {
-                        sliced.insert(id);
+                        // A value that survives the lane unchanged (a
+                        // fragment result, or any non-PTX value) is sliced at
+                        // the store loop once the walk knows whether the lane
+                        // remapped it.
+                        _ => {
+                            plain_slice.insert(id);
+                        }
                     }
                 }
             }
-            sliced
+            (sliced, plain_slice)
         } else {
-            Set::default()
+            (Set::default(), Set::default())
         };
 
         // The per-op clones for lanes `1..total` (lane 0 rewrites the original).
@@ -599,10 +609,13 @@ impl Kernel {
                         walk_id = next;
                         continue;
                     }
-                    // A store in `sliced` writes one value element per slot of
-                    // a register storage this round; its clone's value is that
-                    // element.
-                    let run = sliced.contains(&walk_id);
+                    // A store in `sliced`, or a plain register-storage store
+                    // whose value survives the lane unchanged, writes one
+                    // value element per slot this round; its clone's value is
+                    // that element.
+                    let run = sliced.contains(&walk_id)
+                        || (plain_slice.contains(&walk_id)
+                            && matches!(op, Op::Store { src, .. } if !remaps.contains_key(src)));
                     let mut ids = Vec::with_capacity(total as usize - 1);
                     let mut at_id = walk_id;
                     for flat in 1..total {
