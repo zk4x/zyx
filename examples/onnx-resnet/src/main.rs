@@ -23,9 +23,7 @@ const ITERS: usize = 50;
 /// available non-CPU device.
 fn device() -> Dev {
     if let Ok(s) = std::env::var("ZYX_DEV") {
-        return s
-            .parse()
-            .unwrap_or_else(|e| panic!("ZYX_DEV: {e}"));
+        return s.parse().unwrap_or_else(|e| panic!("ZYX_DEV: {e}"));
     }
     Dev::all()
         .into_iter()
@@ -140,7 +138,11 @@ fn main() -> Result<(), ZyxError> {
 
     if matches != N_INPUTS {
         return Err(ZyxError::ParseError(
-            format!("zyx and ONNX Runtime disagree on {}/{N_INPUTS} inputs", N_INPUTS - matches).into(),
+            format!(
+                "zyx and ONNX Runtime disagree on {}/{N_INPUTS} inputs",
+                N_INPUTS - matches
+            )
+            .into(),
         ));
     }
     Ok(())

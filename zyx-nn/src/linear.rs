@@ -16,12 +16,7 @@ pub struct Linear {
 
 impl Linear {
     /// Initilize linear layer in device self
-    pub fn new(
-        in_features: i64,
-        out_features: i64,
-        bias: bool,
-        dtype: DType,
-    ) -> Result<Linear, ZyxError> {
+    pub fn new(in_features: i64, out_features: i64, bias: bool, dtype: DType) -> Result<Linear, ZyxError> {
         let l = -(1.0 / (in_features as f32)).sqrt();
         let u = (1.0 / (in_features as f32)).sqrt();
         Ok(Linear {

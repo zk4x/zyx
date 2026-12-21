@@ -38,9 +38,7 @@ impl Conv2d {
         if kernel_size.len() == 1 {
             kernel_size.push(kernel_size[0].clone());
         }
-        let scale = 1f32
-            / ((in_channels * kernel_size.iter().map(|s| s.item::<i64>()).product::<i64>()) as f32)
-                .sqrt();
+        let scale = 1f32 / ((in_channels * kernel_size.iter().map(|s| s.item::<i64>()).product::<i64>()) as f32).sqrt();
         let weight_shape: Vec<Tensor> = {
             let mut shape = vec![out_channels.into(), (in_channels / groups as i64).into()];
             shape.extend(kernel_size.iter().cloned());

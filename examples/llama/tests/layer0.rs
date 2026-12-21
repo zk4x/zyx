@@ -52,15 +52,33 @@ fn layer0() -> Result<(), ZyxError> {
     // GGUF weights, same file as the example. No output.weight exists here,
     // so the tied head path is the only option (matches the example).
     let embed = raw.remove("token_embd.weight").expect("token_embd.weight");
-    let an_w = raw.remove("blk.0.attn_norm.weight").expect("blk.0.attn_norm.weight");
-    let qw = raw.remove("blk.0.attn_q.weight").expect("blk.0.attn_q.weight");
-    let kw = raw.remove("blk.0.attn_k.weight").expect("blk.0.attn_k.weight");
-    let vw = raw.remove("blk.0.attn_v.weight").expect("blk.0.attn_v.weight");
-    let ow = raw.remove("blk.0.attn_output.weight").expect("blk.0.attn_output.weight");
-    let pn_w = raw.remove("blk.0.ffn_norm.weight").expect("blk.0.ffn_norm.weight");
-    let gw = raw.remove("blk.0.ffn_gate.weight").expect("blk.0.ffn_gate.weight");
-    let uw = raw.remove("blk.0.ffn_up.weight").expect("blk.0.ffn_up.weight");
-    let dw = raw.remove("blk.0.ffn_down.weight").expect("blk.0.ffn_down.weight");
+    let an_w = raw
+        .remove("blk.0.attn_norm.weight")
+        .expect("blk.0.attn_norm.weight");
+    let qw = raw
+        .remove("blk.0.attn_q.weight")
+        .expect("blk.0.attn_q.weight");
+    let kw = raw
+        .remove("blk.0.attn_k.weight")
+        .expect("blk.0.attn_k.weight");
+    let vw = raw
+        .remove("blk.0.attn_v.weight")
+        .expect("blk.0.attn_v.weight");
+    let ow = raw
+        .remove("blk.0.attn_output.weight")
+        .expect("blk.0.attn_output.weight");
+    let pn_w = raw
+        .remove("blk.0.ffn_norm.weight")
+        .expect("blk.0.ffn_norm.weight");
+    let gw = raw
+        .remove("blk.0.ffn_gate.weight")
+        .expect("blk.0.ffn_gate.weight");
+    let uw = raw
+        .remove("blk.0.ffn_up.weight")
+        .expect("blk.0.ffn_up.weight");
+    let dw = raw
+        .remove("blk.0.ffn_down.weight")
+        .expect("blk.0.ffn_down.weight");
 
     // Rope tables, same math as the example (llama3 scaling), cast to F16.
     let mut inv_freq: Vec<f32> = (0..hd)
@@ -89,17 +107,48 @@ fn layer0() -> Result<(), ZyxError> {
     let sin = freqs.sin().cast(DType::F16);
 
     // Modules, same construction as the example (norm scales cast to F16).
-    let inorm = RMSNorm { weight: an_w.cast(DType::F16), eps };
-    let post_norm = RMSNorm { weight: pn_w.cast(DType::F16), eps };
-    let q_proj = Linear { weight: qw, bias: None };
-    let k_proj = Linear { weight: kw, bias: None };
-    let v_proj = Linear { weight: vw, bias: None };
-    let o_proj = Linear { weight: ow, bias: None };
-    let gate_proj = Linear { weight: gw, bias: None };
-    let up_proj = Linear { weight: uw, bias: None };
-    let down_proj = Linear { weight: dw, bias: None };
-    let cache_k = Tensor::zeros([max_ctx, nkv, hd], DType::F16).contiguous().unwrap();
-    let cache_v = Tensor::zeros([max_ctx, nkv, hd], DType::F16).contiguous().unwrap();
+    let inorm = RMSNorm {
+        weight: an_w.cast(DType::F16),
+        eps,
+    };
+    let post_norm = RMSNorm {
+        weight: pn_w.cast(DType::F16),
+        eps,
+    };
+    let q_proj = Linear {
+        weight: qw,
+        bias: None,
+    };
+    let k_proj = Linear {
+        weight: kw,
+        bias: None,
+    };
+    let v_proj = Linear {
+        weight: vw,
+        bias: None,
+    };
+    let o_proj = Linear {
+        weight: ow,
+        bias: None,
+    };
+    let gate_proj = Linear {
+        weight: gw,
+        bias: None,
+    };
+    let up_proj = Linear {
+        weight: uw,
+        bias: None,
+    };
+    let down_proj = Linear {
+        weight: dw,
+        bias: None,
+    };
+    let cache_k = Tensor::zeros([max_ctx, nkv, hd], DType::F16)
+        .contiguous()
+        .unwrap();
+    let cache_v = Tensor::zeros([max_ctx, nkv, hd], DType::F16)
+        .contiguous()
+        .unwrap();
 
     // Graph on one tape, mirroring the example forward.
     let tape = Tape::empty();
@@ -131,7 +180,9 @@ fn layer0() -> Result<(), ZyxError> {
         .reshape([1i64.into(), 1i64.into(), vocab_size.clone(), 1i64.into()])
         .unwrap()
         .cast(DType::F32);
-    let wm = embed.reshape([1i64.into(), 1i64.into(), vocab_size, embed_size]).unwrap();
+    let wm = embed
+        .reshape([1i64.into(), 1i64.into(), vocab_size, embed_size])
+        .unwrap();
     let one_hot = arange.equal(idx).unwrap().cast(wm.dtype());
     let xs0 = (one_hot * wm).sum([2]).unwrap();
     // (a) table-row check: direct narrows of the two embedded rows.
@@ -172,8 +223,16 @@ fn layer0() -> Result<(), ZyxError> {
     // KV cache write then full read, same as the example prefill.
     let k_assign = kr.clone().squeeze([0]).transpose(0, 1).unwrap();
     let v_assign = v4.clone().squeeze([0]).transpose(0, 1).unwrap();
-    cache_k.narrow(0, &pos, &seq3).unwrap().assign(&k_assign).unwrap();
-    cache_v.narrow(0, &pos, &seq3).unwrap().assign(&v_assign).unwrap();
+    cache_k
+        .narrow(0, &pos, &seq3)
+        .unwrap()
+        .assign(&k_assign)
+        .unwrap();
+    cache_v
+        .narrow(0, &pos, &seq3)
+        .unwrap()
+        .assign(&v_assign)
+        .unwrap();
     let seq_i = seq3.item::<i64>();
     let cache_len_var = Tensor::variable(seq_i);
     let kk = cache_k
@@ -221,9 +280,14 @@ fn layer0() -> Result<(), ZyxError> {
         attn
     } else {
         let mask: Vec<f32> = (0..seq_len_i as usize)
-            .flat_map(|i| (0..seq_len_i as usize).map(move |j| if j > i { f32::NEG_INFINITY } else { 0.0 }))
+            .flat_map(|i| {
+                (0..seq_len_i as usize).map(move |j| if j > i { f32::NEG_INFINITY } else { 0.0 })
+            })
             .collect();
-        let mask = Tensor::from(mask).reshape([seq_len_i, seq_len_i]).unwrap().cast(attn.dtype());
+        let mask = Tensor::from(mask)
+            .reshape([seq_len_i, seq_len_i])
+            .unwrap()
+            .cast(attn.dtype());
         attn + mask
     };
     let probs = attn.softmax([-1]).unwrap();
@@ -316,7 +380,10 @@ fn layer0() -> Result<(), ZyxError> {
             }
         }
         eprintln!("LAYER0 rmsref maxdiff={maxd}");
-        assert!(maxd < 5e-2, "RMSNorm output differs from host reference: {maxd}");
+        assert!(
+            maxd < 5e-2,
+            "RMSNorm output differs from host reference: {maxd}"
+        );
     }
     for (name, t) in &stages {
         let v: Vec<f32> = t.clone().cast(DType::F32).try_into().unwrap();
@@ -335,7 +402,11 @@ fn layer0() -> Result<(), ZyxError> {
         }
         let mean = sum / v.len().max(1) as f64;
         let first: Vec<String> = v.iter().take(8).map(|x| format!("{x}")).collect();
-        eprintln!("LAYER0 {name} len={} min={mn} max={mx} mean={mean} first8=[{}]", v.len(), first.join(" "));
+        eprintln!(
+            "LAYER0 {name} len={} min={mn} max={mx} mean={mean} first8=[{}]",
+            v.len(),
+            first.join(" ")
+        );
         assert!(v.iter().all(|x| x.is_finite()), "{name} has NaN or inf");
     }
     Ok(())

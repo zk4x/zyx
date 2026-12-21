@@ -86,11 +86,7 @@ impl MultiheadAttention {
     ) -> Result<Self, ZyxError> {
         if embed_dim % num_heads != 0 {
             return Err(ZyxError::shape_error(
-                format!(
-                    "embed_dim ({}) must be divisible by num_heads ({})",
-                    embed_dim, num_heads
-                )
-                .into(),
+                format!("embed_dim ({}) must be divisible by num_heads ({})", embed_dim, num_heads).into(),
             ));
         }
         if num_heads == 0 {
@@ -107,10 +103,7 @@ impl MultiheadAttention {
         let out_proj = Linear::new(embed_dim, embed_dim, bias, dtype)?;
 
         let (bias_k, bias_v) = if add_bias_kv {
-            (
-                Some(Tensor::zeros([1, 1, embed_dim], dtype)),
-                Some(Tensor::zeros([1, 1, embed_dim], dtype)),
-            )
+            (Some(Tensor::zeros([1, 1, embed_dim], dtype)), Some(Tensor::zeros([1, 1, embed_dim], dtype)))
         } else {
             (None, None)
         };
@@ -161,34 +154,16 @@ impl MultiheadAttention {
         let d = &self.head_dim;
 
         // Project and reshape
-        let q = self
-            .q_proj
-            .forward(q)?
-            .reshape([&b, &t_q, h, d])?
-            .transpose(1, 2)?;
-        let mut k = self
-            .k_proj
-            .forward(k)?
-            .reshape([&b, &t_kv, h, d])?
-            .transpose(1, 2)?;
-        let mut v = self
-            .v_proj
-            .forward(v)?
-            .reshape([&b, &t_kv, h, d])?
-            .transpose(1, 2)?;
+        let q = self.q_proj.forward(q)?.reshape([&b, &t_q, h, d])?.transpose(1, 2)?;
+        let mut k = self.k_proj.forward(k)?.reshape([&b, &t_kv, h, d])?.transpose(1, 2)?;
+        let mut v = self.v_proj.forward(v)?.reshape([&b, &t_kv, h, d])?.transpose(1, 2)?;
 
         // Add bias_k / bias_v
         if self.add_bias_kv {
             if let (Some(bk), Some(bv)) = (&self.bias_k, &self.bias_v) {
                 let one: Tensor = 1i64.into();
-                let bk = bk
-                    .expand([&b, &one, &self.embed_dim])?
-                    .reshape([&b, &one, h, d])?
-                    .transpose(1, 2)?;
-                let bv = bv
-                    .expand([&b, &one, &self.embed_dim])?
-                    .reshape([&b, &one, h, d])?
-                    .transpose(1, 2)?;
+                let bk = bk.expand([&b, &one, &self.embed_dim])?.reshape([&b, &one, h, d])?.transpose(1, 2)?;
+                let bv = bv.expand([&b, &one, &self.embed_dim])?.reshape([&b, &one, h, d])?.transpose(1, 2)?;
                 k = Tensor::cat([&k, &bk], 2)?;
                 v = Tensor::cat([&v, &bv], 2)?;
             }
@@ -212,8 +187,7 @@ impl MultiheadAttention {
 
         // Causal mask
         if is_causal {
-            let causal_mask =
-                Tensor::ones([t_q.clone(), t_kv.clone()], attn_scores.dtype()).tril(0)?;
+            let causal_mask = Tensor::ones([t_q.clone(), t_kv.clone()], attn_scores.dtype()).tril(0)?;
             attn_scores = attn_scores.masked_fill(causal_mask.equal(0)?, f32::NEG_INFINITY)?;
         }
 

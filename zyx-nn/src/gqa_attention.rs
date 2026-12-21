@@ -44,12 +44,7 @@ pub(crate) fn repeat_kv(xs: Tensor, n_rep: usize) -> Result<Tensor, ZyxError> {
 }
 
 /// Applies rotary embeddings to `[b, h, seq, d]` at absolute offset `offset`.
-pub(crate) fn rotate(
-    xs: &Tensor,
-    cos: &Tensor,
-    sin: &Tensor,
-    offset: &Tensor,
-) -> Result<Tensor, ZyxError> {
+pub(crate) fn rotate(xs: &Tensor, cos: &Tensor, sin: &Tensor, offset: &Tensor) -> Result<Tensor, ZyxError> {
     let [seq_len, _head_dim] = xs.rdims::<2>()?;
     let [b, h, seq, d] = xs.dims::<4>()?;
     let one = Tensor::from(1i64);
@@ -58,26 +53,20 @@ pub(crate) fn rotate(
     // `cos`/`sin` are `[max_context, head_dim/2]` in the model's weight dtype:
     // take this step's rows and shape them to broadcast over
     // `[batch, heads, seq, half, 1]`.
-    let c = cos
-        .narrow(0, offset.clone(), seq_len.clone())?
-        .cast(xs.dtype())
-        .reshape([
-            one.clone(),
-            one.clone(),
-            seq.clone(),
-            half.clone(),
-            one.clone(),
-        ])?;
-    let s = sin
-        .narrow(0, offset, seq_len.clone())?
-        .cast(xs.dtype())
-        .reshape([
-            one.clone(),
-            one.clone(),
-            seq.clone(),
-            half.clone(),
-            one.clone(),
-        ])?;
+    let c = cos.narrow(0, offset.clone(), seq_len.clone())?.cast(xs.dtype()).reshape([
+        one.clone(),
+        one.clone(),
+        seq.clone(),
+        half.clone(),
+        one.clone(),
+    ])?;
+    let s = sin.narrow(0, offset, seq_len.clone())?.cast(xs.dtype()).reshape([
+        one.clone(),
+        one.clone(),
+        seq.clone(),
+        half.clone(),
+        one.clone(),
+    ])?;
     // tinygrad's `apply_rotary_emb`: neighbouring elements are the
     // `(a, b)` pair, rotated by `(cos, sin)` as a complex product. That is
     // the layout GGUF stores q/k in (llama.cpp permutes them to it), unlike

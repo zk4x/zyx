@@ -5,7 +5,7 @@
 
 use zyx::{DType, Tensor, ZyxError};
 
-use super::shapes::{CTX, HEAD_DIM, HEADS, SIZES};
+use super::shapes::{CTX, HEADS, HEAD_DIM, SIZES};
 use crate::bench::{bench_dev, run};
 
 pub fn bench() -> Result<(), ZyxError> {

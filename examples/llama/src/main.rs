@@ -83,7 +83,8 @@ impl LogitsProcessor {
             return self.sample_multinomial(prs);
         }
         let mut argsort: Vec<usize> = (0..prs.len()).collect();
-        let (indices, _, _) = argsort.select_nth_unstable_by(top_k, |&i, &j| prs[j].total_cmp(&prs[i]));
+        let (indices, _, _) =
+            argsort.select_nth_unstable_by(top_k, |&i, &j| prs[j].total_cmp(&prs[i]));
         let top_prs: Vec<f32> = indices.iter().map(|&i| prs[i]).collect();
         let index = self.sample_multinomial(&top_prs);
         indices[index as usize] as u32
@@ -119,7 +120,8 @@ impl LogitsProcessor {
                 let prs = logits.softmax([-1]).unwrap();
                 let prs: Vec<f32> = prs.try_into().unwrap();
                 let mut argsort: Vec<usize> = (0..prs.len()).collect();
-                let (indices, _, _) = argsort.select_nth_unstable_by(*k, |&i, &j| prs[j].total_cmp(&prs[i]));
+                let (indices, _, _) =
+                    argsort.select_nth_unstable_by(*k, |&i, &j| prs[j].total_cmp(&prs[i]));
                 let mut prs_topk = vec![0.0f32; prs.len()];
                 let sum: f32 = indices.iter().map(|&i| prs[i]).sum();
                 for &i in indices.iter() {
@@ -193,7 +195,10 @@ impl TextGeneration {
         }
         if self.verbose_prompt {
             for (token, id) in encoding.get_tokens().iter().zip(encoding.get_ids().iter()) {
-                println!("{id:7} -> '{}'", token.replace('▁', " ").replace("<0x0A>", "\n"));
+                println!(
+                    "{id:7} -> '{}'",
+                    token.replace('▁', " ").replace("<0x0A>", "\n")
+                );
             }
         }
         let tokens: Vec<u32> = encoding.get_ids().to_vec();
@@ -227,7 +232,11 @@ impl TextGeneration {
             let logits = if self.repeat_penalty == 1.0 {
                 logits
             } else {
-                apply_repeat_penalty(&logits, self.repeat_penalty, &tokens[tokens.len().saturating_sub(self.repeat_last_n)..])
+                apply_repeat_penalty(
+                    &logits,
+                    self.repeat_penalty,
+                    &tokens[tokens.len().saturating_sub(self.repeat_last_n)..],
+                )
             };
             let next_token = self.logits_processor.sample(&logits);
             let token_str = self.tokenizer.decode(&[next_token], true).unwrap();
@@ -293,7 +302,9 @@ fn main() -> Result<(), ZyxError> {
     let weight_file = args
         .weight_file
         .unwrap_or_else(|| "../models/llama-3.2-3b/Llama-3.2-3B-Instruct-f16.gguf".to_string());
-    let tokenizer_file = args.tokenizer_file.unwrap_or_else(|| "tokenizer.json".to_string());
+    let tokenizer_file = args
+        .tokenizer_file
+        .unwrap_or_else(|| "tokenizer.json".to_string());
     let tokenizer = Tokenizer::from_file(&tokenizer_file).unwrap();
 
     let model = Llama::from_gguf(&weight_file, args.dtype, args.max_context).unwrap();

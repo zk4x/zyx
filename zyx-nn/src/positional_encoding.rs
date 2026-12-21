@@ -40,26 +40,15 @@ impl PositionalEncoding {
     /// ```rust ignore
     /// let pe = PositionalEncoding::new(512, 1024, 0.1, DType::F32)?;
     /// ```
-    pub fn new(
-        d_model: i64,
-        max_len: usize,
-        dropout_prob: f32,
-        dtype: DType,
-    ) -> Result<Self, ZyxError> {
+    pub fn new(d_model: i64, max_len: usize, dropout_prob: f32, dtype: DType) -> Result<Self, ZyxError> {
         // Enforce floating point type
         match dtype {
             DType::F32 | DType::F64 => {}
-            _ => {
-                return Err(ZyxError::ShapeError(
-                    "PositionalEncoding requires dtype F32 or F64".into(),
-                ))
-            }
+            _ => return Err(ZyxError::ShapeError("PositionalEncoding requires dtype F32 or F64".into())),
         }
 
         // position: [max_len, 1]
-        let position = Tensor::arange(0i64, max_len as i64, 1i64)?
-            .cast(dtype)
-            .unsqueeze(1)?;
+        let position = Tensor::arange(0i64, max_len as i64, 1i64)?.cast(dtype).unsqueeze(1)?;
 
         // div_term: [d_model // 2]
         let div_term_i64 = Tensor::arange(0i64, d_model as i64, 2i64)?;
@@ -80,9 +69,7 @@ impl PositionalEncoding {
 
         // Pad if d_model is odd
         if d_model % 2 != 0 {
-            let pad = sin_part
-                .slice((0..max_len, d_model / 2 - 1))?
-                .unsqueeze(1)?;
+            let pad = sin_part.slice((0..max_len, d_model / 2 - 1))?.unsqueeze(1)?;
             parts.push(pad);
         }
 
@@ -113,9 +100,7 @@ impl PositionalEncoding {
         let shape = x.shape();
 
         if shape.len() != 3 {
-            return Err(ZyxError::ShapeError(
-                "Expected input of shape [batch, seq, dim]".into(),
-            ));
+            return Err(ZyxError::ShapeError("Expected input of shape [batch, seq, dim]".into()));
         }
 
         let seq_len = shape[1].item::<i64>();
@@ -125,21 +110,13 @@ impl PositionalEncoding {
 
         if dim != pe_dim {
             return Err(ZyxError::ShapeError(
-                format!(
-                    "Mismatch between input dim {} and positional encoding dim {}",
-                    dim, pe_dim
-                )
-                .into(),
+                format!("Mismatch between input dim {} and positional encoding dim {}", dim, pe_dim).into(),
             ));
         }
 
         if seq_len > pe_max {
             return Err(ZyxError::ShapeError(
-                format!(
-                    "Input sequence length {} exceeds positional encoding max_len {}",
-                    seq_len, pe_max
-                )
-                .into(),
+                format!("Input sequence length {} exceeds positional encoding max_len {}", seq_len, pe_max).into(),
             ));
         }
 

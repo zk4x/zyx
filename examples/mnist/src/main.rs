@@ -46,8 +46,10 @@ fn compute_device() -> Dev {
 
 fn main() -> Result<(), ZyxError> {
     println!("Loading MNIST...");
-    let train_dataset: HashMap<String, Tensor> =
-        Tensor::load(concat!(env!("CARGO_MANIFEST_DIR"), "/../data/mnist_dataset.safetensors"))?;
+    let train_dataset: HashMap<String, Tensor> = Tensor::load(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../data/mnist_dataset.safetensors"
+    ))?;
     let dev = compute_device();
     let train_x = train_dataset["train_x"]
         .clone()
@@ -115,7 +117,12 @@ fn main() -> Result<(), ZyxError> {
     let loss = logits.cross_entropy(y, Reduction::Mean)?;
     let grads: Vec<_> = tape.gradient(&loss, &net);
     optim.update(&mut net, grads);
-    let outputs: Vec<Tensor> = net.iter().chain(optim.iter()).chain([&loss]).cloned().collect();
+    let outputs: Vec<Tensor> = net
+        .iter()
+        .chain(optim.iter())
+        .chain([&loss])
+        .cloned()
+        .collect();
     let frozen = tape.freeze([&samples0], &outputs)?;
 
     let mut total_ms = 0.0f64;

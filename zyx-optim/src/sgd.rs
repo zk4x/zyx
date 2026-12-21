@@ -63,7 +63,8 @@ impl SGD {
             }
             if self.momentum != 0.0 {
                 if bias_idx < self.bias.len() {
-                    let updated = self.bias[bias_idx].clone() * self.momentum + grad.clone() * (1.0 - self.dampening);
+                    let updated = self.bias[bias_idx].clone() * self.momentum
+                        + grad.clone() * (1.0 - self.dampening);
                     self.bias[bias_idx]
                         .clone()
                         .assign(&updated)
@@ -83,7 +84,10 @@ impl SGD {
             } else {
                 (param.clone() - grad * self.learning_rate).cast(param.dtype())
             };
-            param.clone().assign(&updated).expect("SGD: failed to assign the updated parameter");
+            param
+                .clone()
+                .assign(&updated)
+                .expect("SGD: failed to assign the updated parameter");
         }
     }
 }

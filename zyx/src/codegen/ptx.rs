@@ -1795,13 +1795,7 @@ impl Kernel {
                         );
                         let reg = comp.new_var(op_id, DType::F16, vec![4], rc);
                         _ = writeln!(comp.body, "{}mov.b32 {{%r{reg}, %r{}}}, %r{d0};", comp.indent, reg + 1);
-                        _ = writeln!(
-                            comp.body,
-                            "{}mov.b32 {{%r{}, %r{}}}, %r{d1};",
-                            comp.indent,
-                            reg + 2,
-                            reg + 3
-                        );
+                        _ = writeln!(comp.body, "{}mov.b32 {{%r{}, %r{}}}, %r{d1};", comp.indent, reg + 2, reg + 3);
                         for r in [c01, c23, d0, d1] {
                             comp.release_reg(r);
                         }
@@ -1853,13 +1847,7 @@ impl Kernel {
                         for component in 0..n {
                             let xs = xb + if xn > 1 { component } else { 0 };
                             let reg = base + component;
-                            _ = writeln!(
-                                comp.body,
-                                "{}cvt.rni.{}.{} %r{reg}, %r{xs};",
-                                comp.indent,
-                                out.ptx(),
-                                xdtype.ptx()
-                            );
+                            _ = writeln!(comp.body, "{}cvt.rni.{}.{} %r{reg}, %r{xs};", comp.indent, out.ptx(), xdtype.ptx());
                         }
                     }
                     PTXOp::Prmt { a, b, c } => {

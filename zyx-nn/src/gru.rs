@@ -23,12 +23,7 @@ pub struct GRUCell {
 
 impl GRUCell {
     /// GRU new
-    pub fn new(
-        input_size: i64,
-        hidden_size: i64,
-        bias: bool,
-        dtype: DType,
-    ) -> Result<Self, ZyxError> {
+    pub fn new(input_size: i64, hidden_size: i64, bias: bool, dtype: DType) -> Result<Self, ZyxError> {
         let limit = 1.0 / (hidden_size as f32).sqrt();
 
         Ok(GRUCell {

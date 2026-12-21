@@ -1685,7 +1685,7 @@ impl BOp {
 
     /// Returns true if the operation produces a boolean result.
     pub const fn returns_bool(self) -> bool {
-        use BOp::{And, Cmple, Cmpge, Cmpgt, Cmplt, Eq, NotEq, Or};
+        use BOp::{And, Cmpge, Cmpgt, Cmple, Cmplt, Eq, NotEq, Or};
         matches!(self, Cmpgt | Cmpge | Cmple | Cmplt | NotEq | Eq | And | Or)
     }
 }
@@ -2403,10 +2403,7 @@ impl DeBin for PTXOp {
                 b: DeBin::de_bin(offset, bytes)?,
                 c: DeBin::de_bin(offset, bytes)?,
             },
-            12 => PTXOp::CvtRni {
-                x: DeBin::de_bin(offset, bytes)?,
-                dtype: DeBin::de_bin(offset, bytes)?,
-            },
+            12 => PTXOp::CvtRni { x: DeBin::de_bin(offset, bytes)?, dtype: DeBin::de_bin(offset, bytes)? },
             _ => return Err(bad_tag(tag, *offset)),
         };
         Ok(op)

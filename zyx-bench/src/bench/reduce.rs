@@ -6,7 +6,14 @@
 use zyx::{DType, Tensor, ZyxError};
 
 pub fn bench() -> Result<(), ZyxError> {
-    for dims in [&[4096i64][..], &[16384], &[65536], &[4096, 4096], &[256, 1024, 512], &[64, 64, 64]] {
+    for dims in [
+        &[4096i64][..],
+        &[16384],
+        &[65536],
+        &[4096, 4096],
+        &[256, 1024, 512],
+        &[64, 64, 64],
+    ] {
         let x = Tensor::rand(dims.iter().copied(), DType::F32)?;
         x.sum_all();
         x.mean_all();

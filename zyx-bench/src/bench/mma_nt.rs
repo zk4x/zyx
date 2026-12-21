@@ -13,7 +13,7 @@ use zyx::kernel::{Kernel, MMADType, MMADims, MMALayout, MemScope, OpId};
 use zyx::{DType, Dev, Tensor, ZyxError};
 
 use super::bench_dev;
-use super::llama::shapes::{HEAD_DIM, HEADS, HIDDEN, INTERMEDIATE, KV_HEADS, SEQ};
+use super::llama::shapes::{HEADS, HEAD_DIM, HIDDEN, INTERMEDIATE, KV_HEADS, SEQ};
 
 fn kernel(dev: Dev, m: i64, n: i64, k: i64) -> Kernel {
     let mut kernel = Kernel::new(dev);
@@ -77,7 +77,14 @@ fn kernel(dev: Dev, m: i64, n: i64, k: i64) -> Kernel {
             })
             .collect();
         let c_frag = kernel.stack(&c_elems);
-        let d = kernel.wmma(MMADims::m16n8k8, MMALayout::row_col, MMADType::f16_f16_f16_f32, a_frag, b_frag, c_frag);
+        let d = kernel.wmma(
+            MMADims::m16n8k8,
+            MMALayout::row_col,
+            MMADType::f16_f16_f16_f32,
+            a_frag,
+            b_frag,
+            c_frag,
+        );
         for i in 0..4 {
             let at = kernel.const_idx(i as u32);
             let elem = kernel.index(d, i);
@@ -89,7 +96,12 @@ fn kernel(dev: Dev, m: i64, n: i64, k: i64) -> Kernel {
     let c_col = kernel.add(tile_base_col, col_in_tile);
     let c_base = kernel.mad(a_row, n_const, c_col);
     let c_base2 = kernel.mad(c8, n_const, c_base);
-    for (i, slot) in [(0u32, c_base), (1, kernel.add(c_base, c1)), (2, c_base2), (3, kernel.add(c_base2, c1))] {
+    for (i, slot) in [
+        (0u32, c_base),
+        (1, kernel.add(c_base, c1)),
+        (2, c_base2),
+        (3, kernel.add(c_base2, c1)),
+    ] {
         let at = kernel.const_idx(i);
         let elem = kernel.load(acc, at);
         kernel.store(c_buf, elem, slot);
@@ -145,10 +157,10 @@ pub fn bench() -> Result<(), ZyxError> {
     run(dev, 64, 64, 64, true)?;
     // The llama-3.2-3B prefill projections.
     for (n, k) in [
-        (HEADS * HEAD_DIM, HIDDEN),     // q_proj
-        (KV_HEADS * HEAD_DIM, HIDDEN),  // k/v_proj
-        (INTERMEDIATE, HIDDEN),         // gate/up_proj
-        (HIDDEN, INTERMEDIATE),         // down_proj
+        (HEADS * HEAD_DIM, HIDDEN),    // q_proj
+        (KV_HEADS * HEAD_DIM, HIDDEN), // k/v_proj
+        (INTERMEDIATE, HIDDEN),        // gate/up_proj
+        (HIDDEN, INTERMEDIATE),        // down_proj
     ] {
         run(dev, SEQ, n, k, false)?;
     }

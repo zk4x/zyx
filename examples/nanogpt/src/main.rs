@@ -218,8 +218,8 @@ fn main() -> Result<(), ZyxError> {
         eps: 1e-5,
     };
 
-    let data = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../data/input.txt"))
-        .unwrap();
+    let data =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../data/input.txt")).unwrap();
     let chars: Vec<char> = {
         let mut chars: Vec<char> = data.chars().collect();
         chars.sort();
@@ -249,7 +249,10 @@ fn main() -> Result<(), ZyxError> {
 
     // estimate loss
     for (name, split_data) in [("train", &train_data), ("val", &val_data)] {
-        let samples = Tensor::randint([batch_size], 0..(split_data.numel().item::<i64>() - block_size - 1))?;
+        let samples = Tensor::randint(
+            [batch_size],
+            0..(split_data.numel().item::<i64>() - block_size - 1),
+        )?;
         let ix: Vec<i64> = Vec::try_from(samples.clone())?;
         let mut x_batch = Vec::new();
         let mut y_batch = Vec::new();
@@ -269,8 +272,10 @@ fn main() -> Result<(), ZyxError> {
     // training loop
     for step in 0..5 {
         let tape = Tape::new(&model)?;
-        let samples =
-            Tensor::randint([batch_size], 0..(train_data.numel().item::<i64>() - block_size - 1))?;
+        let samples = Tensor::randint(
+            [batch_size],
+            0..(train_data.numel().item::<i64>() - block_size - 1),
+        )?;
         let ix: Vec<i64> = Vec::try_from(samples)?;
         let mut x_batch = Vec::new();
         let mut y_batch = Vec::new();

@@ -29,6 +29,12 @@ pub fn repeat_kv(x: Tensor, n_rep: i64) -> Result<Tensor, ZyxError> {
     }
     let [b, n_kv, seq, hd] = x.dims::<4>()?;
     x.unsqueeze(2)?
-        .expand([b.clone(), n_kv.clone(), n_rep.into(), seq.clone(), hd.clone()])?
+        .expand([
+            b.clone(),
+            n_kv.clone(),
+            n_rep.into(),
+            seq.clone(),
+            hd.clone(),
+        ])?
         .reshape([b, n_kv * n_rep, seq, hd])
 }

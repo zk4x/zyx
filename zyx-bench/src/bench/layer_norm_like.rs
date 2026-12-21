@@ -8,7 +8,12 @@ use std::ops::{Add, Div, Mul, Sub};
 use zyx::{DType, Tensor, ZyxError};
 
 pub fn bench() -> Result<(), ZyxError> {
-    for dims in [&[128i64, 768][..], &[64, 1024], &[32, 2048], &[16, 768, 1024]] {
+    for dims in [
+        &[128i64, 768][..],
+        &[64, 1024],
+        &[32, 2048],
+        &[16, 768, 1024],
+    ] {
         let last = *dims.last().unwrap();
         let x = Tensor::rand(dims.iter().copied(), DType::F32)?;
         let gamma = Tensor::rand([last], DType::F32)?;

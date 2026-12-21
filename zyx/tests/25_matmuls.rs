@@ -424,10 +424,8 @@ fn conv2d_f16_groups() -> Result<(), ZyxError> {
         let a = host_f16(&xh, [B, cin, H, W])?.to(dev)?;
         let weight = host_f16(&wh, [cout, cin / groups as i64, KH, KW])?.to(dev)?;
         let bias_t = Tensor::from_vec(bias.clone(), [cout])?.to(dev)?;
-        let out: Vec<f32> = a
-            .conv(&weight, Some(&bias_t), groups, [1i64, 1], [1i64, 1], [0i64, 0])?
-            .cast(DType::F32)
-            .try_into()?;
+        let out: Vec<f32> =
+            a.conv(&weight, Some(&bias_t), groups, [1i64, 1], [1i64, 1], [0i64, 0])?.cast(DType::F32).try_into()?;
 
         let (oh, ow) = (H - KH + 1, W - KW + 1);
         let cin_per = (cin / groups as i64) as usize;
@@ -441,7 +439,8 @@ fn conv2d_f16_groups() -> Result<(), ZyxError> {
                         for ci in 0..cin_per {
                             for ky in 0..KH as usize {
                                 for kx in 0..KW as usize {
-                                    let xv = xh[((bi * cin as usize + g * cin_per + ci) * H as usize + y + ky) * W as usize + x0 + kx];
+                                    let xv =
+                                        xh[((bi * cin as usize + g * cin_per + ci) * H as usize + y + ky) * W as usize + x0 + kx];
                                     let wv = wh[(co * cin_per + ci) * KH as usize * KW as usize + ky * KW as usize + kx];
                                     sum += xv * wv;
                                 }

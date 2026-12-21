@@ -24,16 +24,10 @@ fn to_sh(shape: &Bound<'_, PyTuple>) -> Vec<i64> {
         let first = shape.get_item(0).unwrap();
         if first.is_instance_of::<PyList>() || first.is_instance_of::<PyTuple>() {
             let iter = PyIterator::from_object(&first).unwrap();
-            return iter
-                .filter_map(|item| item.ok().and_then(|v| v.extract::<i64>().ok()))
-                .collect();
+            return iter.filter_map(|item| item.ok().and_then(|v| v.extract::<i64>().ok())).collect();
         }
     }
-    shape
-        .as_slice()
-        .iter()
-        .filter_map(|x| x.extract::<i64>().ok())
-        .collect()
+    shape.as_slice().iter().filter_map(|x| x.extract::<i64>().ok()).collect()
 }
 
 /// Python bindings for Linear layer.
@@ -43,12 +37,7 @@ impl Linear {
     /// Create a new Linear layer.
     #[new]
     #[pyo3(signature = (in_features, out_features, bias=true, dtype=DType::F32))]
-    pub fn py_new(
-        in_features: i64,
-        out_features: i64,
-        bias: bool,
-        dtype: DType,
-    ) -> ZyxResult<Self> {
+    pub fn py_new(in_features: i64, out_features: i64, bias: bool, dtype: DType) -> ZyxResult<Self> {
         Self::new(in_features, out_features, bias, dtype)
     }
 
@@ -147,13 +136,7 @@ impl LayerNorm {
         py_bias: bool,
         dtype: DType,
     ) -> ZyxResult<Self> {
-        Self::new(
-            to_sh(normalized_shape),
-            eps,
-            elementwise_affine,
-            py_bias,
-            dtype,
-        )
+        Self::new(to_sh(normalized_shape), eps, elementwise_affine, py_bias, dtype)
     }
 
     /// Forward pass through the layer norm layer.
@@ -200,14 +183,7 @@ impl BatchNorm {
     /// Create a new BatchNorm layer.
     #[new]
     #[pyo3(signature = (num_features, eps=1e-5, momentum=0.1, affine=true, track_running_stats=true, dtype=DType::F32))]
-    pub fn py_new(
-        num_features: i64,
-        eps: f64,
-        momentum: f64,
-        affine: bool,
-        track_running_stats: bool,
-        dtype: DType,
-    ) -> Self {
+    pub fn py_new(num_features: i64, eps: f64, momentum: f64, affine: bool, track_running_stats: bool, dtype: DType) -> Self {
         Self {
             eps: eps as f32,
             momentum: momentum as f32,
@@ -248,13 +224,7 @@ impl GroupNorm {
     /// Create a new GroupNorm layer.
     #[new]
     #[pyo3(signature = (num_groups, num_channels, eps=1e-5, affine=true, dtype=DType::F32))]
-    pub fn py_new(
-        num_groups: i64,
-        num_channels: i64,
-        eps: f64,
-        affine: bool,
-        dtype: DType,
-    ) -> ZyxResult<Self> {
+    pub fn py_new(num_groups: i64, num_channels: i64, eps: f64, affine: bool, dtype: DType) -> ZyxResult<Self> {
         // Note: zyx-nn GroupNorm::new hardcodes eps=1e-5 internally, we pass it through affine and dtype
         // The eps is already set to 1e-5 in the struct by default, matching PyTorch
         let _ = eps; // eps is 1e-5 by default in both
@@ -306,13 +276,7 @@ impl CausalSelfAttention {
     /// Create a new CausalSelfAttention layer.
     #[new]
     #[pyo3(signature = (embed_dim, num_heads, bias=true, dropout=0.0, dtype=DType::F32))]
-    pub fn py_new(
-        embed_dim: i64,
-        num_heads: i64,
-        bias: bool,
-        dropout: f32,
-        dtype: DType,
-    ) -> ZyxResult<Self> {
+    pub fn py_new(embed_dim: i64, num_heads: i64, bias: bool, dropout: f32, dtype: DType) -> ZyxResult<Self> {
         Self::new(embed_dim, num_heads, bias, dropout, dtype)
     }
 
@@ -348,58 +312,19 @@ impl MultiheadAttention {
         batch_first: bool,
         dtype: DType,
     ) -> ZyxResult<Self> {
-        Self::new(
-            embed_dim,
-            num_heads,
-            dropout,
-            bias,
-            add_bias_kv,
-            add_zero_attn,
-            kdim,
-            vdim,
-            batch_first,
-            dtype,
-        )
+        Self::new(embed_dim, num_heads, dropout, bias, add_bias_kv, add_zero_attn, kdim, vdim, batch_first, dtype)
     }
 
     /// Forward pass through the multihead attention layer.
     #[pyo3(name = "forward")]
-    pub fn forward_py(
-        &self,
-        query: &Tensor,
-        key: &Tensor,
-        value: &Tensor,
-    ) -> ZyxResult<(Tensor, Option<Tensor>)> {
-        self.forward(
-            query.clone(),
-            key.clone(),
-            value.clone(),
-            None::<Tensor>,
-            true,
-            None::<Tensor>,
-            true,
-            false,
-        )
+    pub fn forward_py(&self, query: &Tensor, key: &Tensor, value: &Tensor) -> ZyxResult<(Tensor, Option<Tensor>)> {
+        self.forward(query.clone(), key.clone(), value.clone(), None::<Tensor>, true, None::<Tensor>, true, false)
     }
 
     /// Call the multihead attention layer (alias for forward).
     #[pyo3(name = "__call__")]
-    pub fn call_py(
-        &self,
-        query: &Tensor,
-        key: &Tensor,
-        value: &Tensor,
-    ) -> ZyxResult<(Tensor, Option<Tensor>)> {
-        self.forward(
-            query.clone(),
-            key.clone(),
-            value.clone(),
-            None::<Tensor>,
-            true,
-            None::<Tensor>,
-            true,
-            false,
-        )
+    pub fn call_py(&self, query: &Tensor, key: &Tensor, value: &Tensor) -> ZyxResult<(Tensor, Option<Tensor>)> {
+        self.forward(query.clone(), key.clone(), value.clone(), None::<Tensor>, true, None::<Tensor>, true, false)
     }
 }
 
@@ -445,18 +370,7 @@ impl TransformerEncoderLayer {
         bias: bool,
         dtype: DType,
     ) -> ZyxResult<Self> {
-        Self::new(
-            d_model,
-            nhead,
-            dim_feedforward,
-            dropout,
-            |t| t.relu(),
-            layer_norm_eps,
-            batch_first,
-            norm_first,
-            bias,
-            dtype,
-        )
+        Self::new(d_model, nhead, dim_feedforward, dropout, |t| t.relu(), layer_norm_eps, batch_first, norm_first, bias, dtype)
     }
 
     /// Forward pass through the transformer encoder layer.
@@ -490,48 +404,19 @@ impl TransformerDecoderLayer {
         bias: bool,
         dtype: DType,
     ) -> ZyxResult<Self> {
-        Self::new(
-            d_model,
-            nhead,
-            dim_feedforward,
-            dropout,
-            |t| t.relu(),
-            layer_norm_eps,
-            batch_first,
-            norm_first,
-            bias,
-            dtype,
-        )
+        Self::new(d_model, nhead, dim_feedforward, dropout, |t| t.relu(), layer_norm_eps, batch_first, norm_first, bias, dtype)
     }
 
     /// Forward pass through the transformer decoder layer.
     #[pyo3(name = "forward")]
     pub fn forward_py(&self, tgt: &Tensor, memory: &Tensor) -> ZyxResult<Tensor> {
-        self.forward(
-            tgt,
-            memory,
-            None::<Tensor>,
-            None::<Tensor>,
-            None::<Tensor>,
-            None::<Tensor>,
-            false,
-            false,
-        )
+        self.forward(tgt, memory, None::<Tensor>, None::<Tensor>, None::<Tensor>, None::<Tensor>, false, false)
     }
 
     /// Call the transformer decoder layer (alias for forward).
     #[pyo3(name = "__call__")]
     pub fn call_py(&self, tgt: &Tensor, memory: &Tensor) -> ZyxResult<Tensor> {
-        self.forward(
-            tgt,
-            memory,
-            None::<Tensor>,
-            None::<Tensor>,
-            None::<Tensor>,
-            None::<Tensor>,
-            false,
-            false,
-        )
+        self.forward(tgt, memory, None::<Tensor>, None::<Tensor>, None::<Tensor>, None::<Tensor>, false, false)
     }
 }
 
@@ -542,13 +427,7 @@ impl RNNCell {
     /// Create a new RNNCell.
     #[new]
     #[pyo3(signature = (input_size, hidden_size, bias=true, nonlinearity="tanh", dtype=DType::F32))]
-    pub fn py_new(
-        input_size: i64,
-        hidden_size: i64,
-        bias: bool,
-        nonlinearity: &str,
-        dtype: DType,
-    ) -> ZyxResult<Self> {
+    pub fn py_new(input_size: i64, hidden_size: i64, bias: bool, nonlinearity: &str, dtype: DType) -> ZyxResult<Self> {
         let s = String::from(nonlinearity);
         Self::new(input_size, hidden_size, bias, s.leak(), Some(dtype))
     }
@@ -620,18 +499,8 @@ impl RopeScaling {
     /// Create a new scaling configuration.
     #[new]
     #[pyo3(signature = (factor, high_freq_factor, low_freq_factor, original_max_position_embeddings))]
-    pub fn py_new(
-        factor: f64,
-        high_freq_factor: f64,
-        low_freq_factor: f64,
-        original_max_position_embeddings: i64,
-    ) -> Self {
-        Self {
-            factor,
-            high_freq_factor,
-            low_freq_factor,
-            original_max_position_embeddings,
-        }
+    pub fn py_new(factor: f64, high_freq_factor: f64, low_freq_factor: f64, original_max_position_embeddings: i64) -> Self {
+        Self { factor, high_freq_factor, low_freq_factor, original_max_position_embeddings }
     }
 
     /// Scale applied beyond the original context.
@@ -719,23 +588,13 @@ impl DecoderBlock {
 
     /// Forward pass. `start_pos` and `cache_len` are symbolic tensors.
     #[pyo3(name = "forward")]
-    pub fn forward_py(
-        &mut self,
-        xs: &Tensor,
-        start_pos: &Tensor,
-        cache_len: &Tensor,
-    ) -> ZyxResult<Tensor> {
+    pub fn forward_py(&mut self, xs: &Tensor, start_pos: &Tensor, cache_len: &Tensor) -> ZyxResult<Tensor> {
         self.forward(xs, start_pos, cache_len)
     }
 
     /// Call the block (alias for forward).
     #[pyo3(name = "__call__")]
-    pub fn call_py(
-        &mut self,
-        xs: &Tensor,
-        start_pos: &Tensor,
-        cache_len: &Tensor,
-    ) -> ZyxResult<Tensor> {
+    pub fn call_py(&mut self, xs: &Tensor, start_pos: &Tensor, cache_len: &Tensor) -> ZyxResult<Tensor> {
         self.forward(xs, start_pos, cache_len)
     }
 

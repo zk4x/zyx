@@ -358,12 +358,16 @@ fn derive_module(input: &DeriveInput) -> TokenStream {
 /// Returns the element type when `ty` is `Vec<Elem>` with `Elem` a module
 /// (anything but `Tensor`, which has its own `Module` impl on `Vec<Tensor>`).
 fn vec_elem_type(ty: &syn::Type) -> Option<&syn::Type> {
-    let syn::Type::Path(type_path) = ty else { return None };
+    let syn::Type::Path(type_path) = ty else {
+        return None;
+    };
     let segment = type_path.path.segments.last()?;
     if segment.ident != "Vec" {
         return None;
     }
-    let syn::PathArguments::AngleBracketed(args) = &segment.arguments else { return None };
+    let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
+        return None;
+    };
     let mut types = args.args.iter().filter_map(|arg| match arg {
         syn::GenericArgument::Type(ty) => Some(ty),
         _ => None,
@@ -501,7 +505,9 @@ fn gguf_field(attrs: &[syn::Attribute], name: &syn::Ident) -> syn::Result<GgufFi
             default: None,
         });
     }
-    let args = attr.parse_args_with(syn::punctuated::Punctuated::<GgufArg, syn::Token![,]>::parse_terminated)?;
+    let args = attr.parse_args_with(
+        syn::punctuated::Punctuated::<GgufArg, syn::Token![,]>::parse_terminated,
+    )?;
     let mut suffix: Option<String> = None;
     let mut default: Option<syn::Expr> = None;
     let mut skip = false;
@@ -544,11 +550,19 @@ fn gguf_field(attrs: &[syn::Attribute], name: &syn::Ident) -> syn::Result<GgufFi
                 "`#[gguf(skip)]` needs `default = <value>`; a skipped field has no metadata key",
             )),
         },
-        (true, _, _) => Err(syn::Error::new_spanned(attr, "`skip` cannot be combined with `group`/`gate`")),
-        (false, Some(group), Some(gate)) => Ok(GgufField::Group { group, gate, default }),
-        (false, Some(_), None) | (false, None, Some(_)) => {
-            Err(syn::Error::new_spanned(attr, "`group` and `gate` are used together"))
-        }
+        (true, _, _) => Err(syn::Error::new_spanned(
+            attr,
+            "`skip` cannot be combined with `group`/`gate`",
+        )),
+        (false, Some(group), Some(gate)) => Ok(GgufField::Group {
+            group,
+            gate,
+            default,
+        }),
+        (false, Some(_), None) | (false, None, Some(_)) => Err(syn::Error::new_spanned(
+            attr,
+            "`group` and `gate` are used together",
+        )),
         (false, None, None) => Ok(GgufField::Key {
             suffix: suffix.unwrap_or(field_name),
             default,
@@ -558,12 +572,16 @@ fn gguf_field(attrs: &[syn::Attribute], name: &syn::Ident) -> syn::Result<GgufFi
 
 /// Returns the element type when `ty` is `Option<Elem>`.
 fn option_inner(ty: &syn::Type) -> Option<&syn::Type> {
-    let syn::Type::Path(type_path) = ty else { return None };
+    let syn::Type::Path(type_path) = ty else {
+        return None;
+    };
     let segment = type_path.path.segments.last()?;
     if segment.ident != "Option" {
         return None;
     }
-    let syn::PathArguments::AngleBracketed(args) = &segment.arguments else { return None };
+    let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
+        return None;
+    };
     let mut types = args.args.iter().filter_map(|arg| match arg {
         syn::GenericArgument::Type(ty) => Some(ty),
         _ => None,
@@ -586,13 +604,19 @@ fn derive_gguf(input: &DeriveInput) -> TokenStream {
 
     let fields = match &input.data {
         Data::Struct(DataStruct { fields, .. }) => fields,
-        _ => return syn::Error::new_spanned(struct_name, "`gguf` can only be derived for a struct").to_compile_error().into(),
+        _ => {
+            return syn::Error::new_spanned(struct_name, "`gguf` can only be derived for a struct")
+                .to_compile_error()
+                .into()
+        }
     };
 
     let mut specs = Vec::new();
     for field in fields.iter() {
         let Some(name) = &field.ident else {
-            return syn::Error::new_spanned(struct_name, "`gguf` needs a struct with named fields").to_compile_error().into();
+            return syn::Error::new_spanned(struct_name, "`gguf` needs a struct with named fields")
+                .to_compile_error()
+                .into();
         };
         match gguf_field(&field.attrs, name) {
             Ok(spec) => specs.push((name, &field.ty, spec)),
@@ -636,9 +660,18 @@ fn derive_gguf(input: &DeriveInput) -> TokenStream {
                 });
                 default_inits.push(gguf_default_init(name, default.as_ref()));
             }
-            GgufField::Group { group, gate, default } => {
+            GgufField::Group {
+                group,
+                gate,
+                default,
+            } => {
                 let Some(inner) = option_inner(ty) else {
-                    return syn::Error::new_spanned(ty, "a `gguf` group field must be `Option<Nested>`").to_compile_error().into();
+                    return syn::Error::new_spanned(
+                        ty,
+                        "a `gguf` group field must be `Option<Nested>`",
+                    )
+                    .to_compile_error()
+                    .into();
                 };
                 inits.push(quote! {
                     #name: if metadata.contains_key(&format!("{prefix}{}", #gate)) {
@@ -655,7 +688,9 @@ fn derive_gguf(input: &DeriveInput) -> TokenStream {
     // `impl Default` bounds every type parameter, the way `#[derive(Default)]` does.
     let mut default_generics = input.generics.clone();
     for param in default_generics.type_params_mut() {
-        param.bounds.push(syn::parse_quote!(::core::default::Default));
+        param
+            .bounds
+            .push(syn::parse_quote!(::core::default::Default));
     }
     let (default_impl_generics, _, default_where_clause) = default_generics.split_for_impl();
 
@@ -688,4 +723,3 @@ fn derive_gguf(input: &DeriveInput) -> TokenStream {
     };
     expanded.into()
 }
-

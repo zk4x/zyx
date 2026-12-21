@@ -997,7 +997,8 @@ fn spawn_worker(
                                                     // Allocate path): total - live over-reports when
                                                     // another process holds VRAM.
                                                     let (mut free, mut total) = (0usize, 0usize);
-                                                    if unsafe { (cuMemGetInfo)(&raw mut free, &raw mut total) } == CUDAStatus::CUDA_SUCCESS
+                                                    if unsafe { (cuMemGetInfo)(&raw mut free, &raw mut total) }
+                                                        == CUDAStatus::CUDA_SUCCESS
                                                     {
                                                         free_bytes_atomic.store(free as u64, Ordering::SeqCst);
                                                     }

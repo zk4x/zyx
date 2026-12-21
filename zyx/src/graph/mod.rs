@@ -841,10 +841,9 @@ impl Graph {
         let mut node_out: Vec<Vec<OpId>> = vec![Vec::new(); nn];
         let mut node_time: Vec<u64> = vec![0; nn];
         let mut node_pool: Vec<Option<Pool>> = vec![None; nn];
-        let mut node_to_device: Vec<bool> = vec![false; nn];
         for &cid in &order {
             for nid in self.class_nodes(cid) {
-                let (time, pool, is_to_device, inputs, outputs) = match &self.ops[nid].op {
+                let (time, pool, inputs, outputs) = match &self.ops[nid].op {
                     Op::Program { inputs, outputs, info, .. } => {
                         let time = info.1;
                         let Op::Stack { ref ops } = self.ops[*inputs].op else {
@@ -854,17 +853,16 @@ impl Graph {
                         let Op::Stack { ref ops } = self.ops[*outputs].op else {
                             unreachable!("extract: kernel outputs must be a Stack class, got {:?}", self.ops[*outputs].op)
                         };
-                        (time, Some(info.0.dev.pool()), false, ins, ops.to_vec())
+                        (time, Some(info.0.dev.pool()), ins, ops.to_vec())
                     }
                     Op::ToDevice { x, device, .. } => {
                         let outputs = vec![self.ops[nid].class_of];
-                        (0, Some(device.pool()), true, vec![*x], outputs)
+                        (0, Some(device.pool()), vec![*x], outputs)
                     }
                     _ => continue,
                 };
                 node_time[nid.0 as usize] = time;
                 node_pool[nid.0 as usize] = pool;
-                node_to_device[nid.0 as usize] = is_to_device;
                 node_in[nid.0 as usize] = inputs.clone();
                 node_out[nid.0 as usize] = outputs.clone();
                 cands[cid.0 as usize].push(Cand { nid });
@@ -894,33 +892,14 @@ impl Graph {
             after_chain[cid.0 as usize] = chain;
         }
 
-        struct AddUndo {
-            old_outputs: Vec<(OpId, Option<OpId>, Option<Pool>)>,
-            added_transfers: Vec<(OpId, Pool)>,
-            added_cost: u128,
-        }
-
-        struct SearchState {
-            selected: Set<OpId>,
-            producer: Vec<Option<OpId>>,
-            pool_of: Vec<Option<Pool>>,
-            transfers: Set<(OpId, Pool)>,
-            cost: u128,
-        }
-
         struct Ctx<'a> {
             outputs: &'a BTreeSet<OpId>,
             order: &'a [OpId],
             cands: &'a [Vec<Cand>],
             node_in: &'a [Vec<OpId>],
             node_out: &'a [Vec<OpId>],
-            node_time: &'a [u64],
-            node_pool: &'a [Option<Pool>],
-            node_to_device: &'a [bool],
             after_chain: &'a [Vec<OpId>],
             is_leaf: &'a [bool],
-            leaf_pools: &'a Map<OpId, Pool>,
-            class_bytes: &'a Map<OpId, Dim>,
         }
 
         impl Ctx<'_> {
@@ -966,171 +945,6 @@ impl Graph {
                 (pending, produced)
             }
 
-            fn transfer_cost(&self, class: OpId, src: Pool, dst: Pool) -> u128 {
-                if src == dst {
-                    return 0;
-                }
-                let bytes =
-                    *self.class_bytes.get(&class).unwrap_or_else(|| panic!("extract: transfer class {class:?} has no byte size"));
-                u128::from(crate::backend::copy_cost(src, dst, bytes))
-            }
-
-            fn new_state(&self) -> SearchState {
-                let mut pool_of = vec![None; self.node_in.len()];
-                for (&cid, &pool) in self.leaf_pools {
-                    pool_of[cid.0 as usize] = Some(pool);
-                }
-                SearchState {
-                    selected: Set::default(),
-                    producer: vec![None; self.node_in.len()],
-                    pool_of,
-                    transfers: Set::default(),
-                    cost: 0,
-                }
-            }
-
-            /// Incremental cost of selecting `nid` on top of `state`: the node's
-            /// own time plus every not-yet-paid transfer it requires, computed
-            /// from the pools of the already-selected producers/leaf buffers.
-            fn candidate_cost(&self, state: &SearchState, nid: OpId) -> u128 {
-                let idx = nid.0 as usize;
-                if self.node_to_device[idx] {
-                    let x = self.node_in[idx][0];
-                    let dst = self.node_pool[idx].expect("extract: ToDevice node has no target pool");
-                    return match state.pool_of[x.0 as usize] {
-                        Some(src) => self.transfer_cost(x, src, dst),
-                        None => 0,
-                    };
-                }
-                let pool = self.node_pool[idx].expect("extract: Program node has no device pool");
-                let mut cost = u128::from(self.node_time[idx]);
-                let mut added: Vec<(OpId, Pool)> = Vec::new();
-                for &i in &self.node_in[idx] {
-                    let Some(src) = state.pool_of[i.0 as usize] else {
-                        continue;
-                    };
-                    if src == pool {
-                        continue;
-                    }
-                    let key = (i, pool);
-                    if state.transfers.contains(&key) || added.contains(&key) {
-                        continue;
-                    }
-                    added.push(key);
-                    cost += self.transfer_cost(i, src, pool);
-                }
-                cost
-            }
-
-            fn apply(&self, state: &mut SearchState, nid: OpId) -> AddUndo {
-                let idx = nid.0 as usize;
-                let mut added_transfers: Vec<(OpId, Pool)> = Vec::new();
-                let mut extra_cost: u128;
-                if self.node_to_device[idx] {
-                    let x = self.node_in[idx][0];
-                    let dst = self.node_pool[idx].expect("extract: ToDevice node has no target pool");
-                    extra_cost = match state.pool_of[x.0 as usize] {
-                        Some(src) => self.transfer_cost(x, src, dst),
-                        None => 0,
-                    };
-                } else {
-                    let pool = self.node_pool[idx].expect("extract: Program node has no device pool");
-                    extra_cost = u128::from(self.node_time[idx]);
-                    for &i in &self.node_in[idx] {
-                        let Some(src) = state.pool_of[i.0 as usize] else {
-                            continue;
-                        };
-                        if src == pool {
-                            continue;
-                        }
-                        let key = (i, pool);
-                        if state.transfers.insert(key) {
-                            added_transfers.push(key);
-                            extra_cost += self.transfer_cost(i, src, pool);
-                        }
-                    }
-                }
-                let mut old_outputs = Vec::new();
-                for &oc in &self.node_out[idx] {
-                    let oidx = oc.0 as usize;
-                    old_outputs.push((oc, state.producer[oidx], state.pool_of[oidx]));
-                    state.producer[oidx] = Some(nid);
-                    state.pool_of[oidx] = self.node_pool[idx];
-                }
-                state.selected.insert(nid);
-                state.cost += extra_cost;
-                AddUndo { old_outputs, added_transfers, added_cost: extra_cost }
-            }
-
-            fn undo(&self, state: &mut SearchState, nid: OpId, undo: AddUndo) {
-                state.cost -= undo.added_cost;
-                state.selected.remove(&nid);
-                for (oc, old_producer, old_pool) in undo.old_outputs.into_iter().rev() {
-                    let oidx = oc.0 as usize;
-                    state.producer[oidx] = old_producer;
-                    state.pool_of[oidx] = old_pool;
-                }
-                for key in undo.added_transfers.into_iter().rev() {
-                    state.transfers.remove(&key);
-                }
-            }
-
-            /// A feasible plan that selects the cheapest producer of each pending
-            /// class in topological order. Always terminates; provides the upper
-            /// bound for the search and a safe fallback.
-            fn greedy(&self) -> SearchState {
-                let mut state = self.new_state();
-                loop {
-                    let (pending, _) = self.pending_and_produced(&state.selected);
-                    if pending.is_empty() {
-                        return state;
-                    }
-                    let c = pending[0];
-                    let mut best: Option<(u128, OpId)> = None;
-                    for cand in &self.cands[c.0 as usize] {
-                        if state.selected.contains(&cand.nid) {
-                            continue;
-                        }
-                        let cost = self.candidate_cost(&state, cand.nid);
-                        if best.is_none_or(|(b, _)| cost < b) {
-                            best = Some((cost, cand.nid));
-                        }
-                    }
-                    let nid = best.expect("pending class has no candidates").1;
-                    self.apply(&mut state, nid);
-                }
-            }
-
-            /// Branch-and-bound DFS over producer sets, charging both kernel
-            /// times and the transfer costs each candidate requires. `best` is
-            /// the best total cost seen (prunes branches that cannot improve
-            /// it) and `best_plan` its selected node set.
-            fn search(&self, state: &mut SearchState, best: &mut u128, best_plan: &mut Set<OpId>) {
-                let (pending, _) = self.pending_and_produced(&state.selected);
-                if pending.is_empty() {
-                    if state.cost < *best {
-                        *best = state.cost;
-                        *best_plan = state.selected.clone();
-                    }
-                    return;
-                }
-                let c = pending[0];
-                let mut ordered: Vec<OpId> = self.cands[c.0 as usize].iter().map(|k| k.nid).collect();
-                ordered.sort_by_key(|&nid| self.candidate_cost(state, nid));
-                for nid in ordered {
-                    if state.selected.contains(&nid) {
-                        continue;
-                    }
-                    let add = self.candidate_cost(state, nid);
-                    let new_cost = state.cost + add;
-                    if new_cost >= *best {
-                        continue;
-                    }
-                    let undo = self.apply(state, nid);
-                    self.search(state, best, best_plan);
-                    self.undo(state, nid, undo);
-                }
-            }
         }
 
         let ctx = Ctx {
@@ -1139,18 +953,291 @@ impl Graph {
             cands: &cands,
             node_in: &node_in,
             node_out: &node_out,
-            node_time: &node_time,
-            node_pool: &node_pool,
-            node_to_device: &node_to_device,
             after_chain: &after_chain,
             is_leaf: &is_leaf,
-            leaf_pools,
-            class_bytes,
         };
 
-        let greedy_state = ctx.greedy();
-        let greedy_cost = greedy_state.cost;
-        let mut winning = greedy_state.selected.clone();
+        // Exact reverse-topological DP. State carries, for every unprocessed
+        // class that is already required, the set of consumer target pools
+        // that need it (one bit per pool); leaf classes are folded as soon as
+        // their last possible consumer is processed. When a producer is
+        // chosen, every required output pays its pending transfers once per
+        // target pool and every input is marked required on the producer's
+        // pool. This is exact: two histories reaching the same state have the
+        // same future costs, so only the cheaper one survives.
+        let winning = {
+            const NEED_BIT: u64 = 1 << 63;
+            type DpState = Vec<(OpId, u64)>;
+
+            fn dp_get(s: &DpState, id: OpId) -> Option<u64> {
+                s.binary_search_by_key(&id.0, |&(k, _)| k.0).ok().map(|i| s[i].1)
+            }
+            fn dp_put(s: &mut DpState, id: OpId, val: u64) {
+                if val == 0 {
+                    if let Ok(i) = s.binary_search_by_key(&id.0, |&(k, _)| k.0) {
+                        s.remove(i);
+                    }
+                    return;
+                }
+                match s.binary_search_by_key(&id.0, |&(k, _)| k.0) {
+                    Ok(i) => s[i].1 = val,
+                    Err(i) => s.insert(i, (id, val)),
+                }
+            }
+            fn dp_remove(s: &mut DpState, id: OpId) {
+                if let Ok(i) = s.binary_search_by_key(&id.0, |&(k, _)| k.0) {
+                    s.remove(i);
+                }
+            }
+            fn mark_needed(st: &mut DpState, x: OpId, bit: u64, is_leaf: &[bool], after_deps: &[Vec<OpId>]) {
+                if !is_leaf[x.0 as usize] {
+                    let old = dp_get(st, x).unwrap_or(NEED_BIT);
+                    dp_put(st, x, (old | NEED_BIT) | bit);
+                }
+                for &r in &after_deps[x.0 as usize] {
+                    if r == x || is_leaf[r.0 as usize] {
+                        continue;
+                    }
+                    let old = dp_get(st, r).unwrap_or(NEED_BIT);
+                    dp_put(st, r, old | NEED_BIT);
+                }
+            }
+            fn drop_expired(st: &mut DpState, is_leaf: &[bool], last_leaf_pos: &[usize], t: usize) {
+                st.retain(|&(id, val)| {
+                    if is_leaf[id.0 as usize] {
+                        last_leaf_pos[id.0 as usize] > t && val != 0
+                    } else {
+                        val & NEED_BIT != 0
+                    }
+                });
+            }
+
+            // Transitive closure of the After-side-effect requests per class.
+            let mut after_deps: Vec<Vec<OpId>> = vec![Vec::new(); n];
+            for &cid in &order {
+                let mut seen: Set<OpId> = Set::default();
+                let mut stack: Vec<OpId> = after_chain[cid.0 as usize].clone();
+                while let Some(x) = stack.pop() {
+                    if x.is_null() || !seen.insert(x) {
+                        continue;
+                    }
+                    if !after_chain[x.0 as usize].is_empty() {
+                        stack.extend(after_chain[x.0 as usize].iter().copied());
+                    }
+                }
+                after_deps[cid.0 as usize] = seen.into_iter().collect();
+            }
+
+            // Pool ids and cached transfer cost per (class, from pool, to pool).
+            let mut pools: Vec<Pool> = Vec::new();
+            let mut pool_ids: Map<Pool, usize> = Map::default();
+            for &p in leaf_pools.values() {
+                if !pool_ids.contains_key(&p) {
+                    pool_ids.insert(p, pools.len());
+                    pools.push(p);
+                }
+            }
+            for p in node_pool.iter().flatten() {
+                if !pool_ids.contains_key(p) {
+                    pool_ids.insert(*p, pools.len());
+                    pools.push(*p);
+                }
+            }
+            let npools = pools.len();
+            let mut leaf_pool_idx: Vec<Option<usize>> = vec![None; n];
+            for (&cid, &p) in leaf_pools {
+                leaf_pool_idx[cid.0 as usize] = Some(pool_ids[&p]);
+            }
+            let node_pool_idx: Vec<Option<usize>> = node_pool.iter().map(|p| p.map(|p| pool_ids[&p])).collect();
+            let mut tcost: Vec<Vec<u128>> = vec![vec![0u128; npools * npools]; n];
+            for (&cid, &bytes) in class_bytes {
+                let idx = cid.0 as usize;
+                if idx >= n {
+                    continue;
+                }
+                for a in 0..npools {
+                    for b in 0..npools {
+                        if a != b {
+                            tcost[idx][a * npools + b] = u128::from(crate::backend::copy_cost(pools[a], pools[b], bytes));
+                        }
+                    }
+                }
+            }
+            // Reverse topological order: consumers and outputs first, their
+            // dependencies later. That is when a class's producer choice is
+            // made, after every consumer has already registered its target
+            // pool on the class.
+            let dp_order: Vec<OpId> = order.iter().rev().copied().collect();
+            // Last reverse-order position at which a leaf can still be consumed.
+            let mut last_leaf_pos: Vec<usize> = vec![0; n];
+            for (t, &cid) in dp_order.iter().enumerate() {
+                for cand in &cands[cid.0 as usize] {
+                    for &i in &node_in[cand.nid.0 as usize] {
+                        if is_leaf[i.0 as usize] && t > last_leaf_pos[i.0 as usize] {
+                            last_leaf_pos[i.0 as usize] = t;
+                        }
+                    }
+                }
+            }
+
+            let mut initial: DpState = Vec::new();
+            for &oc in outputs {
+                mark_needed(&mut initial, oc, 0, &is_leaf, &after_deps);
+            }
+
+            struct LayerEntry {
+                state: DpState,
+                cost: u128,
+                parent: usize,
+                chosen: Option<OpId>,
+            }
+            let mut layers: Vec<Vec<LayerEntry>> = Vec::new();
+            layers.push(vec![LayerEntry { state: initial, cost: 0, parent: 0, chosen: None }]);
+
+            for (t, &c) in dp_order.iter().enumerate() {
+                let prev = &layers[t];
+                let mut next: Vec<LayerEntry> = Vec::new();
+                let mut next_index: Map<DpState, usize> = Map::default();
+                let c_leaf = is_leaf[c.0 as usize];
+                let cands_c = &cands[c.0 as usize];
+                for (pi, entry) in prev.iter().enumerate() {
+                    let need_c = !c_leaf && dp_get(&entry.state, c).is_some_and(|v| v & NEED_BIT != 0);
+                    if need_c && !cands_c.is_empty() {
+                        for cand in cands_c {
+                            let nid = cand.nid;
+                            let outputs_of = &node_out[nid.0 as usize];
+                            if !outputs_of.contains(&c) {
+                                continue;
+                            }
+                            let Some(p_idx) = node_pool_idx[nid.0 as usize] else {
+                                continue;
+                            };
+                            let mut st = entry.state.clone();
+                            let mut add = u128::from(node_time[nid.0 as usize]);
+                            for &d in outputs_of {
+                                if let Some(val) = dp_get(&st, d)
+                                    && val & NEED_BIT != 0
+                                {
+                                    let mask = val & !NEED_BIT;
+                                    let row = &tcost[d.0 as usize];
+                                    for q in 0..npools {
+                                        if q != p_idx && (mask >> q) & 1 != 0 {
+                                            add = add.saturating_add(row[p_idx * npools + q]);
+                                        }
+                                    }
+                                    dp_remove(&mut st, d);
+                                }
+                            }
+                            dp_remove(&mut st, c);
+                            let mut seen_inputs: Set<OpId> = Set::default();
+                            for &i in &node_in[nid.0 as usize] {
+                                if !seen_inputs.insert(i) || outputs_of.contains(&i) {
+                                    continue;
+                                }
+                                if is_leaf[i.0 as usize] {
+                                    mark_needed(&mut st, i, 0, &is_leaf, &after_deps);
+                                    if let Some(p_i) = leaf_pool_idx[i.0 as usize]
+                                        && p_i != p_idx
+                                    {
+                                        let old_mask = dp_get(&st, i).unwrap_or(0);
+                                        let bit = 1u64 << p_idx;
+                                        if old_mask & bit == 0 {
+                                            add = add.saturating_add(tcost[i.0 as usize][p_i * npools + p_idx]);
+                                            if last_leaf_pos[i.0 as usize] > t {
+                                                dp_put(&mut st, i, old_mask | bit);
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    mark_needed(&mut st, i, 1u64 << p_idx, &is_leaf, &after_deps);
+                                }
+                            }
+                            drop_expired(&mut st, &is_leaf, &last_leaf_pos, t);
+                            let new_cost = entry.cost.saturating_add(add);
+                            match next_index.get(&st) {
+                                Some(&idx) => {
+                                    if new_cost < next[idx].cost {
+                                        next[idx].cost = new_cost;
+                                        next[idx].parent = pi;
+                                        next[idx].chosen = Some(nid);
+                                    }
+                                }
+                                None => {
+                                    next_index.insert(st.clone(), next.len());
+                                    next.push(LayerEntry { state: st, cost: new_cost, parent: pi, chosen: Some(nid) });
+                                }
+                            }
+                        }
+                    } else {
+                        let mut st = entry.state.clone();
+                        if need_c {
+                            // A requested class with no Kernel/ToDevice candidate
+                            // is structural (Store/After side effect); it needs
+                            // no producer selection here.
+                            dp_remove(&mut st, c);
+                        }
+                        drop_expired(&mut st, &is_leaf, &last_leaf_pos, t);
+                        match next_index.get(&st) {
+                            Some(&idx) => {
+                                if entry.cost < next[idx].cost {
+                                    next[idx].cost = entry.cost;
+                                    next[idx].parent = pi;
+                                    next[idx].chosen = None;
+                                }
+                            }
+                            None => {
+                                next_index.insert(st.clone(), next.len());
+                                next.push(LayerEntry { state: st, cost: entry.cost, parent: pi, chosen: None });
+                            }
+                        }
+                    }
+                }
+                layers.push(next);
+            }
+
+            let last = layers.last().expect("DP layers non-empty");
+            let mut best_idx: Option<usize> = None;
+            for (i, e) in last.iter().enumerate() {
+                if e.state.is_empty() && best_idx.is_none_or(|b| e.cost < last[b].cost) {
+                    best_idx = Some(i);
+                }
+            }
+            let Some(mut idx) = best_idx else {
+                let sample: Vec<String> = last
+                    .iter()
+                    .take(4)
+                    .map(|e| {
+                        let items: Vec<String> = e
+                            .state
+                            .iter()
+                            .map(|&(id, v)| {
+                                let kind = if is_leaf[id.0 as usize] { "leaf" } else { "need" };
+                                let op = match &self.ops[id].op {
+                                    Op::Program { .. } => "Program",
+                                    Op::ToDevice { .. } => "ToDevice",
+                                    Op::Param { .. } => "Param",
+                                    Op::Store { .. } => "Store",
+                                    Op::After { .. } => "After",
+                                    _ => "other",
+                                };
+                                format!("{id:?}:{kind}:{op}:mask={:#x}", v & !NEED_BIT)
+                            })
+                            .collect();
+                        format!("cost {} state {items:?}", e.cost)
+                    })
+                    .collect();
+                panic!("extract: no valid plan (no empty final DP state, {} states): {sample:?}", last.len());
+            };
+            let mut win: Set<OpId> = Set::default();
+            for t in (0..dp_order.len()).rev() {
+                let e = &layers[t + 1][idx];
+                if let Some(nid) = e.chosen {
+                    win.insert(nid);
+                }
+                idx = e.parent;
+            }
+            win
+        };
 
         // Output classes must have a producer path through Kernel/ToDevice
         // nodes. Leaves are already realized and need none.
@@ -1160,13 +1247,6 @@ impl Graph {
                 panic!("class {ocid:?} has no valid producer path through Kernel or ToDevice nodes");
             }
         }
-
-        // Cheapest closed producer set: the search improves on greedy when a
-        // cheaper closure (including transfers) exists, otherwise greedy is
-        // already optimal.
-        let mut best = greedy_cost;
-        let mut search_state = ctx.new_state();
-        ctx.search(&mut search_state, &mut best, &mut winning);
 
         // Producer of each class in the winning plan (multi-output kernels
         // produce several classes at once).

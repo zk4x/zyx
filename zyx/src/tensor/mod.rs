@@ -2920,18 +2920,18 @@ impl Tensor {
         let uaxis = into_axis(axis, rank as UAxis)?;
         let shape = self.resolve_shape();
         let orig_len = shape[uaxis as usize];
-        
+
         if orig_len <= 1 {
             let indices = Tensor::zeros(self.resolve_shape(), DType::I32);
             return Ok((self.clone(), indices));
         }
-        
+
         // Pad to power of 2
         let n_stages = ((orig_len - 1) as u32).ilog2() + 1;
         let padded_len = 1i64 << n_stages;
         let pad_amount = padded_len - orig_len;
-        
-        let pad_value = if descending { 
+
+        let pad_value = if descending {
             match self.dtype() {
                 DType::F32 => Tensor::from(f32::NEG_INFINITY),
                 _ => Tensor::from(i32::MIN),
@@ -2942,7 +2942,7 @@ impl Tensor {
                 _ => Tensor::from(i32::MAX),
             }
         };
-        
+
         // Pad along the axis
         let mut pad_iter = Vec::new();
         for i in 0..rank {
@@ -2953,7 +2953,7 @@ impl Tensor {
             }
         }
         let x = self.pad(pad_iter, pad_value)?;
-        
+
         // Reshape to (2,)*n_stages along the sort dimension
         let mut unflatten_shape = Vec::new();
         for i in 0..rank {
@@ -2966,7 +2966,7 @@ impl Tensor {
             }
         }
         let mut x = x.reshape(unflatten_shape)?;
-        
+
         // Bitonic sort stages (tinygrad's bitonic network)
         for stage in 1..=n_stages {
             if stage != n_stages {
@@ -3008,7 +3008,7 @@ impl Tensor {
                 x = Tensor::cat(&[blue_box, green_unflipped], crossover_dim as Axis)?;
             }
         }
-        
+
         // Flatten back and shrink to original size
         let mut flatten_shape = Vec::new();
         for i in 0..rank {
@@ -3019,20 +3019,20 @@ impl Tensor {
             }
         }
         let x = x.reshape(flatten_shape)?;
-        
+
         // Shrink to original size by taking the first orig_len elements along the axis
         let x = x.narrow(uaxis as Axis, Tensor::from(0i64), Tensor::from(orig_len))?;
-        
+
         // Compute indices for sorted values (following tinygrad's approach)
         // Create triangular mask: _tri(orig_len, orig_len, 1).logical_not()
         let mask = Tensor::tri(orig_len, orig_len, 1, DType::Bool).not();
-        
+
         // Reshape mask: (None, None) + (1,)*(ndim-dim-1)
         let mut mask_shape = vec![orig_len, orig_len];
         let extra_dims = (rank as usize).saturating_sub(uaxis as usize + 1);
         mask_shape.extend(std::iter::repeat(1).take(extra_dims));
         let mask = mask.reshape(mask_shape)?;
-        
+
         // Compute counts function: (mask & t.unsqueeze(dim).eq(t.unsqueeze(dim+1))).sum(dim+1)
         let compute_counts = |t: &Tensor| -> Result<Tensor, ZyxError> {
             let t1 = t.unsqueeze(uaxis as Axis)?;
@@ -3041,31 +3041,31 @@ impl Tensor {
             let and = mask.logical_and(eq)?;
             and.cast(DType::I64).sum([(uaxis + 1) as Axis])
         };
-        
+
         let count_orig = compute_counts(self)?;
         let count_sorted = compute_counts(&x)?;
-        
+
         // cond = self.unsqueeze(dim+1).eq(x.unsqueeze(dim)) & count_orig.unsqueeze(dim+1).eq(count_sorted.unsqueeze(dim))
         let self_unsqueezed = self.unsqueeze((uaxis + 1) as Axis)?;
         let x_unsqueezed = x.unsqueeze(uaxis as Axis)?;
         let cond1 = self_unsqueezed.equal(x_unsqueezed)?;
-        
+
         let count_orig_unsqueezed = count_orig.unsqueeze((uaxis + 1) as Axis)?;
         let count_sorted_unsqueezed = count_sorted.unsqueeze(uaxis as Axis)?;
         let cond2 = count_orig_unsqueezed.equal(count_sorted_unsqueezed)?;
-        
+
         let cond = cond1.logical_and(cond2)?;
-        
+
         // idx = self.arange(orig_len).reshape(tuple(orig_len if i == dim else 1 for i in range(x.ndim)))
         let mut idx_shape = vec![1i64; rank as usize];
         idx_shape[uaxis as usize] = orig_len;
         let idx = Tensor::arange(0i64, orig_len, 1i64)?.reshape(idx_shape)?;
-        
+
         // idx = (cond * idx.unsqueeze(dim+1)).sum(dim)
         let idx_unsqueezed = idx.unsqueeze((uaxis + 1) as Axis)?;
         let cond_cast = cond.cast(DType::I64);
         let idx = (cond_cast * idx_unsqueezed).sum([uaxis as Axis])?;
-        
+
         Ok((x, idx.cast(DType::I32)))
     }
 
@@ -3089,20 +3089,18 @@ impl Tensor {
         let uaxis = into_axis(axis, rank as UAxis)?;
         let shape = self.resolve_shape();
         let dim_size = shape[uaxis as usize];
-        
+
         if k < 1 || k > dim_size {
-            return Err(ZyxError::shape_error(format!(
-                "topk: k must be between 1 and {dim_size}, got {k}"
-            ).into()));
+            return Err(ZyxError::shape_error(format!("topk: k must be between 1 and {dim_size}, got {k}").into()));
         }
-        
+
         // Sort in descending order
         let (sorted_values, sorted_indices) = self.sort(axis, true)?;
-        
+
         // Take the first k elements along the axis
         let values = sorted_values.narrow(uaxis as Axis, Tensor::from(0i64), Tensor::from(k))?;
         let indices = sorted_indices.narrow(uaxis as Axis, Tensor::from(0i64), Tensor::from(k))?;
-        
+
         Ok((values, indices))
     }
 
@@ -3958,30 +3956,30 @@ impl Tensor {
     /// # Errors
     ///
     /// Returns a shape error if `q`, `k`, `v` are incompatible.
-    pub fn attention(&self, k: &Tensor, v: &Tensor, mask: Option<&Tensor>, dropout_p: f32, qk_dtype: DType, pv_dtype: DType, acc_dtype: DType) -> Result<Tensor, ZyxError> {
+    pub fn attention(
+        &self,
+        k: &Tensor,
+        v: &Tensor,
+        mask: Option<&Tensor>,
+        dropout_p: f32,
+        qk_dtype: DType,
+        pv_dtype: DType,
+        acc_dtype: DType,
+    ) -> Result<Tensor, ZyxError> {
         // Use symbolic shape to get head_dim without resolving concrete values.
         let head_dim = self.shape().last().cloned().unwrap_or(Tensor::from(1i64));
         let scale = Tensor::from(1.0f32) / head_dim.cast(DType::F32).sqrt();
-        
+
         // First matmul: q @ k.T with dtype control
-        let attn = self
-            .cast(qk_dtype)
-            .dot_dtype_output(&k.t().cast(qk_dtype), acc_dtype, acc_dtype)?
-            * scale;
-        
-        let attn = if let Some(m) = mask {
-            attn + m
-        } else {
-            attn
-        };
-        
+        let attn = self.cast(qk_dtype).dot_dtype_output(&k.t().cast(qk_dtype), acc_dtype, acc_dtype)? * scale;
+
+        let attn = if let Some(m) = mask { attn + m } else { attn };
+
         let probs = attn.softmax([-1])?;
         let probs = if dropout_p > 0.0 { probs.dropout(dropout_p) } else { probs };
-        
+
         // Second matmul: probs @ v with dtype control
-        probs
-            .cast(pv_dtype)
-            .dot_dtype_output(&v.cast(pv_dtype), acc_dtype, self.dtype())
+        probs.cast(pv_dtype).dot_dtype_output(&v.cast(pv_dtype), acc_dtype, self.dtype())
     }
 
     /// Create new tensor from file on disk.

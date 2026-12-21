@@ -20,7 +20,10 @@ fn do_update(
 ) -> PyResult<()> {
     let mut params: Vec<Tensor> = params_list
         .iter()
-        .map(|t| t.extract::<Tensor>().expect("params must be a list of Tensor"))
+        .map(|t| {
+            t.extract::<Tensor>()
+                .expect("params must be a list of Tensor")
+        })
         .collect();
     let grads: Vec<Tensor> = grads_list
         .iter()
@@ -29,7 +32,8 @@ fn do_update(
             if t.is_none() {
                 Tensor::zeros_like(params[i].clone())
             } else {
-                t.extract::<Tensor>().expect("gradients must be a list of Tensor or None")
+                t.extract::<Tensor>()
+                    .expect("gradients must be a list of Tensor or None")
             }
         })
         .collect();
@@ -66,9 +70,15 @@ impl SGD {
     ///
     /// The two lists are parallel; a `None` gradient skips that parameter.
     #[pyo3(name = "update")]
-    fn update_py(&mut self, params: &Bound<'_, PyList>, gradients: &Bound<'_, PyList>) -> PyResult<()> {
+    fn update_py(
+        &mut self,
+        params: &Bound<'_, PyList>,
+        gradients: &Bound<'_, PyList>,
+    ) -> PyResult<()> {
         let s = self;
-        do_update(params, gradients, |p, g| SGD::update(s, p.iter_mut(), g.into_iter()))
+        do_update(params, gradients, |p, g| {
+            SGD::update(s, p.iter_mut(), g.into_iter())
+        })
     }
 }
 
@@ -102,9 +112,15 @@ impl Adam {
     ///
     /// The two lists are parallel; a `None` gradient skips that parameter.
     #[pyo3(name = "update")]
-    fn update_py(&mut self, params: &Bound<'_, PyList>, gradients: &Bound<'_, PyList>) -> PyResult<()> {
+    fn update_py(
+        &mut self,
+        params: &Bound<'_, PyList>,
+        gradients: &Bound<'_, PyList>,
+    ) -> PyResult<()> {
         let s = self;
-        do_update(params, gradients, |p, g| Adam::update(s, p.iter_mut(), g.into_iter()))
+        do_update(params, gradients, |p, g| {
+            Adam::update(s, p.iter_mut(), g.into_iter())
+        })
     }
 }
 
@@ -138,9 +154,15 @@ impl AdamW {
     ///
     /// The two lists are parallel; a `None` gradient skips that parameter.
     #[pyo3(name = "update")]
-    fn update_py(&mut self, params: &Bound<'_, PyList>, gradients: &Bound<'_, PyList>) -> PyResult<()> {
+    fn update_py(
+        &mut self,
+        params: &Bound<'_, PyList>,
+        gradients: &Bound<'_, PyList>,
+    ) -> PyResult<()> {
         let s = self;
-        do_update(params, gradients, |p, g| AdamW::update(s, p.iter_mut(), g.into_iter()))
+        do_update(params, gradients, |p, g| {
+            AdamW::update(s, p.iter_mut(), g.into_iter())
+        })
     }
 }
 
@@ -172,9 +194,15 @@ impl RMSprop {
     ///
     /// The two lists are parallel; a `None` gradient skips that parameter.
     #[pyo3(name = "update")]
-    fn update_py(&mut self, params: &Bound<'_, PyList>, gradients: &Bound<'_, PyList>) -> PyResult<()> {
+    fn update_py(
+        &mut self,
+        params: &Bound<'_, PyList>,
+        gradients: &Bound<'_, PyList>,
+    ) -> PyResult<()> {
         let s = self;
-        do_update(params, gradients, |p, g| RMSprop::update(s, p.iter_mut(), g.into_iter()))
+        do_update(params, gradients, |p, g| {
+            RMSprop::update(s, p.iter_mut(), g.into_iter())
+        })
     }
 }
 

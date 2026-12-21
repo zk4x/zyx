@@ -5,7 +5,7 @@ use crate::onnx::attribute_proto::AttributeType;
 use crate::onnx::tensor_proto::DataType;
 use crate::onnx::{self, GraphProto};
 use std::collections::{HashMap, HashSet};
-use zyx::{DType, FrozenTape, Tape, Tensor, ZyxError, bf16, f8e4m3, f8e5m2, f16};
+use zyx::{bf16, f16, f8e4m3, f8e5m2, DType, FrozenTape, Tape, Tensor, ZyxError};
 
 pub type Value = Tensor;
 
@@ -93,16 +93,17 @@ impl Attr for [i64] {
 impl Attr for str {
     const TYPE: AttributeType = AttributeType::String;
     fn get(attr: &onnx::AttributeProto) -> Result<&Self, ZyxError> {
-        std::str::from_utf8(&attr.s).map_err(|e| ZyxError::ParseError(format!("Failed to parse {e}").into()))
+        std::str::from_utf8(&attr.s)
+            .map_err(|e| ZyxError::ParseError(format!("Failed to parse {e}").into()))
     }
 }
 
 impl Attr for GraphProto {
     const TYPE: AttributeType = AttributeType::Graph;
     fn get(attr: &onnx::AttributeProto) -> Result<&Self, ZyxError> {
-        attr.g
-            .as_ref()
-            .ok_or_else(|| ZyxError::ParseError("attribute does not contain graph".to_string().into()))
+        attr.g.as_ref().ok_or_else(|| {
+            ZyxError::ParseError("attribute does not contain graph".to_string().into())
+        })
     }
 }
 
@@ -111,7 +112,8 @@ impl AttrOwned for Vec<String> {
     fn get(attr: &onnx::AttributeProto) -> Result<Self, ZyxError> {
         let mut ret = vec![];
         for bytes in attr.strings.iter() {
-            let s = String::from_utf8(bytes.clone()).map_err(|e| ZyxError::ParseError(format!("{e}").into()))?;
+            let s = String::from_utf8(bytes.clone())
+                .map_err(|e| ZyxError::ParseError(format!("{e}").into()))?;
             ret.push(s);
         }
         Ok(ret)
@@ -134,27 +136,30 @@ impl AttrOwned for Tensor {
     }
 }
 
-fn get_attr_<'a>(node: &'a onnx::NodeProto, name: &str) -> Result<&'a onnx::AttributeProto, ZyxError> {
+fn get_attr_<'a>(
+    node: &'a onnx::NodeProto,
+    name: &str,
+) -> Result<&'a onnx::AttributeProto, ZyxError> {
     match node.attribute.iter().find(|attr| attr.name == name) {
         None => {
             panic!(
                 "cannot find the '{name}' attribute in '{}' for {}",
-                node.op_type,
-                node.name
+                node.op_type, node.name
             )
         }
         Some(dt) => Ok(dt),
     }
 }
 
-fn get_attr<'a, T: Attr + ?Sized>(node: &'a onnx::NodeProto, name: &str) -> Result<&'a T, ZyxError> {
+fn get_attr<'a, T: Attr + ?Sized>(
+    node: &'a onnx::NodeProto,
+    name: &str,
+) -> Result<&'a T, ZyxError> {
     let attr = get_attr_(node, name)?;
     if attr.r#type != T::TYPE as i32 {
         panic!(
             "unsupported type {:?} for '{name}' attribute in '{}' for {}",
-            attr.r#type,
-            node.op_type,
-            node.name
+            attr.r#type, node.op_type, node.name
         )
     }
     T::get(attr)
@@ -170,9 +175,7 @@ fn get_attr_opt<'a, T: Attr + ?Sized>(
             if attr.r#type != T::TYPE as i32 {
                 panic!(
                     "unsupported type {:?} for '{name}' attribute in '{}' for {}",
-                    attr.r#type,
-                    node.op_type,
-                    node.name
+                    attr.r#type, node.op_type, node.name
                 )
             }
             let val = T::get(attr)?;
@@ -181,16 +184,17 @@ fn get_attr_opt<'a, T: Attr + ?Sized>(
     }
 }
 
-fn get_attr_opt_owned<T: AttrOwned>(node: &onnx::NodeProto, name: &str) -> Result<Option<T>, ZyxError> {
+fn get_attr_opt_owned<T: AttrOwned>(
+    node: &onnx::NodeProto,
+    name: &str,
+) -> Result<Option<T>, ZyxError> {
     match node.attribute.iter().find(|attr| attr.name == name) {
         None => Ok(None),
         Some(attr) => {
             if attr.r#type != T::TYPE as i32 {
                 panic!(
                     "unsupported type {:?} for '{name}' attribute in '{}' for {}",
-                    attr.r#type,
-                    node.op_type,
-                    node.name
+                    attr.r#type, node.op_type, node.name
                 )
             }
             let val = T::get(attr)?;
@@ -203,7 +207,8 @@ pub fn get_tensor(t: &onnx::TensorProto, name: &str) -> Result<Tensor, ZyxError>
     let dims: Vec<Tensor> = t.dims.iter().map(|&x| Tensor::from(x)).collect();
     let dt = data_type_from_i32(t.data_type)
         .unwrap_or_else(|| panic!("unsupported 'value' data-type {} for {name}", t.data_type));
-    let dtype = dtype(dt).unwrap_or_else(|| panic!("unsupported 'value' data-type {dt:?} for {name}"));
+    let dtype =
+        dtype(dt).unwrap_or_else(|| panic!("unsupported 'value' data-type {dt:?} for {name}"));
 
     // Typed fields take precedence; the narrow types use int32_data (holding
     // their bit patterns for the float types), while F32/F64/I64 have
@@ -228,18 +233,30 @@ pub fn get_tensor(t: &onnx::TensorProto, name: &str) -> Result<Tensor, ZyxError>
         DType::I16 if !t.int32_data.is_empty() => {
             Tensor::from(t.int32_data.iter().map(|&v| v as i16).collect::<Vec<_>>())
         }
-        DType::F16 if !t.int32_data.is_empty() => {
-            Tensor::from(t.int32_data.iter().map(|&v| f16(v as u16)).collect::<Vec<_>>())
-        }
-        DType::BF16 if !t.int32_data.is_empty() => {
-            Tensor::from(t.int32_data.iter().map(|&v| bf16(v as u16)).collect::<Vec<_>>())
-        }
-        DType::F8E4M3 if !t.int32_data.is_empty() => {
-            Tensor::from(t.int32_data.iter().map(|&v| f8e4m3(v as u8)).collect::<Vec<_>>())
-        }
-        DType::F8E5M2 if !t.int32_data.is_empty() => {
-            Tensor::from(t.int32_data.iter().map(|&v| f8e5m2(v as u8)).collect::<Vec<_>>())
-        }
+        DType::F16 if !t.int32_data.is_empty() => Tensor::from(
+            t.int32_data
+                .iter()
+                .map(|&v| f16(v as u16))
+                .collect::<Vec<_>>(),
+        ),
+        DType::BF16 if !t.int32_data.is_empty() => Tensor::from(
+            t.int32_data
+                .iter()
+                .map(|&v| bf16(v as u16))
+                .collect::<Vec<_>>(),
+        ),
+        DType::F8E4M3 if !t.int32_data.is_empty() => Tensor::from(
+            t.int32_data
+                .iter()
+                .map(|&v| f8e4m3(v as u8))
+                .collect::<Vec<_>>(),
+        ),
+        DType::F8E5M2 if !t.int32_data.is_empty() => Tensor::from(
+            t.int32_data
+                .iter()
+                .map(|&v| f8e5m2(v as u8))
+                .collect::<Vec<_>>(),
+        ),
         _ => {
             // raw_data is little-endian bytes for `dtype`; interpret directly
             // rather than bitcasting.
@@ -316,7 +333,11 @@ pub fn get_tensor(t: &onnx::TensorProto, name: &str) -> Result<Tensor, ZyxError>
             }
         }
     };
-    if dims.is_empty() { Ok(base) } else { base.reshape(dims) }
+    if dims.is_empty() {
+        Ok(base)
+    } else {
+        base.reshape(dims)
+    }
 }
 
 // This function provides a direct evaluation of the proto.
@@ -377,7 +398,12 @@ fn simple_eval_(
                         tensor.resolve_shape()
                     )
                 }
-                for (idx, (d, &dim)) in shape.dim.iter().zip(tensor.resolve_shape().iter()).enumerate() {
+                for (idx, (d, &dim)) in shape
+                    .dim
+                    .iter()
+                    .zip(tensor.resolve_shape().iter())
+                    .enumerate()
+                {
                     match &d.value {
                         Some(onnx::tensor_shape_proto::dimension::Value::DimValue(v)) => {
                             if *v as usize != dim as usize {
@@ -567,7 +593,9 @@ pub(crate) fn eval_nodes(
                     Some(scales) => scales.clone().cast(DType::F64).try_into()?,
                     None => {
                         let sizes: Vec<i64> = get_opt(3)
-                            .unwrap_or_else(|| panic!("Resize needs scales or sizes for {}", node.name))
+                            .unwrap_or_else(|| {
+                                panic!("Resize needs scales or sizes for {}", node.name)
+                            })
                             .clone()
                             .try_into()?;
                         let shape = x.resolve_shape();
@@ -578,12 +606,7 @@ pub(crate) fn eval_nodes(
                             .collect()
                     }
                 };
-                assert_eq!(
-                    scales.len(),
-                    rank,
-                    "Resize scales length for {}",
-                    node.name
-                );
+                assert_eq!(scales.len(), rank, "Resize scales length for {}", node.name);
                 let mut out = x.clone();
                 for (axis, &scale) in scales.iter().enumerate() {
                     if (scale - 1.0).abs() < 1e-9 {
@@ -668,11 +691,8 @@ pub(crate) fn eval_nodes(
                 values.insert(node.output[0].clone(), output);
             }
             "Concat" => {
-                let inputs: Vec<Value> = node
-                    .input
-                    .iter()
-                    .map(|n| get(n.as_str()).clone())
-                    .collect();
+                let inputs: Vec<Value> =
+                    node.input.iter().map(|n| get(n.as_str()).clone()).collect();
                 let axis: i64 = *get_attr(node, "axis")?;
                 if inputs.is_empty() {
                     panic!("empty concat")
@@ -692,8 +712,7 @@ pub(crate) fn eval_nodes(
                                 t.rank(),
                                 node.name
                             );
-                            let values_i64: Vec<i64> =
-                                t.clone().cast(DType::I64).try_into()?;
+                            let values_i64: Vec<i64> = t.clone().cast(DType::I64).try_into()?;
                             list.extend(values_i64.into_iter().map(Tensor::from));
                         }
                     }
@@ -752,10 +771,9 @@ pub(crate) fn eval_nodes(
             "Constant" => {
                 let attr = |name: &str| node.attribute.iter().find(|attr| attr.name == name);
                 let output = if let Some(value) = attr("value") {
-                    let t = value
-                        .t
-                        .as_ref()
-                        .unwrap_or_else(|| panic!("'Constant.value' has no tensor for {}", node.name));
+                    let t = value.t.as_ref().unwrap_or_else(|| {
+                        panic!("'Constant.value' has no tensor for {}", node.name)
+                    });
                     get_tensor(t, &node.name)?
                 } else if let Some(value) = attr("value_float") {
                     Tensor::from(value.f)
@@ -826,7 +844,9 @@ pub(crate) fn eval_nodes(
             "ReduceMean" => {
                 let input = get(&node.input[0]);
                 let keepdims = get_attr_opt::<i64>(node, "keepdims")?.copied().unwrap_or(1);
-                let noop = get_attr_opt::<i64>(node, "noop_with_empty_axes")?.copied().unwrap_or(0);
+                let noop = get_attr_opt::<i64>(node, "noop_with_empty_axes")?
+                    .copied()
+                    .unwrap_or(0);
 
                 let axes: Vec<i32> = match get_opt(1) {
                     Some(axes) => {
@@ -883,7 +903,9 @@ pub(crate) fn eval_nodes(
             "ReduceMax" => {
                 let input = get(&node.input[0]);
                 let keepdims = get_attr_opt::<i64>(node, "keepdims")?.copied().unwrap_or(1);
-                let noop = get_attr_opt::<i64>(node, "noop_with_empty_axes")?.copied().unwrap_or(0);
+                let noop = get_attr_opt::<i64>(node, "noop_with_empty_axes")?
+                    .copied()
+                    .unwrap_or(0);
                 let axes: Vec<i32> = match get_opt(1) {
                     Some(axes) => {
                         let axes: Vec<i64> = axes.clone().try_into()?;
@@ -907,7 +929,9 @@ pub(crate) fn eval_nodes(
             "ReduceMin" => {
                 let input = get(&node.input[0]);
                 let keepdims = get_attr_opt::<i64>(node, "keepdims")?.copied().unwrap_or(1);
-                let noop = get_attr_opt::<i64>(node, "noop_with_empty_axes")?.copied().unwrap_or(0);
+                let noop = get_attr_opt::<i64>(node, "noop_with_empty_axes")?
+                    .copied()
+                    .unwrap_or(0);
                 let axes: Vec<i32> = match get_opt(1) {
                     Some(axes) => {
                         let axes: Vec<i64> = axes.clone().try_into()?;
@@ -981,21 +1005,26 @@ pub(crate) fn eval_nodes(
             "Squeeze" => {
                 let input = get(&node.input[0]);
                 // ONNX Squeeze: axes as attribute or second input
-                let axes: Option<Vec<i64>> = if let Some(axes) = get_attr_opt::<[i64]>(node, "axes")? {
-                    Some(axes.to_vec())
-                } else if let Some(ax_tensor) = get_opt(1) {
-                    let v: Vec<i64> = ax_tensor.clone().try_into()?;
-                    Some(v)
-                } else {
-                    None
-                };
+                let axes: Option<Vec<i64>> =
+                    if let Some(axes) = get_attr_opt::<[i64]>(node, "axes")? {
+                        Some(axes.to_vec())
+                    } else if let Some(ax_tensor) = get_opt(1) {
+                        let v: Vec<i64> = ax_tensor.clone().try_into()?;
+                        Some(v)
+                    } else {
+                        None
+                    };
                 let output = if let Some(axes) = axes {
                     let axes_i32: Vec<i32> = axes.into_iter().map(|a| a as i32).collect();
                     input.squeeze(axes_i32)
                 } else {
                     // squeeze all dims of size 1
                     let shape = input.resolve_shape();
-                    let axes: Vec<i32> = shape.iter().enumerate().filter_map(|(i, &d)| if d == 1 { Some(i as i32) } else { None }).collect();
+                    let axes: Vec<i32> = shape
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &d)| if d == 1 { Some(i as i32) } else { None })
+                        .collect();
                     input.squeeze(axes)
                 };
                 values.insert(node.output[0].clone(), output);
@@ -1110,7 +1139,9 @@ pub(crate) fn eval_nodes(
                     vec![1; starts.len()]
                 };
                 assert!(
-                    starts.len() == ends.len() && axes.len() == starts.len() && steps.len() == starts.len(),
+                    starts.len() == ends.len()
+                        && axes.len() == starts.len()
+                        && steps.len() == starts.len(),
                     "Slice starts/ends/axes/steps length mismatch {}/{}/{}/{} for {}",
                     starts.len(),
                     ends.len(),
@@ -1128,7 +1159,10 @@ pub(crate) fn eval_nodes(
                     }
                     let axis = if axis < 0 { axis + rank } else { axis };
                     if axis < 0 || axis >= rank {
-                        panic!("Slice axis {axis} out of range for rank {rank} for {}", node.name);
+                        panic!(
+                            "Slice axis {axis} out of range for rank {rank} for {}",
+                            node.name
+                        );
                     }
                     let dim = out.resolve_shape()[axis as usize];
                     if dim == 0 {
@@ -1254,7 +1288,10 @@ pub(crate) fn eval_nodes(
                     node.name
                 );
                 let axis = axis as i32;
-                let num_outputs = match get_attr_opt::<i64>(node, "num_outputs")?.copied().unwrap_or(0) {
+                let num_outputs = match get_attr_opt::<i64>(node, "num_outputs")?
+                    .copied()
+                    .unwrap_or(0)
+                {
                     0 => node.output.len(),
                     n => n as usize,
                 };
@@ -1327,7 +1364,10 @@ pub(crate) fn eval_nodes(
                 for (i, &axis) in axes.iter().enumerate() {
                     let axis = if axis < 0 { axis + rank as i64 } else { axis };
                     if axis < 0 || axis >= rank as i64 {
-                        panic!("Pad axis {axis} out of range for rank {rank} for {}", node.name);
+                        panic!(
+                            "Pad axis {axis} out of range for rank {rank} for {}",
+                            node.name
+                        );
                     }
                     padding[axis as usize] = (pads[i], pads[i + axes.len()]);
                 }
@@ -1420,7 +1460,11 @@ pub(crate) fn eval_nodes(
                     None => get_attr_opt::<i64>(node, "k")?.copied().unwrap_or(0),
                 };
                 let upper = get_attr_opt::<i64>(node, "upper")?.copied().unwrap_or(1);
-                let out = if upper != 0 { input.triu(k)? } else { input.tril(k)? };
+                let out = if upper != 0 {
+                    input.triu(k)?
+                } else {
+                    input.tril(k)?
+                };
                 values.insert(node.output[0].clone(), out);
             }
             "ArgMax" | "ArgMin" => {
@@ -1435,8 +1479,14 @@ pub(crate) fn eval_nodes(
                     node.name
                 );
                 let keepdims = get_attr_opt::<i64>(node, "keepdims")?.copied().unwrap_or(1);
-                let select_last = get_attr_opt::<i64>(node, "select_last_index")?.copied().unwrap_or(0);
-                let base = if node.op_type == "ArgMin" { -input.clone() } else { input.clone() };
+                let select_last = get_attr_opt::<i64>(node, "select_last_index")?
+                    .copied()
+                    .unwrap_or(0);
+                let base = if node.op_type == "ArgMin" {
+                    -input.clone()
+                } else {
+                    input.clone()
+                };
                 let mut idx = if select_last != 0 {
                     let dim = base.resolve_shape()[axis as usize];
                     let flipped = base.flip([axis as i32])?;
@@ -1452,7 +1502,9 @@ pub(crate) fn eval_nodes(
             "ReduceProd" | "ReduceL1" | "ReduceL2" | "ReduceLogSum" | "ReduceLogSumExp" => {
                 let input = get(&node.input[0]);
                 let keepdims = get_attr_opt::<i64>(node, "keepdims")?.copied().unwrap_or(1);
-                let noop = get_attr_opt::<i64>(node, "noop_with_empty_axes")?.copied().unwrap_or(0);
+                let noop = get_attr_opt::<i64>(node, "noop_with_empty_axes")?
+                    .copied()
+                    .unwrap_or(0);
                 let axes: Vec<i32> = match get_opt(1) {
                     Some(axes) => {
                         let axes: Vec<i64> = axes.clone().try_into()?;
@@ -1500,7 +1552,8 @@ pub(crate) fn eval_nodes(
                 let alpha = get_attr_opt::<f32>(node, "alpha")?.copied().unwrap_or(0.2);
                 let beta = get_attr_opt::<f32>(node, "beta")?.copied().unwrap_or(0.5);
                 let out = input.hard_sigmoid();
-                let out = if (alpha - 0.2).abs() < f32::EPSILON && (beta - 0.5).abs() < f32::EPSILON {
+                let out = if (alpha - 0.2).abs() < f32::EPSILON && (beta - 0.5).abs() < f32::EPSILON
+                {
                     out
                 } else {
                     let t = get(&node.input[0]).clone() * alpha + beta;
@@ -1521,7 +1574,10 @@ pub(crate) fn eval_nodes(
             }
             "Softsign" => {
                 let input = get(&node.input[0]);
-                values.insert(node.output[0].clone(), input.clone() / (input.abs() + 1.0f32));
+                values.insert(
+                    node.output[0].clone(),
+                    input.clone() / (input.abs() + 1.0f32),
+                );
             }
             "Mish" => {
                 let input = get(&node.input[0]);
@@ -1542,7 +1598,9 @@ pub(crate) fn eval_nodes(
             "PRelu" => {
                 let input = get(&node.input[0]);
                 let slope = get(&node.input[1]);
-                let out = input.cmpgt(0.0f32)?.select(input.clone(), input.clone() * slope.clone())?;
+                let out = input
+                    .cmpgt(0.0f32)?
+                    .select(input.clone(), input.clone() * slope.clone())?;
                 values.insert(node.output[0].clone(), out);
             }
             "ThresholdedRelu" => {
@@ -1553,8 +1611,12 @@ pub(crate) fn eval_nodes(
             }
             "IsInf" => {
                 let input = get(&node.input[0]);
-                let pos = get_attr_opt::<i64>(node, "detect_positive")?.copied().unwrap_or(1);
-                let neg = get_attr_opt::<i64>(node, "detect_negative")?.copied().unwrap_or(1);
+                let pos = get_attr_opt::<i64>(node, "detect_positive")?
+                    .copied()
+                    .unwrap_or(1);
+                let neg = get_attr_opt::<i64>(node, "detect_negative")?
+                    .copied()
+                    .unwrap_or(1);
                 let out = match (pos != 0, neg != 0) {
                     (true, true) => input.isinf(),
                     (true, false) => input.equal(f32::INFINITY)?,
@@ -1597,7 +1659,10 @@ pub(crate) fn eval_nodes(
                     "none" => data.scatter(axis, indices.clone(), updates.clone())?,
                     "add" => data.scatter_add(axis, indices.clone(), updates.clone())?,
                     "mul" => data.scatter_mul(axis, indices.clone(), updates.clone())?,
-                    other => panic!("unsupported ScatterElements reduction {other} for {}", node.name),
+                    other => panic!(
+                        "unsupported ScatterElements reduction {other} for {}",
+                        node.name
+                    ),
                 };
                 values.insert(node.output[0].clone(), out);
             }
@@ -1619,8 +1684,18 @@ pub(crate) fn eval_nodes(
                     .unwrap_or_else(|| vec![0; spatial * 2]);
                 let groups = get_attr_opt::<i64>(node, "group")?.copied().unwrap_or(1) as u64;
                 let auto_pad = get_attr_opt::<str>(node, "auto_pad")?.unwrap_or("NOTSET");
-                assert_eq!(strides.len(), spatial, "Conv strides length for {}", node.name);
-                assert_eq!(dilations.len(), spatial, "Conv dilations length for {}", node.name);
+                assert_eq!(
+                    strides.len(),
+                    spatial,
+                    "Conv strides length for {}",
+                    node.name
+                );
+                assert_eq!(
+                    dilations.len(),
+                    spatial,
+                    "Conv dilations length for {}",
+                    node.name
+                );
                 let in_shape = x.resolve_shape();
                 // ONNX pads are [begin spatial..., end spatial...]; zyx conv
                 // takes interleaved (left, right) pairs.
@@ -1665,7 +1740,9 @@ pub(crate) fn eval_nodes(
                 let pads: Vec<i64> = get_attr_opt::<[i64]>(node, "pads")?
                     .map(|a| a.to_vec())
                     .unwrap_or_else(|| vec![0; spatial * 2]);
-                let ceil_mode = get_attr_opt::<i64>(node, "ceil_mode")?.copied().unwrap_or(0);
+                let ceil_mode = get_attr_opt::<i64>(node, "ceil_mode")?
+                    .copied()
+                    .unwrap_or(0);
                 if ceil_mode != 0 {
                     panic!("MaxPool ceil_mode is not supported for {}", node.name);
                 }
@@ -1690,8 +1767,12 @@ pub(crate) fn eval_nodes(
                 let pads: Vec<i64> = get_attr_opt::<[i64]>(node, "pads")?
                     .map(|a| a.to_vec())
                     .unwrap_or_else(|| vec![0; spatial * 2]);
-                let ceil_mode = get_attr_opt::<i64>(node, "ceil_mode")?.copied().unwrap_or(0);
-                let count_include_pad = get_attr_opt::<i64>(node, "count_include_pad")?.copied().unwrap_or(0);
+                let ceil_mode = get_attr_opt::<i64>(node, "ceil_mode")?
+                    .copied()
+                    .unwrap_or(0);
+                let count_include_pad = get_attr_opt::<i64>(node, "count_include_pad")?
+                    .copied()
+                    .unwrap_or(0);
                 if ceil_mode != 0 {
                     panic!("AveragePool ceil_mode is not supported for {}", node.name);
                 }
@@ -1730,10 +1811,17 @@ pub(crate) fn eval_nodes(
                 let bias = get(&node.input[2]);
                 let mean = get(&node.input[3]);
                 let var = get(&node.input[4]);
-                let eps = get_attr_opt::<f32>(node, "epsilon")?.copied().unwrap_or(1e-5);
-                let training = get_attr_opt::<i64>(node, "training_mode")?.copied().unwrap_or(0);
+                let eps = get_attr_opt::<f32>(node, "epsilon")?
+                    .copied()
+                    .unwrap_or(1e-5);
+                let training = get_attr_opt::<i64>(node, "training_mode")?
+                    .copied()
+                    .unwrap_or(0);
                 if training != 0 {
-                    panic!("BatchNormalization training mode is not supported for {}", node.name);
+                    panic!(
+                        "BatchNormalization training mode is not supported for {}",
+                        node.name
+                    );
                 }
                 let rank = x.rank() as usize;
                 let mut shape: Vec<Tensor> = (0..rank).map(|_| Tensor::from(1i64)).collect();
@@ -1748,15 +1836,16 @@ pub(crate) fn eval_nodes(
                 let x = get(&node.input[0]);
                 let scale = get(&node.input[1]);
                 let bias = get(&node.input[2]);
-                let eps = get_attr_opt::<f32>(node, "epsilon")?.copied().unwrap_or(1e-5);
+                let eps = get_attr_opt::<f32>(node, "epsilon")?
+                    .copied()
+                    .unwrap_or(1e-5);
                 let rank = x.rank() as usize;
                 let axes: Vec<i32> = (2..rank as i32).collect();
                 let mean = x.mean_keepdim(axes.clone())?;
                 let var = (x.clone() - mean.clone()).square().mean_keepdim(axes)?;
                 let mut shape: Vec<Tensor> = (0..rank).map(|_| Tensor::from(1i64)).collect();
                 shape[1] = scale.shape()[0].clone();
-                let out = (x.clone() - mean) / (var + eps).sqrt()
-                    * scale.reshape(shape.clone())?
+                let out = (x.clone() - mean) / (var + eps).sqrt() * scale.reshape(shape.clone())?
                     + bias.reshape(shape)?;
                 values.insert(node.output[0].clone(), out);
             }
@@ -1772,7 +1861,9 @@ pub(crate) fn eval_nodes(
                     "LayerNormalization axis {axis} out of range for rank {rank} for {}",
                     node.name
                 );
-                let eps = get_attr_opt::<f32>(node, "epsilon")?.copied().unwrap_or(1e-5);
+                let eps = get_attr_opt::<f32>(node, "epsilon")?
+                    .copied()
+                    .unwrap_or(1e-5);
                 let axes: Vec<i32> = (axis as i32..rank as i32).collect();
                 let mean = x.mean_keepdim(axes.clone())?;
                 let var = (x.clone() - mean.clone()).square().mean_keepdim(axes)?;
@@ -1801,7 +1892,9 @@ pub(crate) fn eval_nodes(
             }
             "DepthToSpace" => {
                 let input = get(&node.input[0]);
-                let block = get_attr_opt::<i64>(node, "blocksize")?.copied().unwrap_or(1);
+                let block = get_attr_opt::<i64>(node, "blocksize")?
+                    .copied()
+                    .unwrap_or(1);
                 let mode = get_attr_opt::<str>(node, "mode")?.unwrap_or("DCR");
                 let shape = input.resolve_shape();
                 let [n, c, h, w] = shape[..4] else {
@@ -1823,7 +1916,9 @@ pub(crate) fn eval_nodes(
             }
             "SpaceToDepth" => {
                 let input = get(&node.input[0]);
-                let block = get_attr_opt::<i64>(node, "blocksize")?.copied().unwrap_or(1);
+                let block = get_attr_opt::<i64>(node, "blocksize")?
+                    .copied()
+                    .unwrap_or(1);
                 let shape = input.resolve_shape();
                 let [n, c, h, w] = shape[..4] else {
                     panic!("SpaceToDepth requires rank 4 for {}", node.name);
@@ -1909,8 +2004,8 @@ impl OnnxModel {
 
         let mut input_names = Vec::new();
         let mut input_infos = Vec::new(); // (name, dtype, shape_tensors)
-        // One variable per distinct DimParam name, shared by every input dim
-        // that uses it; the concrete value is bound at replay.
+                                          // One variable per distinct DimParam name, shared by every input dim
+                                          // that uses it; the concrete value is bound at replay.
         let mut dim_params: HashMap<String, Tensor> = HashMap::new();
         let mut dim_tensors: Vec<Tensor> = Vec::new();
         let mut dim_vars: Vec<(usize, usize)> = Vec::new();
@@ -1936,7 +2031,9 @@ impl OnnxModel {
                     .iter()
                     .enumerate()
                     .map(|(dim_idx, d)| match &d.value {
-                        Some(onnx::tensor_shape_proto::dimension::Value::DimValue(v)) => Tensor::from(*v),
+                        Some(onnx::tensor_shape_proto::dimension::Value::DimValue(v)) => {
+                            Tensor::from(*v)
+                        }
                         Some(onnx::tensor_shape_proto::dimension::Value::DimParam(p)) => {
                             let var = match dim_params.get(p) {
                                 Some(var) => var.clone(),
@@ -1991,8 +2088,7 @@ impl OnnxModel {
                     _ => Tensor::zeros(Vec::<Tensor>::new(), *dtype),
                 }
             } else {
-                let shape_concrete: Vec<i64> =
-                    shape.iter().map(|t| t.item::<i64>()).collect();
+                let shape_concrete: Vec<i64> = shape.iter().map(|t| t.item::<i64>()).collect();
                 let n: usize = shape_concrete.iter().map(|&x| x as usize).product();
                 let ph = match dtype {
                     DType::F32 => Tensor::from(vec![0.0f32; n]).reshape(shape.clone())?,
@@ -2045,7 +2141,10 @@ impl OnnxModel {
     ///
     /// `inputs` maps ONNX input names (e.g. `"x"`) to `Tensor`s. Every model
     /// input must be present; extra entries are ignored.
-    pub fn run(&self, inputs: HashMap<String, Tensor>) -> Result<HashMap<String, Tensor>, ZyxError> {
+    pub fn run(
+        &self,
+        inputs: HashMap<String, Tensor>,
+    ) -> Result<HashMap<String, Tensor>, ZyxError> {
         let mut ordered = Vec::new();
         let mut shapes = Vec::new();
         for name in &self.input_names {

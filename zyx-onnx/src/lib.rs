@@ -1,8 +1,8 @@
 // Copyright (C) 2025 zk4x
 // SPDX-License-Identifier: LGPL-3.0-only WITH Classpath-exception-2.0
 
-use zyx::ZyxError;
 use prost::Message;
+use zyx::ZyxError;
 
 pub mod onnx {
     include!(concat!(env!("OUT_DIR"), "/onnx.rs"));
@@ -45,21 +45,27 @@ pub fn read_file<P: AsRef<std::path::Path>>(p: P) -> Result<onnx::ModelProto, Zy
                 "offset" => {
                     offset = value.parse().map_err(|_| {
                         ZyxError::parse_error(
-                            format!("invalid external offset {value:?} for tensor {}", t.name).into(),
+                            format!("invalid external offset {value:?} for tensor {}", t.name)
+                                .into(),
                         )
                     })?
                 }
                 "length" => {
                     length = Some(value.parse().map_err(|_| {
                         ZyxError::parse_error(
-                            format!("invalid external length {value:?} for tensor {}", t.name).into(),
+                            format!("invalid external length {value:?} for tensor {}", t.name)
+                                .into(),
                         )
                     })?)
                 }
                 "checksum" => checksum = Some(entry.value.clone()),
                 key => {
                     return Err(ZyxError::parse_error(
-                        format!("unsupported external_data key {key:?} for tensor {}", t.name).into(),
+                        format!(
+                            "unsupported external_data key {key:?} for tensor {}",
+                            t.name
+                        )
+                        .into(),
                     ))
                 }
             }
@@ -103,9 +109,7 @@ pub fn read_file<P: AsRef<std::path::Path>>(p: P) -> Result<onnx::ModelProto, Zy
         }
         let length = length.unwrap_or_else(|| file.len().saturating_sub(offset));
         let end = offset.checked_add(length).ok_or_else(|| {
-            ZyxError::parse_error(
-                format!("external slice overflows for tensor {}", t.name).into(),
-            )
+            ZyxError::parse_error(format!("external slice overflows for tensor {}", t.name).into())
         })?;
         if end > file.len() {
             return Err(ZyxError::parse_error(
@@ -119,11 +123,11 @@ pub fn read_file<P: AsRef<std::path::Path>>(p: P) -> Result<onnx::ModelProto, Zy
             ));
         }
         let elem_size = match t.data_type {
-            1 | 6 | 12 => 4,                     // FLOAT, INT32, UINT32
-            2 | 3 | 9 | 17 | 18 | 19 | 20 => 1,  // UINT8, INT8, BOOL, FLOAT8*
-            4 | 5 | 10 | 16 => 2,                // UINT16, INT16, FLOAT16, BFLOAT16
-            7 | 11 | 13 | 14 => 8,               // INT64, DOUBLE, UINT64, COMPLEX64
-            15 => 16,                            // COMPLEX128
+            1 | 6 | 12 => 4,                    // FLOAT, INT32, UINT32
+            2 | 3 | 9 | 17 | 18 | 19 | 20 => 1, // UINT8, INT8, BOOL, FLOAT8*
+            4 | 5 | 10 | 16 => 2,               // UINT16, INT16, FLOAT16, BFLOAT16
+            7 | 11 | 13 | 14 => 8,              // INT64, DOUBLE, UINT64, COMPLEX64
+            15 => 16,                           // COMPLEX128
             dt => {
                 return Err(ZyxError::parse_error(
                     format!("unsupported external data-type {dt} for tensor {}", t.name).into(),
@@ -196,7 +200,7 @@ pub fn load_model<P: AsRef<std::path::Path>>(p: P) -> Result<OnnxModel, ZyxError
 
 #[test]
 fn t0() -> Result<(), ZyxError> {
-    use zyx::{Tensor, DType};
+    use zyx::{DType, Tensor};
 
     let mp = read_file("model.onnx")?;
 
@@ -277,7 +281,13 @@ mod tests {
     fn assert_close(a: &Tensor, b: &Tensor, tol: f32) -> Result<(), ZyxError> {
         let av: Vec<f32> = a.clone().cast(DType::F32).try_into()?;
         let bv: Vec<f32> = b.clone().cast(DType::F32).try_into()?;
-        assert_eq!(av.len(), bv.len(), "len mismatch {} vs {}", av.len(), bv.len());
+        assert_eq!(
+            av.len(),
+            bv.len(),
+            "len mismatch {} vs {}",
+            av.len(),
+            bv.len()
+        );
         for (i, (x, y)) in av.iter().zip(bv.iter()).enumerate() {
             assert!(
                 (x - y).abs() <= tol,
@@ -383,7 +393,9 @@ mod tests {
             m.insert("a".to_string(), a.clone());
             m.insert("b".to_string(), b.clone());
             m
-        })?["c"].clone().try_into()?;
+        })?["c"]
+            .clone()
+            .try_into()?;
         eprintln!("simple_eval out: {:?}", simple_out);
         assert_close(&outs["c"], &expected, 1e-5)?;
         Ok(())
@@ -396,7 +408,8 @@ mod tests {
         let w = Tensor::rand([3, 4], DType::F32)?;
         let b = Tensor::rand([3], DType::F32)?;
         // Gemm with transB=1: x * w^T + b
-        let expected = (x.clone().matmul(&w.t())? + b.clone().reshape([1, 3])?.expand([2, 3])?).relu();
+        let expected =
+            (x.clone().matmul(&w.t())? + b.clone().reshape([1, 3])?.expand([2, 3])?).relu();
         // Build model: Gemm (x, w, b) -> y, Relu(y) -> z
         let w_init = TensorProto {
             dims: vec![3, 4],
@@ -438,28 +451,26 @@ mod tests {
                     name: "gemm".to_string(),
                     op_type: "Gemm".to_string(),
                     domain: "".to_string(),
-                    attribute: vec![
-                        onnx::AttributeProto {
-                            name: "transB".to_string(),
-                            ref_attr_name: "".to_string(),
-                            doc_string: "".to_string(),
-                            r#type: 2,
-                            f: 0.0,
-                            i: 1,
-                            s: vec![],
-                            t: None,
-                            g: None,
-                            sparse_tensor: None,
-                            tp: None,
-                            floats: vec![],
-                            ints: vec![],
-                            strings: vec![],
-                            tensors: vec![],
-                            graphs: vec![],
-                            sparse_tensors: vec![],
-                            type_protos: vec![],
-                        },
-                    ],
+                    attribute: vec![onnx::AttributeProto {
+                        name: "transB".to_string(),
+                        ref_attr_name: "".to_string(),
+                        doc_string: "".to_string(),
+                        r#type: 2,
+                        f: 0.0,
+                        i: 1,
+                        s: vec![],
+                        t: None,
+                        g: None,
+                        sparse_tensor: None,
+                        tp: None,
+                        floats: vec![],
+                        ints: vec![],
+                        strings: vec![],
+                        tensors: vec![],
+                        graphs: vec![],
+                        sparse_tensors: vec![],
+                        type_protos: vec![],
+                    }],
                     doc_string: "".to_string(),
                 },
                 onnx::NodeProto {
@@ -527,11 +538,31 @@ mod tests {
     fn test_ops_coverage() -> Result<(), ZyxError> {
         // Test a bunch of unary/binary ops via OnnxModel
         let cases: Vec<(&str, Tensor, Tensor)> = vec![
-            ("Abs", Tensor::from([-1.0f32, 2.0, -3.0]), Tensor::from([1.0, 2.0, 3.0])),
-            ("Neg", Tensor::from([1.0f32, -2.0]), Tensor::from([-1.0, 2.0])),
-            ("Sqrt", Tensor::from([1.0f32, 4.0, 9.0]), Tensor::from([1.0, 2.0, 3.0])),
-            ("Exp", Tensor::from([0.0f32, 1.0]), Tensor::from([1.0, std::f32::consts::E])),
-            ("Log", Tensor::from([1.0f32, std::f32::consts::E]), Tensor::from([0.0, 1.0])),
+            (
+                "Abs",
+                Tensor::from([-1.0f32, 2.0, -3.0]),
+                Tensor::from([1.0, 2.0, 3.0]),
+            ),
+            (
+                "Neg",
+                Tensor::from([1.0f32, -2.0]),
+                Tensor::from([-1.0, 2.0]),
+            ),
+            (
+                "Sqrt",
+                Tensor::from([1.0f32, 4.0, 9.0]),
+                Tensor::from([1.0, 2.0, 3.0]),
+            ),
+            (
+                "Exp",
+                Tensor::from([0.0f32, 1.0]),
+                Tensor::from([1.0, std::f32::consts::E]),
+            ),
+            (
+                "Log",
+                Tensor::from([1.0f32, std::f32::consts::E]),
+                Tensor::from([0.0, 1.0]),
+            ),
         ];
         for (op, input, expected) in cases {
             let model = make_model(
@@ -544,8 +575,16 @@ mod tests {
                     attribute: vec![],
                     doc_string: "".to_string(),
                 }],
-                vec![make_value_info("x", DataType::Float, &[input.resolve_shape()[0]])],
-                vec![make_value_info("y", DataType::Float, &[expected.resolve_shape()[0]])],
+                vec![make_value_info(
+                    "x",
+                    DataType::Float,
+                    &[input.resolve_shape()[0]],
+                )],
+                vec![make_value_info(
+                    "y",
+                    DataType::Float,
+                    &[expected.resolve_shape()[0]],
+                )],
                 vec![],
             );
             let mut inputs = HashMap::new();

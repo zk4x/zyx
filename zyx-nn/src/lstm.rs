@@ -56,12 +56,7 @@ impl LSTMCell {
     ///
     /// # Returns
     /// A `Result` wrapping the created `LSTMCell` or a `ZyxError` if initialization fails.
-    pub fn new(
-        input_size: i64,
-        hidden_size: i64,
-        bias: bool,
-        dtype: Option<DType>,
-    ) -> Result<Self, ZyxError> {
+    pub fn new(input_size: i64, hidden_size: i64, bias: bool, dtype: Option<DType>) -> Result<Self, ZyxError> {
         let dtype = dtype.unwrap_or(DType::F32);
 
         // In PyTorch, parameters are stacked as [i, f, g, o]
@@ -70,21 +65,12 @@ impl LSTMCell {
         let w_hh = Tensor::uniform([4 * hidden_size, hidden_size], -k..k)?.cast(dtype);
 
         let (b_ih, b_hh) = if bias {
-            (
-                Some(Tensor::zeros([4 * hidden_size], dtype)),
-                Some(Tensor::zeros([4 * hidden_size], dtype)),
-            )
+            (Some(Tensor::zeros([4 * hidden_size], dtype)), Some(Tensor::zeros([4 * hidden_size], dtype)))
         } else {
             (None, None)
         };
 
-        Ok(Self {
-            w_ih,
-            w_hh,
-            b_ih,
-            b_hh,
-            hidden_size,
-        })
+        Ok(Self { w_ih, w_hh, b_ih, b_hh, hidden_size })
     }
 
     /// Performs a forward pass through the LSTM cell.
@@ -103,12 +89,7 @@ impl LSTMCell {
     /// ```rust ignore
     /// let (h_next, c_next) = lstm.forward(&x, &h, &c).unwrap();
     /// ```
-    pub fn forward(
-        &self,
-        x: &Tensor,
-        h: &Tensor,
-        c: &Tensor,
-    ) -> Result<(Tensor, Tensor), ZyxError> {
+    pub fn forward(&self, x: &Tensor, h: &Tensor, c: &Tensor) -> Result<(Tensor, Tensor), ZyxError> {
         let hs = self.hidden_size;
 
         // Gates computation — lazy, will be fused

@@ -38,37 +38,20 @@ impl GroupNorm {
     /// let gn = GroupNorm::new(32, 64, true, DType::F32)?;
     /// let out = gn.forward(x)?;
     /// ```
-    pub fn new(
-        num_groups: i64,
-        num_channels: i64,
-        affine: bool,
-        dtype: DType,
-    ) -> Result<Self, ZyxError> {
+    pub fn new(num_groups: i64, num_channels: i64, affine: bool, dtype: DType) -> Result<Self, ZyxError> {
         if num_channels % num_groups != 0 {
             return Err(ZyxError::ShapeError(
-                format!(
-                    "num_channels ({}) must be divisible by num_groups ({})",
-                    num_channels, num_groups
-                )
-                .into(),
+                format!("num_channels ({}) must be divisible by num_groups ({})", num_channels, num_groups).into(),
             ));
         }
 
         let (weight, bias) = if affine {
-            (
-                Some(Tensor::ones([num_channels], dtype)),
-                Some(Tensor::zeros([num_channels], dtype)),
-            )
+            (Some(Tensor::ones([num_channels], dtype)), Some(Tensor::zeros([num_channels], dtype)))
         } else {
             (None, None)
         };
 
-        Ok(Self {
-            num_groups: num_groups.into(),
-            eps: 1e-5,
-            weight,
-            bias,
-        })
+        Ok(Self { num_groups: num_groups.into(), eps: 1e-5, weight, bias })
     }
 
     /// Applies group normalization to the input tensor.
@@ -102,13 +85,7 @@ impl GroupNorm {
         let shape = x.shape();
 
         if shape.len() < 2 {
-            return Err(ZyxError::ShapeError(
-                format!(
-                    "GroupNorm requires at least 2D input, got rank {}",
-                    shape.len()
-                )
-                .into(),
-            ));
+            return Err(ZyxError::ShapeError(format!("GroupNorm requires at least 2D input, got rank {}", shape.len()).into()));
         }
 
         let n = &shape[0];
@@ -119,11 +96,7 @@ impl GroupNorm {
         let ng_dim = self.num_groups.item::<i64>();
         if c_dim % ng_dim != 0 {
             return Err(ZyxError::ShapeError(
-                format!(
-                    "num_channels ({}) must be divisible by num_groups ({})",
-                    c_dim, ng_dim
-                )
-                .into(),
+                format!("num_channels ({}) must be divisible by num_groups ({})", c_dim, ng_dim).into(),
             ));
         }
 

@@ -36,28 +36,12 @@ fn linear_attention() -> Result<(), ZyxError> {
     let vh = 48i64;
     let vd = 128i64;
 
-    let goldens =
-        Tensor::load("/home/x/Dev/rust/zyx/examples/data/qwen3_8b_linear_attention.safetensors")?;
-    let pqkv = Linear {
-        weight: goldens["in_proj_qkv"].clone(),
-        bias: None,
-    };
-    let pz = Linear {
-        weight: goldens["in_proj_z"].clone(),
-        bias: None,
-    };
-    let pb = Linear {
-        weight: goldens["in_proj_b"].clone(),
-        bias: None,
-    };
-    let pa = Linear {
-        weight: goldens["in_proj_a"].clone(),
-        bias: None,
-    };
-    let po = Linear {
-        weight: goldens["out_proj"].clone(),
-        bias: None,
-    };
+    let goldens = Tensor::load("/home/x/Dev/rust/zyx/examples/data/qwen3_8b_linear_attention.safetensors")?;
+    let pqkv = Linear { weight: goldens["in_proj_qkv"].clone(), bias: None };
+    let pz = Linear { weight: goldens["in_proj_z"].clone(), bias: None };
+    let pb = Linear { weight: goldens["in_proj_b"].clone(), bias: None };
+    let pa = Linear { weight: goldens["in_proj_a"].clone(), bias: None };
+    let po = Linear { weight: goldens["out_proj"].clone(), bias: None };
     let conv_w = goldens["conv"].clone();
     let dt_bias = goldens["dt_bias"].clone();
     let a_log = goldens["a_log"].clone();
@@ -80,38 +64,23 @@ fn linear_attention() -> Result<(), ZyxError> {
 
     // Depthwise causal conv1d (kernel 4, left pad 3) + SiLU, truncated to S.
     let mixed = pqkv.forward(&input)?.transpose(1, 2)?;
-    let xp = Tensor::cat(
-        [
-            &Tensor::zeros([1i64, conv_dim, ck - 1i64], DType::F32),
-            &mixed,
-        ],
-        2,
-    )?;
+    let xp = Tensor::cat([&Tensor::zeros([1i64, conv_dim, ck - 1i64], DType::F32), &mixed], 2)?;
     let mut conv = Tensor::zeros([1i64, conv_dim, s], DType::F32);
     for k in 0..ck {
-        let wk = conv_w
-            .narrow(2, k, 1i64)?
-            .reshape([conv_dim, 1i64])?
-            .unsqueeze(0)?;
+        let wk = conv_w.narrow(2, k, 1i64)?.reshape([conv_dim, 1i64])?.unsqueeze(0)?;
         let slice = xp.narrow(2, k, s)?;
         conv = conv + slice * wk;
     }
     let mixed = silu(&conv).narrow(2, 0i64, s)?.transpose(1, 2)?;
 
     let q = mixed.narrow(2, 0i64, key_dim)?.reshape([1i64, s, kh, kd])?;
-    let k = mixed
-        .narrow(2, key_dim, key_dim)?
-        .reshape([1i64, s, kh, kd])?;
+    let k = mixed.narrow(2, key_dim, key_dim)?.reshape([1i64, s, kh, kd])?;
     fn to_v_heads(x: &Tensor, s: i64, kh: i64, vh: i64, kd: i64) -> Result<Tensor, ZyxError> {
-        x.unsqueeze(3)?
-            .expand([1i64, s, kh, vh / kh, kd])?
-            .reshape([1i64, s, vh, kd])
+        x.unsqueeze(3)?.expand([1i64, s, kh, vh / kh, kd])?.reshape([1i64, s, vh, kd])
     }
     let q = to_v_heads(&q, s, kh, vh, kd)?;
     let k = to_v_heads(&k, s, kh, vh, kd)?;
-    let v = mixed
-        .narrow(2, 2i64 * key_dim, val_dim)?
-        .reshape([1i64, s, vh, vd])?;
+    let v = mixed.narrow(2, 2i64 * key_dim, val_dim)?.reshape([1i64, s, vh, vd])?;
     let z = pz.forward(&input)?.reshape([1i64, s, vh, vd])?;
     let b = pb.forward(&input)?;
     let a = pa.forward(&input)?;
@@ -165,9 +134,7 @@ fn linear_attention() -> Result<(), ZyxError> {
     let qi = q5.narrow(2, 0i64, 1i64)?.reshape([1i64, vh, ch, kd])?;
     let ki = k5.narrow(2, 0i64, 1i64)?.reshape([1i64, vh, ch, kd])?;
     let vi = value.narrow(2, 0i64, 1i64)?.reshape([1i64, vh, ch, vd])?;
-    let kcd = k_cumdecay
-        .narrow(2, 0i64, 1i64)?
-        .reshape([1i64, vh, ch, vd])?;
+    let kcd = k_cumdecay.narrow(2, 0i64, 1i64)?.reshape([1i64, vh, ch, vd])?;
     let dec = decay.narrow(2, 0i64, 1i64)?.reshape([1i64, vh, ch, ch])?;
     let gc = g.clone();
     let g_last = g4.narrow(3, ch - 1i64, 1i64)?.reshape([1i64, vh, 1i64])?;
@@ -180,10 +147,7 @@ fn linear_attention() -> Result<(), ZyxError> {
     let v_new = &vi - &v_prime;
     let ge = gc.exp().unsqueeze(3)?;
     let core = (qi * ge).matmul(&_state)? + a2.matmul(&v_new)?;
-    _state = _state * g_last_expanded.exp()
-        + (ki * (g_last - gc).exp().unsqueeze(3)?)
-            .transpose(2, 3)?
-            .matmul(&v_new)?;
+    _state = _state * g_last_expanded.exp() + (ki * (g_last - gc).exp().unsqueeze(3)?).transpose(2, 3)?.matmul(&v_new)?;
 
     let core = core.narrow(2, 0i64, s)?.transpose(1, 2)?;
     let core_f = core.reshape([s * vh, vd])?;

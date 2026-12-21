@@ -158,7 +158,11 @@ fn main() -> Result<(), ZyxError> {
         args.max_context,
         args.hot_experts,
     )?;
-    println!("Model loaded (engram {}, hot experts {})", engram_path.display(), args.hot_experts);
+    println!(
+        "Model loaded (engram {}, hot experts {})",
+        engram_path.display(),
+        args.hot_experts
+    );
 
     let tokenizer = match &args.tokenizer_file {
         Some(tok_path) => {
@@ -191,12 +195,18 @@ fn main() -> Result<(), ZyxError> {
     let mut logits: Option<Tensor> = None;
     let start = std::time::Instant::now();
     for &token in &input_ids {
+        eprintln!("[qwen4 main] prompt token {token}: forward_token start");
         logits = Some(model.forward_token(token)?);
+        eprintln!("[qwen4 main] prompt token {token}: forward_token done");
     }
     let mut next = {
         let logits = logits.expect("non-empty prompt");
+        eprintln!("[qwen4 main] logits to_vec start");
         let v = logits.squeeze([0]).cast(DType::F32).to_vec::<f32>()?;
-        sampler.sample(&v)
+        eprintln!("[qwen4 main] logits to_vec done; sample start");
+        let n = sampler.sample(&v);
+        eprintln!("[qwen4 main] sample done: {n}");
+        n
     };
 
     let mut generated = 0usize;
@@ -217,9 +227,13 @@ fn main() -> Result<(), ZyxError> {
         if generated == args.sample_len {
             break;
         }
+        eprintln!("[qwen4 main] decode token {next}: forward_token start");
         let out = model.forward_token(next)?;
+        eprintln!("[qwen4 main] decode token {next}: forward_token done; to_vec start");
         let v = out.squeeze([0]).cast(DType::F32).to_vec::<f32>()?;
+        eprintln!("[qwen4 main] decode token {next}: to_vec done; sample start");
         next = sampler.sample(&v);
+        eprintln!("[qwen4 main] decode token {next}: sample done");
     }
     println!();
 

@@ -23,8 +23,14 @@ pub fn bench() -> Result<(), ZyxError> {
     ] {
         let label = format!(
             "{}:{}",
-            dims.iter().map(ToString::to_string).collect::<Vec<_>>().join("x"),
-            axes.iter().map(ToString::to_string).collect::<Vec<_>>().join(",")
+            dims.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("x"),
+            axes.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
         );
         if let Some(only) = &only {
             if only != &label {

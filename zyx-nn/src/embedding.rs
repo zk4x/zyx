@@ -33,14 +33,8 @@ impl Embedding {
             vocab_size_t.clone(),
             embed_size_t.clone(),
         ])?;
-        let arange = Tensor::arange(0, vocab_size, 1)?
-            .reshape([one.clone(), one, vocab_size_t.clone(), 1i64.into()])?;
-        Ok(Embedding {
-            vocab_size: vocab_size_t,
-            embed_size: embed_size_t,
-            weight,
-            arange,
-        })
+        let arange = Tensor::arange(0, vocab_size, 1)?.reshape([one.clone(), one, vocab_size_t.clone(), 1i64.into()])?;
+        Ok(Embedding { vocab_size: vocab_size_t, embed_size: embed_size_t, weight, arange })
     }
 
     /// Initialize embedding using only weight
@@ -56,8 +50,12 @@ impl Embedding {
             // token id (everything above 2048 rounds to a neighbouring value),
             // so a f16 arange makes `arange == ids` miss ~94% of the vocab.
             // `forward` casts it to the index dtype, which is exact.
-            arange: Tensor::arange(0, vocab_size.item::<i64>(), 1)?
-                .reshape([1i64.into(), 1i64.into(), vocab_size, 1i64.into()])?,
+            arange: Tensor::arange(0, vocab_size.item::<i64>(), 1)?.reshape([
+                1i64.into(),
+                1i64.into(),
+                vocab_size,
+                1i64.into(),
+            ])?,
             weight,
         })
     }
@@ -73,16 +71,11 @@ impl Embedding {
         let wdt = self.weight.dtype();
         if !xdt.is_int() {
             return Err(ZyxError::DTypeError(
-                format!("Embedding::forward input x must be an integer index dtype, got {xdt}")
-                    .into(),
+                format!("Embedding::forward input x must be an integer index dtype, got {xdt}").into(),
             ));
         }
         if x.numel().item::<i64>() == 0 {
-            let shape: Vec<Tensor> = x_sh
-                .iter()
-                .cloned()
-                .chain(std::iter::once(self.embed_size.clone()))
-                .collect();
+            let shape: Vec<Tensor> = x_sh.iter().cloned().chain(std::iter::once(self.embed_size.clone())).collect();
             return Ok(Tensor::zeros(shape, wdt));
         }
         let one: Tensor = 1i64.into();
@@ -91,21 +84,12 @@ impl Embedding {
         // x_rank. arange/weight are reshaped to rank big_rank with leading
         // ones first so expand works regardless of their stored rank.
         let x_rank = x_sh.len();
-        let big_shp: Vec<Tensor> = x_sh
-            .iter()
-            .cloned()
-            .chain([self.vocab_size.clone(), self.embed_size.clone()])
-            .collect();
+        let big_shp: Vec<Tensor> = x_sh.iter().cloned().chain([self.vocab_size.clone(), self.embed_size.clone()]).collect();
         let mut ar_shp: Vec<Tensor> = vec![one.clone(); x_rank];
         ar_shp.push(self.vocab_size.clone());
         ar_shp.push(one.clone());
-        let arange = self
-            .arange
-            .reshape(ar_shp)?
-            .cast(xdt)
-            .expand(big_shp.clone())?;
-        let reshape_shape: Vec<Tensor> =
-            x_sh.into_iter().chain([one.clone(), one.clone()]).collect();
+        let arange = self.arange.reshape(ar_shp)?.cast(xdt).expand(big_shp.clone())?;
+        let reshape_shape: Vec<Tensor> = x_sh.into_iter().chain([one.clone(), one.clone()]).collect();
         let idx = x.reshape(reshape_shape)?.expand(big_shp.clone())?;
         let mut w_shp: Vec<Tensor> = vec![one.clone(); x_rank];
         w_shp.push(self.vocab_size.clone());

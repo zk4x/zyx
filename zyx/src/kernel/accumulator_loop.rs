@@ -28,12 +28,7 @@ impl Kernel {
     /// Remove the redundant inner select from an accumulator loop when every
     /// post-loop read of the accumulator is masked by the same predicate.
     pub(crate) fn simplify_accumulator_masks(&mut self) {
-        let is_zero = |k: &Kernel, o: OpId| {
-            matches!(
-                k.resolve_const(o).and_then(Constant::as_dim),
-                Some(0)
-            )
-        };
+        let is_zero = |k: &Kernel, o: OpId| matches!(k.resolve_const(o).and_then(Constant::as_dim), Some(0));
         let before = |k: &Kernel, a: OpId, b: OpId| -> bool {
             let mut id = k.head;
             while !id.is_null() {
@@ -48,12 +43,7 @@ impl Kernel {
             false
         };
         let after = |k: &Kernel, a: OpId, b: OpId| -> bool { a != b && !before(k, a, b) };
-        let value_only = |k: &Kernel,
-                          select: OpId,
-                          acc: OpId,
-                          loop_id: OpId,
-                          end_loop: OpId|
-         -> bool {
+        let value_only = |k: &Kernel, select: OpId, acc: OpId, loop_id: OpId, end_loop: OpId| -> bool {
             let mut work = vec![select];
             let mut seen: Vec<OpId> = Vec::new();
             let mut steps = 0usize;
@@ -139,9 +129,8 @@ impl Kernel {
                     && is_zero(self, dst_idx)
                     && let Op::Binary { x, y, bop: BOp::Add } = *self.at(sum)
                 {
-                    let is_acc_load = |o: OpId| {
-                        matches!(self.at(o), Op::Load { src: s, src_idx } if *s == acc && is_zero(self, *src_idx))
-                    };
+                    let is_acc_load =
+                        |o: OpId| matches!(self.at(o), Op::Load { src: s, src_idx } if *s == acc && is_zero(self, *src_idx));
                     let (load_id, value_id) = if is_acc_load(x) {
                         (x, y)
                     } else if is_acc_load(y) {

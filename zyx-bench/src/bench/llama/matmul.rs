@@ -6,7 +6,7 @@
 
 use zyx::{DType, Tensor, ZyxError};
 
-use super::shapes::{HEAD_DIM, HEADS, HIDDEN, INTERMEDIATE, KV_HEADS, SEQ, VOCAB};
+use super::shapes::{HEADS, HEAD_DIM, HIDDEN, INTERMEDIATE, KV_HEADS, SEQ, VOCAB};
 use crate::bench::{bench_dev, run};
 
 /// `(name, k, n)` of every projection, in the order a block runs them.

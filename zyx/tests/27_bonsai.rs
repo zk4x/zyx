@@ -1165,11 +1165,7 @@ fn full_ffn_gate_up_projection_swiglu() -> Result<(), ZyxError> {
     let (up_packed, _) = pq2_weight(FFN, HIDDEN, 2);
     let gate_w = Tensor::from_vec(gate_packed.clone(), [FFN * HIDDEN / 128, 34])?.to(dev)?;
     let up_w = Tensor::from_vec(up_packed.clone(), [FFN * HIDDEN / 128, 34])?.to(dev)?;
-    let t_vals: Vec<f32> = seq_vals(HIDDEN, 24)
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| v + 0.1 * (i as f32 * 0.013).sin())
-        .collect();
+    let t_vals: Vec<f32> = seq_vals(HIDDEN, 24).iter().enumerate().map(|(i, &v)| v + 0.1 * (i as f32 * 0.013).sin()).collect();
     let mut rotated = t_vals.clone();
     let mut h = 1usize;
     while h < BLOCK as usize {
@@ -1960,10 +1956,7 @@ fn full_ffn_gate_up_projection_swiglu() -> Result<(), ZyxError> {
     let (_winner, nanos) = BeamSearch::new().run([k], &all, &[], |_| {}, |_| 0)?;
     let compiled = values.compile()?;
     let out = compiled
-        .forward(
-            &[&gate_w, &act, &d_tensor, &log2e_t, &one_t, &up_w, &signs_f_t],
-            vec![[Tensor::from(1), Tensor::from(FFN)]],
-        )?
+        .forward(&[&gate_w, &act, &d_tensor, &log2e_t, &one_t, &up_w, &signs_f_t], vec![[Tensor::from(1), Tensor::from(FFN)]])?
         .pop()
         .unwrap();
     let got: Vec<f32> = out.try_into()?;

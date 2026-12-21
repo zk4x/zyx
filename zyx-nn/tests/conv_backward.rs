@@ -39,10 +39,7 @@ fn conv_bn_backward_1() -> Result<(), ZyxError> {
     let logits = linear.forward(h)?;
     let loss = logits.cross_entropy(y, Reduction::Mean)?;
 
-    let _grads = tape.gradient(
-        &loss,
-        [&conv.weight, &linear.weight, linear.bias.as_ref().unwrap()],
-    );
+    let _grads = tape.gradient(&loss, [&conv.weight, &linear.weight, linear.bias.as_ref().unwrap()]);
     Ok(())
 }
 

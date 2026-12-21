@@ -25,9 +25,9 @@ mod perf;
 use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
-use zyx::ZyxError;
+use zyx::kernel::autotune::{set_measurement_recorder, Measurement};
 use zyx::kernel::Features;
-use zyx::kernel::autotune::{Measurement, set_measurement_recorder};
+use zyx::ZyxError;
 
 // ---- benchmark registry ----
 
@@ -41,32 +41,136 @@ struct Bench {
 
 /// Every benchmark, runnable individually as `<folder> <test>`.
 const BENCHES: &[Bench] = &[
-    Bench { folder: "llama", name: "prefill_gemm", run: bench::llama::matmul::prefill_gemm },
-    Bench { folder: "llama", name: "decode_gemm", run: bench::llama::matmul::decode_gemm },
-    Bench { folder: "llama", name: "rmsnorm", run: bench::llama::rmsnorm::bench },
-    Bench { folder: "llama", name: "rope", run: bench::llama::rope::bench },
-    Bench { folder: "llama", name: "softmax", run: bench::llama::softmax::bench },
-    Bench { folder: "llama", name: "swiglu", run: bench::llama::swiglu::bench },
-    Bench { folder: "llama", name: "embedding", run: bench::llama::embedding::bench },
-    Bench { folder: "llama", name: "kv_assign", run: bench::llama::kv_assign::bench },
-    Bench { folder: "llama", name: "attention", run: bench::llama::attention::bench },
-    Bench { folder: "llama", name: "e2e", run: bench::llama::e2e::e2e },
-    Bench { folder: "qwen", name: "prefill_gemm", run: bench::qwen::matmul::prefill_gemm },
-    Bench { folder: "qwen", name: "decode_gemm", run: bench::qwen::matmul::decode_gemm },
-    Bench { folder: "qwen", name: "linear_attention", run: bench::qwen::linear_attention::bench },
-    Bench { folder: "zyx", name: "large_matmul", run: bench::large_matmul::bench },
-    Bench { folder: "zyx", name: "matmul", run: bench::matmul::bench },
-    Bench { folder: "zyx", name: "reduce", run: bench::reduce::bench },
-    Bench { folder: "zyx", name: "softmax", run: bench::softmax::bench },
-    Bench { folder: "zyx", name: "embedding", run: bench::embedding::bench },
-    Bench { folder: "zyx", name: "gelu", run: bench::gelu::bench },
-    Bench { folder: "zyx", name: "activation", run: bench::activation::bench },
-    Bench { folder: "zyx", name: "ln_softmax", run: bench::ln_softmax::bench },
-    Bench { folder: "zyx", name: "reduce_axis", run: bench::reduce_axis::bench },
-    Bench { folder: "zyx", name: "silu_like", run: bench::silu_like::bench },
-    Bench { folder: "zyx", name: "layer_norm_like", run: bench::layer_norm_like::bench },
-    Bench { folder: "zyx", name: "reduce_multi_axis", run: bench::reduce_multi_axis::bench },
-    Bench { folder: "zyx", name: "mma_nt", run: bench::mma_nt::bench },
+    Bench {
+        folder: "llama",
+        name: "prefill_gemm",
+        run: bench::llama::matmul::prefill_gemm,
+    },
+    Bench {
+        folder: "llama",
+        name: "decode_gemm",
+        run: bench::llama::matmul::decode_gemm,
+    },
+    Bench {
+        folder: "llama",
+        name: "rmsnorm",
+        run: bench::llama::rmsnorm::bench,
+    },
+    Bench {
+        folder: "llama",
+        name: "rope",
+        run: bench::llama::rope::bench,
+    },
+    Bench {
+        folder: "llama",
+        name: "softmax",
+        run: bench::llama::softmax::bench,
+    },
+    Bench {
+        folder: "llama",
+        name: "swiglu",
+        run: bench::llama::swiglu::bench,
+    },
+    Bench {
+        folder: "llama",
+        name: "embedding",
+        run: bench::llama::embedding::bench,
+    },
+    Bench {
+        folder: "llama",
+        name: "kv_assign",
+        run: bench::llama::kv_assign::bench,
+    },
+    Bench {
+        folder: "llama",
+        name: "attention",
+        run: bench::llama::attention::bench,
+    },
+    Bench {
+        folder: "llama",
+        name: "e2e",
+        run: bench::llama::e2e::e2e,
+    },
+    Bench {
+        folder: "qwen",
+        name: "prefill_gemm",
+        run: bench::qwen::matmul::prefill_gemm,
+    },
+    Bench {
+        folder: "qwen",
+        name: "decode_gemm",
+        run: bench::qwen::matmul::decode_gemm,
+    },
+    Bench {
+        folder: "qwen",
+        name: "linear_attention",
+        run: bench::qwen::linear_attention::bench,
+    },
+    Bench {
+        folder: "zyx",
+        name: "large_matmul",
+        run: bench::large_matmul::bench,
+    },
+    Bench {
+        folder: "zyx",
+        name: "matmul",
+        run: bench::matmul::bench,
+    },
+    Bench {
+        folder: "zyx",
+        name: "reduce",
+        run: bench::reduce::bench,
+    },
+    Bench {
+        folder: "zyx",
+        name: "softmax",
+        run: bench::softmax::bench,
+    },
+    Bench {
+        folder: "zyx",
+        name: "embedding",
+        run: bench::embedding::bench,
+    },
+    Bench {
+        folder: "zyx",
+        name: "gelu",
+        run: bench::gelu::bench,
+    },
+    Bench {
+        folder: "zyx",
+        name: "activation",
+        run: bench::activation::bench,
+    },
+    Bench {
+        folder: "zyx",
+        name: "ln_softmax",
+        run: bench::ln_softmax::bench,
+    },
+    Bench {
+        folder: "zyx",
+        name: "reduce_axis",
+        run: bench::reduce_axis::bench,
+    },
+    Bench {
+        folder: "zyx",
+        name: "silu_like",
+        run: bench::silu_like::bench,
+    },
+    Bench {
+        folder: "zyx",
+        name: "layer_norm_like",
+        run: bench::layer_norm_like::bench,
+    },
+    Bench {
+        folder: "zyx",
+        name: "reduce_multi_axis",
+        run: bench::reduce_multi_axis::bench,
+    },
+    Bench {
+        folder: "zyx",
+        name: "mma_nt",
+        run: bench::mma_nt::bench,
+    },
 ];
 
 // ---- measurement database ----
@@ -222,7 +326,8 @@ fn reindex(db: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut failed = 0usize;
     let tx = conn.transaction()?;
     {
-        let mut stmt = tx.prepare("INSERT OR REPLACE INTO kernel_features (hash, features) VALUES (?1, ?2)")?;
+        let mut stmt =
+            tx.prepare("INSERT OR REPLACE INTO kernel_features (hash, features) VALUES (?1, ?2)")?;
         for (hash, ir) in kernels {
             let kernel = match Kernel::deserialize_bin(&ir) {
                 Ok(kernel) => kernel,
@@ -236,7 +341,10 @@ fn reindex(db: &Path) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     tx.commit()?;
-    println!("reindexed {} kernels ({failed} failed to decode)", total - failed);
+    println!(
+        "reindexed {} kernels ({failed} failed to decode)",
+        total - failed
+    );
     Ok(())
 }
 
@@ -277,7 +385,9 @@ fn main() -> Result<(), ZyxError> {
                     });
                 }
                 other => {
-                    eprintln!("zyx-bench: unknown perf flag `{other}` (expected --save, --tol <percent>)");
+                    eprintln!(
+                        "zyx-bench: unknown perf flag `{other}` (expected --save, --tol <percent>)"
+                    );
                     std::process::exit(2);
                 }
             }
@@ -291,9 +401,12 @@ fn main() -> Result<(), ZyxError> {
         if let Some(hash) = args.next() {
             use nanoserde::DeBin;
             use zyx::kernel::Kernel;
-            let conn = open_db(&db_path()).map_err(|e| ZyxError::kernel_error(e.to_string().into()))?;
+            let conn =
+                open_db(&db_path()).map_err(|e| ZyxError::kernel_error(e.to_string().into()))?;
             let ir: Vec<u8> = conn
-                .query_row("SELECT ir FROM kernels WHERE hash = ?1", [&hash], |row| row.get(0))
+                .query_row("SELECT ir FROM kernels WHERE hash = ?1", [&hash], |row| {
+                    row.get(0)
+                })
                 .map_err(|e| ZyxError::kernel_error(format!("no kernel {hash}: {e}").into()))?;
             let kernel = Kernel::deserialize_bin(&ir)
                 .map_err(|e| ZyxError::kernel_error(format!("kernel {hash}: {e:?}").into()))?;
@@ -307,7 +420,10 @@ fn main() -> Result<(), ZyxError> {
         eprintln!("zyx-bench: missing test name; one benchmark runs per invocation\n       zyx-bench {folder} <test>");
         std::process::exit(2);
     };
-    let Some(bench) = BENCHES.iter().find(|b| b.folder == folder && b.name == name) else {
+    let Some(bench) = BENCHES
+        .iter()
+        .find(|b| b.folder == folder && b.name == name)
+    else {
         eprintln!("zyx-bench: unknown benchmark `{folder} {name}`; `--list` prints every name");
         std::process::exit(2);
     };

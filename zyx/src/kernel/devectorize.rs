@@ -614,8 +614,7 @@ impl Kernel {
                     // value element per slot this round; its clone's value is
                     // that element.
                     let run = sliced.contains(&walk_id)
-                        || (plain_slice.contains(&walk_id)
-                            && matches!(op, Op::Store { src, .. } if !remaps.contains_key(src)));
+                        || (plain_slice.contains(&walk_id) && matches!(op, Op::Store { src, .. } if !remaps.contains_key(src)));
                     let mut ids = Vec::with_capacity(total as usize - 1);
                     let mut at_id = walk_id;
                     for flat in 1..total {

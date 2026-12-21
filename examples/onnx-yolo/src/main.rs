@@ -89,8 +89,10 @@ fn main() -> Result<(), ZyxError> {
             if ok { "ok" } else { "MISMATCH" }
         );
     }
-    println!("raw-head agreement: {} (worst |diff| {worst:.3e}, tol {TOLERANCE:e})",
-        if all_ok { "10/10" } else { "FAILED" });
+    println!(
+        "raw-head agreement: {} (worst |diff| {worst:.3e}, tol {TOLERANCE:e})",
+        if all_ok { "10/10" } else { "FAILED" }
+    );
 
     let timed = data["input_0"].clone().to(dev)?;
     for _ in 0..WARMUP {

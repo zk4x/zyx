@@ -24,7 +24,10 @@ use zyx::{DType, Dev, Tensor, ZyxError};
 /// The device the benchmarks run on: the first non-host device `Dev::all()`
 /// reports, so a CUDA box benches CUDA and a CPU-only box falls back to C.
 pub(crate) fn bench_dev() -> Dev {
-    Dev::all().into_iter().find(|d| !matches!(d, Dev::C | Dev::Host)).unwrap_or(Dev::C)
+    Dev::all()
+        .into_iter()
+        .find(|d| !matches!(d, Dev::C | Dev::Host))
+        .unwrap_or(Dev::C)
 }
 
 /// Execute `t` and drop the result: eager ops stay lazy until a value is read,

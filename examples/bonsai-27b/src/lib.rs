@@ -5,9 +5,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use zyx::{DType, Dev, FrozenTape, GGUFMetadata, QDType, Tape, Tensor, ZyxError, bf16};
+use zyx::{bf16, DType, Dev, FrozenTape, GGUFMetadata, QDType, Tape, Tensor, ZyxError};
 use zyx_nn::RMSNorm;
-
 
 /// Trunk geometry of the qwen35 checkpoint.
 #[derive(Debug, Clone)]
@@ -47,7 +46,9 @@ pub struct Config {
 impl Config {
     /// Reads the qwen35 hyperparameters out of a GGUF metadata map.
     pub fn from_metadata(metadata: &GGUFMetadata) -> Result<Self, ZyxError> {
-        let nextn = metadata.opt_int("qwen35.nextn_predict_layers")?.unwrap_or(0);
+        let nextn = metadata
+            .opt_int("qwen35.nextn_predict_layers")?
+            .unwrap_or(0);
         if nextn > 0 {
             return Err(ZyxError::parse_error(
                 format!("qwen35.nextn_predict_layers = {nextn}: this loader only implements the non-MTP trunk").into(),
@@ -115,8 +116,6 @@ impl Config {
 // lookup. This module implements exactly those two transforms with ordinary
 // tensor ops.
 
-
-
 /// Rotation/sign data for one checkpoint.
 pub struct Prism {
     /// Rotation block width (`prism.hadamard.block_size`).
@@ -138,22 +137,34 @@ impl Prism {
     /// loads with an empty `Prism` (no transforms, no inverse tables).
     pub fn from_metadata(metadata: &GGUFMetadata) -> Result<Self, ZyxError> {
         let folded: HashSet<String> = if metadata.contains_key("prism.hadamard.weight_names") {
-            metadata.strings("prism.hadamard.weight_names")?.into_iter().map(str::to_string).collect()
+            metadata
+                .strings("prism.hadamard.weight_names")?
+                .into_iter()
+                .map(str::to_string)
+                .collect()
         } else {
             HashSet::new()
         };
-        let inverse: HashSet<String> = if metadata.contains_key("prism.hadamard.inverse_weight_names") {
-            metadata.strings("prism.hadamard.inverse_weight_names")?.into_iter().map(str::to_string).collect()
-        } else {
-            HashSet::new()
-        };
+        let inverse: HashSet<String> =
+            if metadata.contains_key("prism.hadamard.inverse_weight_names") {
+                metadata
+                    .strings("prism.hadamard.inverse_weight_names")?
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect()
+            } else {
+                HashSet::new()
+            };
         let block_size = metadata.opt_int("prism.hadamard.block_size")?.unwrap_or(0);
-        let gdn_v_grouped = metadata.opt_bool("prism.hadamard.gdn_v_grouped")?.unwrap_or(false);
+        let gdn_v_grouped = metadata
+            .opt_bool("prism.hadamard.gdn_v_grouped")?
+            .unwrap_or(false);
 
         if block_size == 0 {
             if !folded.is_empty() || !inverse.is_empty() {
                 return Err(ZyxError::parse_error(
-                    "prism.hadamard.weight_names is set but prism.hadamard.block_size is missing".into(),
+                    "prism.hadamard.weight_names is set but prism.hadamard.block_size is missing"
+                        .into(),
                 ));
             }
             return Ok(Self {
@@ -167,7 +178,8 @@ impl Prism {
         }
         if block_size < 0 || (block_size & (block_size - 1)) != 0 {
             return Err(ZyxError::parse_error(
-                format!("prism.hadamard.block_size {block_size} is not a positive power of two").into(),
+                format!("prism.hadamard.block_size {block_size} is not a positive power of two")
+                    .into(),
             ));
         }
 
@@ -252,7 +264,9 @@ impl Prism {
     /// Shape or dtype errors from the rotation matmul.
     pub fn forward(&self, x: &Tensor, width: i64) -> Result<Tensor, ZyxError> {
         let signs = self.signs.get(&width).ok_or_else(|| {
-            ZyxError::parse_error(format!("prism.hadamard has no sign vector for width {width}").into())
+            ZyxError::parse_error(
+                format!("prism.hadamard has no sign vector for width {width}").into(),
+            )
         })?;
         let x = x * signs;
         self.rotate(&x, width)
@@ -264,7 +278,9 @@ impl Prism {
     /// Shape or dtype errors from the rotation matmul.
     pub fn inverse(&self, x: &Tensor, width: i64) -> Result<Tensor, ZyxError> {
         let signs = self.signs.get(&width).ok_or_else(|| {
-            ZyxError::parse_error(format!("prism.hadamard has no sign vector for width {width}").into())
+            ZyxError::parse_error(
+                format!("prism.hadamard has no sign vector for width {width}").into(),
+            )
         })?;
         let x = self.rotate(x, width)?;
         Ok(x * signs)
@@ -281,7 +297,11 @@ impl Prism {
     fn rotate(&self, x: &Tensor, width: i64) -> Result<Tensor, ZyxError> {
         if width % self.block_size != 0 {
             return Err(ZyxError::shape_error(
-                format!("prism.hadamard block {} does not divide width {width}", self.block_size).into(),
+                format!(
+                    "prism.hadamard block {} does not divide width {width}",
+                    self.block_size
+                )
+                .into(),
             ));
         }
         let block = self.block_size;
@@ -292,7 +312,12 @@ impl Prism {
         let mut h = 1i64;
         while h < block {
             let groups = block / (2 * h);
-            let view = t.reshape([rows.clone(), Tensor::from(groups), Tensor::from(2i64), Tensor::from(h)])?;
+            let view = t.reshape([
+                rows.clone(),
+                Tensor::from(groups),
+                Tensor::from(2i64),
+                Tensor::from(h),
+            ])?;
             let low = view.narrow(-2, 0i64, 1i64)?;
             let high = view.narrow(-2, 1i64, 1i64)?;
             let sum = &low + &high;
@@ -301,7 +326,9 @@ impl Prism {
             // kernel boundary ends the fusion there. Without it the ten stage
             // views inline into one `4^stages` tree (block 1024 never
             // compiles); with it the body per stage is O(block).
-            t = Tensor::cat([&sum, &diff], -2)?.reshape([rows.clone(), block_t.clone()])?.contiguous()?;
+            t = Tensor::cat([&sum, &diff], -2)?
+                .reshape([rows.clone(), block_t.clone()])?
+                .contiguous()?;
             h *= 2;
         }
         let scale = Tensor::from(1.0f32 / (block as f32).sqrt());
@@ -316,14 +343,17 @@ fn hadamard(block_size: i64) -> Tensor {
     let mut data = Vec::with_capacity(n * n);
     for row in 0..n {
         for col in 0..n {
-            let sign = if (row & col).count_ones() % 2 == 0 { 1.0 } else { -1.0 };
+            let sign = if (row & col).count_ones() % 2 == 0 {
+                1.0
+            } else {
+                -1.0
+            };
             data.push(sign * scale);
         }
     }
     Tensor::from_vec(data, [block_size, block_size]).expect("a block matrix has a valid shape")
 }
 // Quantized projection weights.
-
 
 /// One PQ2_0 projection on device: the raw `[num_blocks, 34]` U8 tensor plus
 /// the logical `[rows, cols]` shape resolved once at load.
@@ -366,7 +396,12 @@ impl QWeight {
                 .into(),
             ));
         }
-        Ok(Self { blocks, rows, cols, folded: false })
+        Ok(Self {
+            blocks,
+            rows,
+            cols,
+            folded: false,
+        })
     }
 
     /// Dequantizes to a dense `[rows, cols]` tensor of `dtype`.
@@ -391,9 +426,6 @@ impl QWeight {
 // Every dtype choice follows llama.cpp: activations, norms, conv, delta-net
 // state, logits and the rotation are F32; the full-attention K/V cache is
 // F16 (chosen by the CLI `--max-context` owner).
-
-
-
 
 /// Elements covered by one PQ2_0 super-block.
 const PQ2_BLOCK: i64 = 128;
@@ -482,7 +514,11 @@ impl Bonsai {
     /// # Errors
     /// Missing/mismatched metadata, unsupported tensor formats, or device
     /// allocation failures.
-    pub fn from_gguf(path: impl AsRef<Path>, max_context: i64, max_prefill: i64) -> Result<Self, ZyxError> {
+    pub fn from_gguf(
+        path: impl AsRef<Path>,
+        max_context: i64,
+        max_prefill: i64,
+    ) -> Result<Self, ZyxError> {
         let max_prefill = (max_prefill + CHUNK - 1) / CHUNK * CHUNK;
         if max_prefill <= 0 {
             return Err(ZyxError::shape_error("max_prefill must be positive".into()));
@@ -498,9 +534,9 @@ impl Bonsai {
         // is exact (bf16 to f32 is the top 16 bits) and happens before the copy
         // to the device, so no BF16 buffer ever reaches a kernel.
         let mut take = |name: &str| -> Result<Tensor, ZyxError> {
-            let t = host
-                .remove(name)
-                .ok_or_else(|| ZyxError::parse_error(format!("gguf is missing tensor `{name}`").into()))?;
+            let t = host.remove(name).ok_or_else(|| {
+                ZyxError::parse_error(format!("gguf is missing tensor `{name}`").into())
+            })?;
             if t.dtype() == DType::BF16 {
                 let vals: Vec<f32> = t.to_vec::<bf16>()?.into_iter().map(bf16::to_f32).collect();
                 let shape = t.resolve_shape();
@@ -515,13 +551,32 @@ impl Bonsai {
         output.folded = prism.is_folded("output.weight");
         let output_norm = take("output_norm.weight")?;
 
-        let mut blocks = Vec::with_capacity(usize::try_from(cfg.n_blocks).expect("block count fits usize"));
+        let mut blocks =
+            Vec::with_capacity(usize::try_from(cfg.n_blocks).expect("block count fits usize"));
         for i in 0..cfg.n_blocks {
             let pre = format!("blk.{i}.");
             let ffn = Ffn {
-                gate: quant(&mut take, &prism, &(pre.clone() + "ffn_gate.weight"), cfg.ffn, cfg.hidden)?,
-                up: quant(&mut take, &prism, &(pre.clone() + "ffn_up.weight"), cfg.ffn, cfg.hidden)?,
-                down: quant(&mut take, &prism, &(pre.clone() + "ffn_down.weight"), cfg.hidden, cfg.ffn)?,
+                gate: quant(
+                    &mut take,
+                    &prism,
+                    &(pre.clone() + "ffn_gate.weight"),
+                    cfg.ffn,
+                    cfg.hidden,
+                )?,
+                up: quant(
+                    &mut take,
+                    &prism,
+                    &(pre.clone() + "ffn_up.weight"),
+                    cfg.ffn,
+                    cfg.hidden,
+                )?,
+                down: quant(
+                    &mut take,
+                    &prism,
+                    &(pre.clone() + "ffn_down.weight"),
+                    cfg.hidden,
+                    cfg.ffn,
+                )?,
                 norm: take(&(pre.clone() + "post_attention_norm.weight"))?,
             };
             let norm = take(&(pre.clone() + "attn_norm.weight"))?;
@@ -530,21 +585,59 @@ impl Bonsai {
                 let kv_dim = cfg.n_kv * cfg.head_dim;
                 blocks.push(Block::Full(FullBlock {
                     norm,
-                    q: quant(&mut take, &prism, &(pre.clone() + "attn_q.weight"), q_dim, cfg.hidden)?,
-                    k: quant(&mut take, &prism, &(pre.clone() + "attn_k.weight"), kv_dim, cfg.hidden)?,
-                    v: quant(&mut take, &prism, &(pre.clone() + "attn_v.weight"), kv_dim, cfg.hidden)?,
-                    o: quant(&mut take, &prism, &(pre.clone() + "attn_output.weight"), cfg.hidden, cfg.n_head * cfg.head_dim)?,
+                    q: quant(
+                        &mut take,
+                        &prism,
+                        &(pre.clone() + "attn_q.weight"),
+                        q_dim,
+                        cfg.hidden,
+                    )?,
+                    k: quant(
+                        &mut take,
+                        &prism,
+                        &(pre.clone() + "attn_k.weight"),
+                        kv_dim,
+                        cfg.hidden,
+                    )?,
+                    v: quant(
+                        &mut take,
+                        &prism,
+                        &(pre.clone() + "attn_v.weight"),
+                        kv_dim,
+                        cfg.hidden,
+                    )?,
+                    o: quant(
+                        &mut take,
+                        &prism,
+                        &(pre.clone() + "attn_output.weight"),
+                        cfg.hidden,
+                        cfg.n_head * cfg.head_dim,
+                    )?,
                     q_norm: take(&(pre.clone() + "attn_q_norm.weight"))?,
                     k_norm: take(&(pre.clone() + "attn_k_norm.weight"))?,
                     ffn,
-                    cache_k: Tensor::zeros([max_context, cfg.n_kv, cfg.head_dim], DType::F16).contiguous()?,
-                    cache_v: Tensor::zeros([max_context, cfg.n_kv, cfg.head_dim], DType::F16).contiguous()?,
+                    cache_k: Tensor::zeros([max_context, cfg.n_kv, cfg.head_dim], DType::F16)
+                        .contiguous()?,
+                    cache_v: Tensor::zeros([max_context, cfg.n_kv, cfg.head_dim], DType::F16)
+                        .contiguous()?,
                 }));
             } else {
                 blocks.push(Block::Linear(LinearBlock {
                     norm,
-                    qkv: quant(&mut take, &prism, &(pre.clone() + "attn_qkv.weight"), cfg.conv_dim(), cfg.hidden)?,
-                    gate: quant(&mut take, &prism, &(pre.clone() + "attn_gate.weight"), cfg.ssm_value_dim(), cfg.hidden)?,
+                    qkv: quant(
+                        &mut take,
+                        &prism,
+                        &(pre.clone() + "attn_qkv.weight"),
+                        cfg.conv_dim(),
+                        cfg.hidden,
+                    )?,
+                    gate: quant(
+                        &mut take,
+                        &prism,
+                        &(pre.clone() + "attn_gate.weight"),
+                        cfg.ssm_value_dim(),
+                        cfg.hidden,
+                    )?,
                     beta: take(&(pre.clone() + "ssm_beta.weight"))?.cast(DType::F32),
                     alpha: take(&(pre.clone() + "ssm_alpha.weight"))?.cast(DType::F32),
                     conv_w: take(&(pre.clone() + "ssm_conv1d.weight"))?,
@@ -559,8 +652,13 @@ impl Bonsai {
                         cfg.ssm_value_dim(),
                     )?,
                     ffn,
-                    conv_state: Tensor::zeros([cfg.conv_kernel - 1, cfg.conv_dim()], DType::F32).contiguous()?,
-                    state: Tensor::zeros([cfg.ssm_v_heads, cfg.ssm_state, cfg.ssm_state], DType::F32).contiguous()?,
+                    conv_state: Tensor::zeros([cfg.conv_kernel - 1, cfg.conv_dim()], DType::F32)
+                        .contiguous()?,
+                    state: Tensor::zeros(
+                        [cfg.ssm_v_heads, cfg.ssm_state, cfg.ssm_state],
+                        DType::F32,
+                    )
+                    .contiguous()?,
                 }));
             }
         }
@@ -593,22 +691,40 @@ impl Bonsai {
         let real = input_ids.numel().item::<i64>();
         if start_pos + real > self.max_context {
             return Err(ZyxError::shape_error(
-                format!("step needs positions {}..{}, above max_context {}", start_pos, start_pos + real - 1, self.max_context).into(),
+                format!(
+                    "step needs positions {}..{}, above max_context {}",
+                    start_pos,
+                    start_pos + real - 1,
+                    self.max_context
+                )
+                .into(),
             ));
         }
         let (padded, ids_host, valid_host) = if real == 1 {
-            let id = input_ids.cast(DType::I64).reshape([1i64])?.to_vec::<i64>()?[0];
+            let id = input_ids
+                .cast(DType::I64)
+                .reshape([1i64])?
+                .to_vec::<i64>()?[0];
             (1, vec![id], vec![1.0f32])
         } else {
             if real > self.max_prefill {
                 return Err(ZyxError::shape_error(
-                    format!("prompt chunk has {real} tokens, above max_prefill {}", self.max_prefill).into(),
+                    format!(
+                        "prompt chunk has {real} tokens, above max_prefill {}",
+                        self.max_prefill
+                    )
+                    .into(),
                 ));
             }
-            let ids = input_ids.cast(DType::I64).reshape([real])?.to_vec::<i64>()?;
-            let mut padded_ids = vec![0i64; usize::try_from(self.max_prefill).expect("max_prefill fits usize")];
+            let ids = input_ids
+                .cast(DType::I64)
+                .reshape([real])?
+                .to_vec::<i64>()?;
+            let mut padded_ids =
+                vec![0i64; usize::try_from(self.max_prefill).expect("max_prefill fits usize")];
             padded_ids[..usize::try_from(real).expect("real fits usize")].copy_from_slice(&ids);
-            let mut valid = vec![0.0f32; usize::try_from(self.max_prefill).expect("max_prefill fits usize")];
+            let mut valid =
+                vec![0.0f32; usize::try_from(self.max_prefill).expect("max_prefill fits usize")];
             valid[..usize::try_from(real).expect("real fits usize")].fill(1.0);
             (self.max_prefill, padded_ids, valid)
         };
@@ -656,9 +772,13 @@ impl Bonsai {
         let blocks_per_row = cfg.hidden / PQ2_BLOCK;
         let row = ids.reshape([padded, 1i64])? * blocks_per_row;
         let col = Tensor::arange(0i64, blocks_per_row, 1i64)?.reshape([1i64, blocks_per_row])?;
-        let index = (row + col).reshape([padded * blocks_per_row])?.cast(DType::I32);
+        let index = (row + col)
+            .reshape([padded * blocks_per_row])?
+            .cast(DType::I32);
         let picked = emb.blocks.index_select(0, index)?;
-        let mut x = picked.dequantize(QDType::PQ2_0, DType::F32)?.reshape([padded, cfg.hidden])?;
+        let mut x = picked
+            .dequantize(QDType::PQ2_0, DType::F32)?
+            .reshape([padded, cfg.hidden])?;
         if prism.is_inverse("token_embd.weight") {
             x = prism.inverse(&x, cfg.hidden)?;
         }
@@ -713,7 +833,12 @@ impl Bonsai {
                 Block::Full(b) => {
                     params.extend([&b.norm, &b.q_norm, &b.k_norm, &b.cache_k, &b.cache_v]);
                     params.extend([&b.q.blocks, &b.k.blocks, &b.v.blocks, &b.o.blocks]);
-                    params.extend([&b.ffn.norm, &b.ffn.gate.blocks, &b.ffn.up.blocks, &b.ffn.down.blocks]);
+                    params.extend([
+                        &b.ffn.norm,
+                        &b.ffn.gate.blocks,
+                        &b.ffn.up.blocks,
+                        &b.ffn.down.blocks,
+                    ]);
                 }
                 Block::Linear(b) => {
                     params.extend([
@@ -728,7 +853,12 @@ impl Bonsai {
                         &b.state,
                     ]);
                     params.extend([&b.qkv.blocks, &b.gate.blocks, &b.ssm_out.blocks]);
-                    params.extend([&b.ffn.norm, &b.ffn.gate.blocks, &b.ffn.up.blocks, &b.ffn.down.blocks]);
+                    params.extend([
+                        &b.ffn.norm,
+                        &b.ffn.gate.blocks,
+                        &b.ffn.up.blocks,
+                        &b.ffn.down.blocks,
+                    ]);
                 }
             }
         }
@@ -745,7 +875,8 @@ impl Rope {
         let mut sin = vec![0.0f32; (max_context * half) as usize];
         for pos in 0..max_context {
             for pair in 0..half {
-                let angle = pos as f64 * cfg.rope_theta.powf(-2.0 * pair as f64 / cfg.rot_dim as f64);
+                let angle =
+                    pos as f64 * cfg.rope_theta.powf(-2.0 * pair as f64 / cfg.rot_dim as f64);
                 let (s, c) = angle.sin_cos();
                 cos[(pos * half + pair) as usize] = c as f32;
                 sin[(pos * half + pair) as usize] = s as f32;
@@ -767,14 +898,23 @@ impl Rope {
 
     /// Partial RoPE on `[seq, heads, head_dim]`. llama.cpp pairs dimension
     /// `j` with `j + rot_dim/2`; the untouched tail is concatenated back.
-    fn apply(&self, x: &Tensor, pos: &Tensor, seq: i64, rot_dim: i64, head_dim: i64) -> Result<Tensor, ZyxError> {
+    fn apply(
+        &self,
+        x: &Tensor,
+        pos: &Tensor,
+        seq: i64,
+        rot_dim: i64,
+        head_dim: i64,
+    ) -> Result<Tensor, ZyxError> {
         let cos = self.cos.narrow(0, pos.clone(), seq)?;
         let sin = self.sin.narrow(0, pos.clone(), seq)?;
         let x = x.transpose(0, 1)?.unsqueeze(0)?;
         let rotated = x.narrow(3, 0i64, rot_dim)?;
         let rest = x.narrow(3, rot_dim, head_dim - rot_dim)?;
         let rotated = rotated.rope(&cos, &sin)?;
-        Tensor::cat([&rotated, &rest], 3)?.squeeze([0]).transpose(0, 1)
+        Tensor::cat([&rotated, &rest], 3)?
+            .squeeze([0])
+            .transpose(0, 1)
     }
 }
 
@@ -826,21 +966,42 @@ impl FullBlock {
             .narrow(0, pos.clone(), real.clone())?
             .assign(&v.narrow(0, 0i64, real)?.cast(DType::F16))?;
 
-        let kk = self.cache_k.narrow(0, 0i64, cache_len.clone())?.transpose(0, 1)?;
-        let vv = self.cache_v.narrow(0, 0i64, cache_len.clone())?.transpose(0, 1)?;
+        let kk = self
+            .cache_k
+            .narrow(0, 0i64, cache_len.clone())?
+            .transpose(0, 1)?;
+        let vv = self
+            .cache_v
+            .narrow(0, 0i64, cache_len.clone())?
+            .transpose(0, 1)?;
         let rep = cfg.n_head / cfg.n_kv;
-        let kk = kk
-            .unsqueeze(1)?
-            .expand([-1i64, rep, -1, -1])?
-            .reshape([Tensor::from(cfg.n_head), cache_len.clone(), Tensor::from(cfg.head_dim)])?;
-        let vv = vv
-            .unsqueeze(1)?
-            .expand([-1i64, rep, -1, -1])?
-            .reshape([Tensor::from(cfg.n_head), cache_len.clone(), Tensor::from(cfg.head_dim)])?;
+        let kk = kk.unsqueeze(1)?.expand([-1i64, rep, -1, -1])?.reshape([
+            Tensor::from(cfg.n_head),
+            cache_len.clone(),
+            Tensor::from(cfg.head_dim),
+        ])?;
+        let vv = vv.unsqueeze(1)?.expand([-1i64, rep, -1, -1])?.reshape([
+            Tensor::from(cfg.n_head),
+            cache_len.clone(),
+            Tensor::from(cfg.head_dim),
+        ])?;
 
         let q = q.transpose(0, 1)?;
-        let mask_opt = if seq == 1 { None } else { Some(&mask.unsqueeze(0)?) };
-        let out = q.attention(&kk.transpose(1, 2)?, &vv, mask_opt, 0.0, DType::F16, DType::F16, DType::F32)?
+        let mask_opt = if seq == 1 {
+            None
+        } else {
+            Some(&mask.unsqueeze(0)?)
+        };
+        let out = q
+            .attention(
+                &kk,
+                &vv,
+                mask_opt,
+                0.0,
+                DType::F16,
+                DType::F16,
+                DType::F32,
+            )?
             .transpose(0, 1)?
             .reshape([seq, cfg.n_head * cfg.head_dim])?;
         let gate = gate.reshape([seq, cfg.n_head * cfg.head_dim])?;
@@ -889,7 +1050,9 @@ impl LinearBlock {
         }
         let mixed = mixed.swish();
         // Keep the last three *real* rows; the padded tail is not history.
-        let conv_state = cat.narrow(0, real.clone(), cfg.conv_kernel - 1)?.contiguous()?;
+        let conv_state = cat
+            .narrow(0, real.clone(), cfg.conv_kernel - 1)?
+            .contiguous()?;
         self.conv_state.clone().assign(&conv_state)?;
 
         let (q, k, v) = split_qkv(cfg, &mixed, seq)?;
@@ -904,7 +1067,8 @@ impl LinearBlock {
         let k = repeat_tiled(&k, rep)?;
 
         let b = beta.sigmoid() * valid.unsqueeze(1)?;
-        let g = ((&alpha + &self.ssm_dt).softplus(1.0f32, 20.0f32) * &self.ssm_a) * valid.unsqueeze(1)?;
+        let g = ((&alpha + &self.ssm_dt).softplus(1.0f32, 20.0f32) * &self.ssm_a)
+            * valid.unsqueeze(1)?;
         let (core, new_state) = if seq == 1 {
             delta_step(cfg, &q, &k, &v, &g, &b, &state)?
         } else {
@@ -969,7 +1133,11 @@ fn quantize_q8_1(x: &Tensor, k: i64) -> Result<(Tensor, Tensor), ZyxError> {
 /// the tensor core runs (`m16n8k16` int8 with the group scale on the f32
 /// accumulator).
 fn linear(prism: &Prism, x: &Tensor, w: &QWeight) -> Result<Tensor, ZyxError> {
-    let x = if w.folded { prism.forward(x, w.cols)? } else { x.clone() };
+    let x = if w.folded {
+        prism.forward(x, w.cols)?
+    } else {
+        x.clone()
+    };
     let (code, d) = quantize_q8_1(&x, w.cols)?;
     let x = (code * d).reshape([-1i64, w.cols])?;
     x.dot_dtype_output(w.dequantize(DType::F32)?.t(), DType::F32, DType::F32)
@@ -999,11 +1167,17 @@ fn ffn_forward(prism: &Prism, ffn: &Ffn, x: &Tensor, eps: f64) -> Result<Tensor,
 /// Splits the mixed conv output into q/k/v head tensors.
 fn split_qkv(cfg: &Config, mixed: &Tensor, seq: i64) -> Result<(Tensor, Tensor, Tensor), ZyxError> {
     let kd = cfg.ssm_key_dim();
-    let q = mixed.narrow(1, 0i64, kd)?.reshape([seq, cfg.ssm_k_heads, cfg.ssm_state])?;
-    let k = mixed.narrow(1, kd, kd)?.reshape([seq, cfg.ssm_k_heads, cfg.ssm_state])?;
-    let v = mixed
-        .narrow(1, 2 * kd, cfg.ssm_value_dim())?
-        .reshape([seq, cfg.ssm_v_heads, cfg.ssm_v_head_dim])?;
+    let q = mixed
+        .narrow(1, 0i64, kd)?
+        .reshape([seq, cfg.ssm_k_heads, cfg.ssm_state])?;
+    let k = mixed
+        .narrow(1, kd, kd)?
+        .reshape([seq, cfg.ssm_k_heads, cfg.ssm_state])?;
+    let v = mixed.narrow(1, 2 * kd, cfg.ssm_value_dim())?.reshape([
+        seq,
+        cfg.ssm_v_heads,
+        cfg.ssm_v_head_dim,
+    ])?;
     Ok((q, k, v))
 }
 
@@ -1165,7 +1339,12 @@ fn quant(
 /// The device weights live on. `ZYX_BONSAI_DEVICE` overrides the pick.
 fn compute_device() -> Dev {
     if let Ok(s) = std::env::var("ZYX_BONSAI_DEVICE") {
-        return s.parse().unwrap_or_else(|e| panic!("ZYX_BONSAI_DEVICE: {e}"));
+        return s
+            .parse()
+            .unwrap_or_else(|e| panic!("ZYX_BONSAI_DEVICE: {e}"));
     }
-    Dev::all().into_iter().find(|d| !matches!(d, Dev::C)).unwrap_or(Dev::C)
+    Dev::all()
+        .into_iter()
+        .find(|d| !matches!(d, Dev::C))
+        .unwrap_or(Dev::C)
 }

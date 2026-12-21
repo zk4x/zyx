@@ -49,6 +49,10 @@ fn first_five_tokens() -> Result<(), ZyxError> {
         row = logits.squeeze([0]).cast(DType::F32).to_vec::<f32>()?;
         pos += 1;
     }
-    assert_eq!(generated, vec![11, 353, 2688, 264, 5286], "first five tokens vs llama.cpp");
+    assert_eq!(
+        generated,
+        vec![11, 353, 2688, 264, 5286],
+        "first five tokens vs llama.cpp"
+    );
     Ok(())
 }

@@ -288,84 +288,79 @@ impl Kernel {
             }
             false
         };
-        let propagate_assumed =
-            |k: &mut Self, root: OpId, cond: OpId, assumed_true: bool, anchor: OpId| -> Option<OpId> {
-                let mut stack = vec![(root, false)];
-                let mut memo: Map<OpId, OpId> = Map::default();
-                let mut steps = 0usize;
-                while let Some((o, visited)) = stack.pop() {
-                    steps += 1;
-                    if steps > 512 {
-                        return None;
-                    }
-                    if memo.contains_key(&o) {
+        let propagate_assumed = |k: &mut Self, root: OpId, cond: OpId, assumed_true: bool, anchor: OpId| -> Option<OpId> {
+            let mut stack = vec![(root, false)];
+            let mut memo: Map<OpId, OpId> = Map::default();
+            let mut steps = 0usize;
+            while let Some((o, visited)) = stack.pop() {
+                steps += 1;
+                if steps > 512 {
+                    return None;
+                }
+                if memo.contains_key(&o) {
+                    continue;
+                }
+                if !visited {
+                    let rebuildable = matches!(
+                        *k.at(o),
+                        Op::Unary { .. } | Op::Cast { .. } | Op::Bitcast { .. } | Op::Binary { .. } | Op::Select { .. }
+                    );
+                    if !rebuildable {
+                        memo.insert(o, o);
                         continue;
                     }
-                    if !visited {
-                        let rebuildable = matches!(
-                            *k.at(o),
-                            Op::Unary { .. }
-                                | Op::Cast { .. }
-                                | Op::Bitcast { .. }
-                                | Op::Binary { .. }
-                                | Op::Select { .. }
-                        );
-                        if !rebuildable {
-                            memo.insert(o, o);
-                            continue;
+                    stack.push((o, true));
+                    let params: Vec<OpId> = k.at(o).parameters().collect();
+                    for p in params.into_iter().rev() {
+                        if !memo.contains_key(&p) {
+                            stack.push((p, false));
                         }
-                        stack.push((o, true));
-                        let params: Vec<OpId> = k.at(o).parameters().collect();
-                        for p in params.into_iter().rev() {
-                            if !memo.contains_key(&p) {
-                                stack.push((p, false));
-                            }
-                        }
-                        continue;
                     }
-                    if let Op::Select { cond: c2, if_true: t2, if_false: f2 } = k.at(o).clone() {
-                        let arm = if assumed_true {
-                            if implies(k, cond, c2) {
-                                Some(t2)
-                            } else if let Op::Unary { x, uop: UOp::Not } = *k.at(c2)
-                                && implies(k, cond, x)
-                            {
-                                Some(f2)
-                            } else {
-                                None
-                            }
-                        } else if implies(k, c2, cond) {
-                            Some(f2)
-                        } else if let Op::Unary { x, uop: UOp::Not } = *k.at(c2)
-                            && implies(k, x, cond)
-                        {
+                    continue;
+                }
+                if let Op::Select { cond: c2, if_true: t2, if_false: f2 } = k.at(o).clone() {
+                    let arm = if assumed_true {
+                        if implies(k, cond, c2) {
                             Some(t2)
+                        } else if let Op::Unary { x, uop: UOp::Not } = *k.at(c2)
+                            && implies(k, cond, x)
+                        {
+                            Some(f2)
                         } else {
                             None
-                        };
-                        if let Some(arm) = arm {
-                            let repl = memo.get(&arm).copied().unwrap_or(arm);
-                            memo.insert(o, repl);
-                            continue;
                         }
-                    }
-                    let old = k.at(o).clone();
-                    let mut new_op = old.clone();
-                    for p in new_op.parameters_mut() {
-                        if let Some(&new) = memo.get(p) {
-                            *p = new;
-                        }
-                    }
-                    if new_op == old {
-                        memo.insert(o, o);
+                    } else if implies(k, c2, cond) {
+                        Some(f2)
+                    } else if let Op::Unary { x, uop: UOp::Not } = *k.at(c2)
+                        && implies(k, x, cond)
+                    {
+                        Some(t2)
                     } else {
-                        let nid = k.insert_before(anchor, new_op);
-                        memo.insert(o, nid);
+                        None
+                    };
+                    if let Some(arm) = arm {
+                        let repl = memo.get(&arm).copied().unwrap_or(arm);
+                        memo.insert(o, repl);
+                        continue;
                     }
                 }
-                let new_root = memo.get(&root).copied().unwrap_or(root);
-                (new_root != root).then_some(new_root)
-            };
+                let old = k.at(o).clone();
+                let mut new_op = old.clone();
+                for p in new_op.parameters_mut() {
+                    if let Some(&new) = memo.get(p) {
+                        *p = new;
+                    }
+                }
+                if new_op == old {
+                    memo.insert(o, o);
+                } else {
+                    let nid = k.insert_before(anchor, new_op);
+                    memo.insert(o, nid);
+                }
+            }
+            let new_root = memo.get(&root).copied().unwrap_or(root);
+            (new_root != root).then_some(new_root)
+        };
         let mut next = self.head;
         while !next.is_null() {
             let op_id = next;
@@ -404,11 +399,7 @@ impl Kernel {
                         let &(lb, ub) = bounds.get(&arm)?;
                         fold_cmp(bop, lb, ub, c, !select_left)
                     };
-                    let period_terms = |k: &Self,
-                                        bounds: &Map<OpId, (Dim, Dim)>,
-                                        x: OpId,
-                                        c: Dim|
-                     -> Option<Vec<(OpId, i128)>> {
+                    let period_terms = |k: &Self, bounds: &Map<OpId, (Dim, Dim)>, x: OpId, c: Dim| -> Option<Vec<(OpId, i128)>> {
                         if c <= 1 {
                             return None;
                         }
@@ -661,10 +652,8 @@ impl Kernel {
                             let new_mask = m >> k;
                             let shifted = self.insert_before(op_id, Op::Binary { x: inner, y, bop: BOp::BitShiftRight });
                             let dtype = self.dtype(mask_op);
-                            let nm = self.insert_before(
-                                op_id,
-                                Op::Const(Constant::from_le_bytes(&new_mask.to_le_bytes(), dtype)),
-                            );
+                            let nm =
+                                self.insert_before(op_id, Op::Const(Constant::from_le_bytes(&new_mask.to_le_bytes(), dtype)));
                             self.ops[op_id].op = Op::Binary { x: shifted, y: nm, bop: BOp::BitAnd };
                             rewrites += 1;
                             continue;
@@ -1224,9 +1213,7 @@ impl Kernel {
                     // integer, so the whole select is `round_neven(x)` (PTX
                     // `cvt.rni`).
                     let round_arg = {
-                        let const_is = |k: &Self, o: OpId, v: f64| {
-                            k.resolve_const(o).and_then(|c| c.as_float()) == Some(v)
-                        };
+                        let const_is = |k: &Self, o: OpId, v: f64| k.resolve_const(o).and_then(|c| c.as_float()) == Some(v);
                         let neg_of = |k: &Self, o: OpId| -> Option<OpId> {
                             match *k.at(o) {
                                 Op::Unary { x, uop: UOp::Neg } => Some(x),
@@ -1265,14 +1252,16 @@ impl Kernel {
                                 _ => return None,
                             };
                             let dtype = self.dtype(x);
-                            if !matches!(dtype, DType::F32 | DType::F64) || self.dtype(if_true) != dtype || self.dtype(if_false) != dtype {
+                            if !matches!(dtype, DType::F32 | DType::F64)
+                                || self.dtype(if_true) != dtype
+                                || self.dtype(if_false) != dtype
+                            {
                                 return None;
                             }
                             let add = floor_of(self, if_false)?;
                             match *self.at(add) {
                                 Op::Binary { x: a, y: b, bop: BOp::Add }
-                                    if (a == x && const_is(self, b, 0.5))
-                                        || (b == x && const_is(self, a, 0.5)) => {}
+                                    if (a == x && const_is(self, b, 0.5)) || (b == x && const_is(self, a, 0.5)) => {}
                                 _ => return None,
                             }
                             let Op::Binary { x: ca, y: cb, bop: BOp::Eq } = *self.at(cond) else {
@@ -1405,9 +1394,7 @@ impl Kernel {
                         rewrites += 1;
                     } else if let Some(new_true) = match *self.at(if_true) {
                         Op::Unary { x: inner, uop } => match *self.at(inner) {
-                            Op::Select { cond: c2, if_true: t2, .. } if implies(self, cond, c2) => {
-                                Some(Op::Unary { x: t2, uop })
-                            }
+                            Op::Select { cond: c2, if_true: t2, .. } if implies(self, cond, c2) => Some(Op::Unary { x: t2, uop }),
                             _ => None,
                         },
                         Op::Cast { x: inner, dtype } => match *self.at(inner) {
@@ -2494,10 +2481,8 @@ impl Kernel {
                                             op_id,
                                             Op::Const(Constant::from_le_bytes(&shift.to_le_bytes(), dtype)),
                                         );
-                                        let result = self.insert_before(
-                                            op_id,
-                                            Op::Binary { x: sum, y: sc, bop: BOp::BitShiftRight },
-                                        );
+                                        let result =
+                                            self.insert_before(op_id, Op::Binary { x: sum, y: sc, bop: BOp::BitShiftRight });
                                         record(&mut remaps, op_id, result);
                                         handled = true;
                                         break;

@@ -2120,11 +2120,7 @@ impl Kernel {
         for _ in 0..250_000 {
             let Some(id) = stack.pop() else {
                 let (off, len) = visited[&op_id];
-                return arena[off as usize..(off + len) as usize]
-                    .iter()
-                    .copied()
-                    .filter(|&d| d != 0)
-                    .collect();
+                return arena[off as usize..(off + len) as usize].iter().copied().filter(|&d| d != 0).collect();
             };
             if visited.contains_key(&id) {
                 continue;
@@ -2231,25 +2227,23 @@ impl Kernel {
                         stack.push(x);
                     }
                 },
-                Op::Narrow { x, axis, len, .. } | Op::Pad { x, axis, len, .. } => {
-                    match visited.get(&x).copied() {
-                        Some((off, plen)) => {
-                            scratch.clear();
-                            scratch.extend_from_slice(&arena[off as usize..(off + plen) as usize]);
-                            if scratch.len() <= axis as usize {
-                                scratch.resize(axis as usize + 1, 0);
-                            }
-                            scratch[axis as usize] = resolve_dim(self, len);
-                            let start = arena.len() as u32;
-                            arena.extend_from_slice(&scratch);
-                            visited.insert(id, (start, scratch.len() as u32));
+                Op::Narrow { x, axis, len, .. } | Op::Pad { x, axis, len, .. } => match visited.get(&x).copied() {
+                    Some((off, plen)) => {
+                        scratch.clear();
+                        scratch.extend_from_slice(&arena[off as usize..(off + plen) as usize]);
+                        if scratch.len() <= axis as usize {
+                            scratch.resize(axis as usize + 1, 0);
                         }
-                        None => {
-                            stack.push(id);
-                            stack.push(x);
-                        }
+                        scratch[axis as usize] = resolve_dim(self, len);
+                        let start = arena.len() as u32;
+                        arena.extend_from_slice(&scratch);
+                        visited.insert(id, (start, scratch.len() as u32));
                     }
-                }
+                    None => {
+                        stack.push(id);
+                        stack.push(x);
+                    }
+                },
                 // Binary is implicit broadcast, per slot: equal slots
                 // agree; a -1 (symbolic), 0 (unset) or 1 (scalar) side
                 // takes the max; two differing concrete dims panic.
@@ -2514,11 +2508,9 @@ impl Kernel {
                     // A dynamic extent has no static length; keep it in the
                     // affine map as a symbolic axis (`-1`) instead of dropping
                     // the whole expression. Its stride is still known.
-                    RangeKind::Group(len) => Some(
-                        self.resolve_const(*len)
-                            .and_then(crate::dtype::Constant::as_dim)
-                            .unwrap_or(-1),
-                    ),
+                    RangeKind::Group(len) => {
+                        Some(self.resolve_const(*len).and_then(crate::dtype::Constant::as_dim).unwrap_or(-1))
+                    }
                     RangeKind::Local(len) => Some(i64::from(*len)),
                 },
                 Op::Loop { len, .. } => Some(self.resolve_const(*len).and_then(crate::dtype::Constant::as_dim).unwrap_or(-1)),

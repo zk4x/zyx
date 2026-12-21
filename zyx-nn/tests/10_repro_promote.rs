@@ -32,10 +32,7 @@ struct TinyModel {
 
 #[test]
 fn repro_promote_to_graph_hyperparam_tensor() -> Result<(), ZyxError> {
-    let model = TinyModel {
-        weight: Tensor::randn([4, 4], DType::F32)?,
-        _hyperparam: 64i64.into(),
-    };
+    let model = TinyModel { weight: Tensor::randn([4, 4], DType::F32)?, _hyperparam: 64i64.into() };
 
     // `Tape::new` promotes every Tensor yielded by the Module's `iter()`,
     // including the `hyperparam` Constant — which has no eager kernel.

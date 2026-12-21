@@ -95,11 +95,11 @@ impl Snn {
             cache.push((spike1, spike2, v1_pre, v2_pre));
         }
 
-            let output = &sum_out * &self._inv_t;
-            // Break fusion: without a manual break the whole 30-timestep
-            // forward fuses into one ever-growing kernel (30k+ ops).
-            let output = output.contiguous()?;
-            Ok((output, cache))
+        let output = &sum_out * &self._inv_t;
+        // Break fusion: without a manual break the whole 30-timestep
+        // forward fuses into one ever-growing kernel (30k+ ops).
+        let output = output.contiguous()?;
+        Ok((output, cache))
     }
 
     fn backward(
@@ -209,8 +209,10 @@ fn evaluate(model: &Snn, test_x: &Tensor, test_y: &Tensor) -> Result<f32, ZyxErr
 
 fn train() -> Result<(), ZyxError> {
     println!("Loading MNIST...");
-    let dataset: HashMap<String, Tensor> =
-        Tensor::load(concat!(env!("CARGO_MANIFEST_DIR"), "/../data/mnist_dataset.safetensors"))?;
+    let dataset: HashMap<String, Tensor> = Tensor::load(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../data/mnist_dataset.safetensors"
+    ))?;
 
     let train_x = dataset["train_x"].clone().reshape([60000, 784])?;
     let train_y = dataset["train_y"].clone();
@@ -247,7 +249,10 @@ fn train() -> Result<(), ZyxError> {
             // graph, so backward runs on buffers.
             let tape = Tape::new([&x])?;
             let (output, stored) = model.forward_store(&x)?;
-            let mut outs: Vec<&Tensor> = stored.iter().flat_map(|(s1, s2, v1p, v2p)| [s1, s2, v1p, v2p]).collect();
+            let mut outs: Vec<&Tensor> = stored
+                .iter()
+                .flat_map(|(s1, s2, v1p, v2p)| [s1, s2, v1p, v2p])
+                .collect();
             outs.push(&output);
             tape.realize(outs)?;
             (output, stored)

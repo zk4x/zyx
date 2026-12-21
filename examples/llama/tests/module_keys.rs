@@ -55,13 +55,22 @@ fn llama_module_walks_layers_and_skips_plans() {
         "output_norm.weight",
         "output.weight",
     ] {
-        assert!(labels.iter().any(|label| label == expected), "missing {expected}: {labels:?}");
+        assert!(
+            labels.iter().any(|label| label == expected),
+            "missing {expected}: {labels:?}"
+        );
     }
 
     // `arange` is an index buffer, not a parameter.
-    assert!(!labels.iter().any(|label| label.ends_with(".arange")), "arange promoted: {labels:?}");
+    assert!(
+        !labels.iter().any(|label| label.ends_with(".arange")),
+        "arange promoted: {labels:?}"
+    );
     // `plans` is traced state, never part of the module tree.
-    assert!(!labels.iter().any(|label| label.starts_with("plans")), "plans walked: {labels:?}");
+    assert!(
+        !labels.iter().any(|label| label.starts_with("plans")),
+        "plans walked: {labels:?}"
+    );
 
     let mut unique = labels.clone();
     unique.sort();
@@ -81,6 +90,10 @@ fn llama_forward_runs_from_the_derived_module_tree() {
     let ids = zyx::Tensor::from_vec(vec![1i64, 2, 3], [1, 3]).unwrap();
     let logits = model.forward(&ids, 0).cast(DType::F32);
     let values: Vec<f32> = logits.try_into().unwrap();
-    assert_eq!(values.len() as i64, vocab, "[batch, vocab] logits for the last position");
+    assert_eq!(
+        values.len() as i64,
+        vocab,
+        "[batch, vocab] logits for the last position"
+    );
     assert!(values.iter().all(|value| value.is_finite()), "{values:?}");
 }

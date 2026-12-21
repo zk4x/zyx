@@ -23,8 +23,14 @@ fn load_bonsai_gguf() -> Result<(), ZyxError> {
     assert!(meta.bool("prism.hadamard.gdn_v_grouped")?);
     assert_eq!(meta.int("prism.hadamard.block_size")?, 1024);
     assert_eq!(meta.strings("prism.hadamard.weight_names")?.len(), 401);
-    assert_eq!(meta.strings("prism.hadamard.inverse_weight_names")?, vec!["token_embd.weight"]);
-    assert_eq!(meta.ints("prism.hadamard.sign_widths")?, vec![5120, 6144, 17408]);
+    assert_eq!(
+        meta.strings("prism.hadamard.inverse_weight_names")?,
+        vec!["token_embd.weight"]
+    );
+    assert_eq!(
+        meta.ints("prism.hadamard.sign_widths")?,
+        vec![5120, 6144, 17408]
+    );
     assert_eq!(meta.ints("prism.hadamard.sign_values")?.len(), 28672);
 
     let emb = &tensors["token_embd.weight"];
@@ -35,8 +41,17 @@ fn load_bonsai_gguf() -> Result<(), ZyxError> {
     let beta = &tensors["blk.0.ssm_beta.weight"];
     assert_eq!(beta.dtype(), DType::BF16);
     assert_eq!(beta.resolve_shape(), vec![48, 5120]);
-    assert_eq!(tensors["blk.0.attn_qkv.weight"].resolve_shape(), vec![10_240 * 40, 34]);
-    assert_eq!(tensors["blk.3.attn_q.weight"].resolve_shape(), vec![12_288 * 40, 34]);
-    assert_eq!(tensors["blk.0.ssm_conv1d.weight"].resolve_shape(), vec![10_240, 4]);
+    assert_eq!(
+        tensors["blk.0.attn_qkv.weight"].resolve_shape(),
+        vec![10_240 * 40, 34]
+    );
+    assert_eq!(
+        tensors["blk.3.attn_q.weight"].resolve_shape(),
+        vec![12_288 * 40, 34]
+    );
+    assert_eq!(
+        tensors["blk.0.ssm_conv1d.weight"].resolve_shape(),
+        vec![10_240, 4]
+    );
     Ok(())
 }

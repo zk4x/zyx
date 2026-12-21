@@ -263,11 +263,7 @@ impl Kernel {
                         continue 'a;
                     }
                 }
-                if chain.len() < 2
-                    || chain
-                        .windows(2)
-                        .all(|w| (loop_dep[&w[0]], w[0]) <= (loop_dep[&w[1]], w[1]))
-                {
+                if chain.len() < 2 || chain.windows(2).all(|w| (loop_dep[&w[0]], w[0]) <= (loop_dep[&w[1]], w[1])) {
                     op_id = next;
                     continue 'a;
                 }
@@ -355,16 +351,11 @@ impl Kernel {
                     // operands stay outside the loop hoists.
                     let hoistable = match *self.at(op_id) {
                         Op::Load { src, .. } => match *self.at(src) {
-                            Op::Param { kind: ParamKind::Global | ParamKind::Variable, .. } => {
-                                !writes_param && !unknown_effect
-                            }
+                            Op::Param { kind: ParamKind::Global | ParamKind::Variable, .. } => !writes_param && !unknown_effect,
                             Op::Storage { .. } => !unknown_effect && !written_storages.contains(&src),
                             _ => false,
                         },
-                        ref op => {
-                            !op.is_effect()
-                                && !matches!(op, Op::Loop { .. } | Op::EndLoop | Op::Storage { .. })
-                        }
+                        ref op => !op.is_effect() && !matches!(op, Op::Loop { .. } | Op::EndLoop | Op::Storage { .. }),
                     };
                     if hoistable && self.at(op_id).parameters().all(|p| !op_ids_in_loop.contains(&p)) {
                         self.move_op_before(op_id, loop_id);

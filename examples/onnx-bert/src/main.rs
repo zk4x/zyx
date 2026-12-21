@@ -85,7 +85,10 @@ fn main() -> Result<(), ZyxError> {
 
     let mut timed = HashMap::new();
     for name in model.input_names() {
-        timed.insert(name.clone(), data[&format!("input_0_{name}")].clone().to(dev)?);
+        timed.insert(
+            name.clone(),
+            data[&format!("input_0_{name}")].clone().to(dev)?,
+        );
     }
     for _ in 0..WARMUP {
         model.run(timed.clone())?;

@@ -7,8 +7,8 @@ use std::io::Write;
 
 use bonsai_27b::Bonsai;
 use clap::Parser;
-use rand::distr::Distribution;
 use rand::distr::weighted::WeightedIndex;
+use rand::distr::Distribution;
 use rand::SeedableRng;
 use tokenizers::Tokenizer;
 use zyx::{DType, Tensor, ZyxError};
@@ -115,7 +115,9 @@ fn main() -> Result<(), ZyxError> {
     let tokenizer = args
         .tokenizer_file
         .as_deref()
-        .map(|path| Tokenizer::from_file(path).map_err(|e| ZyxError::parse_error(e.to_string().into())))
+        .map(|path| {
+            Tokenizer::from_file(path).map_err(|e| ZyxError::parse_error(e.to_string().into()))
+        })
         .transpose()?;
     let ids: Vec<i64> = if let Some(tok) = &tokenizer {
         tok.encode(args.prompt.clone(), true)

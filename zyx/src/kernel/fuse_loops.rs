@@ -449,12 +449,7 @@ impl Kernel {
                     break;
                 }
             }
-            let before: Vec<OpId> = block
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| !after_side[*i])
-                .map(|(_, id)| *id)
-                .collect();
+            let before: Vec<OpId> = block.iter().enumerate().filter(|(i, _)| !after_side[*i]).map(|(_, id)| *id).collect();
             pairs.push(FusePair { first, second, before });
         }
         Box::new(FuseLoops { pairs })

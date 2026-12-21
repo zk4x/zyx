@@ -562,7 +562,11 @@ impl Kernel {
                         wi_barriers += loop_mult;
                     }
                     // One register-only instruction.
-                    PTXOp::Shfl { .. } | PTXOp::ShflXor { .. } | PTXOp::CvtRni { .. } | PTXOp::Prmt { .. } | PTXOp::Dp4a { .. } => {
+                    PTXOp::Shfl { .. }
+                    | PTXOp::ShflXor { .. }
+                    | PTXOp::CvtRni { .. }
+                    | PTXOp::Prmt { .. }
+                    | PTXOp::Dp4a { .. } => {
                         wi_ops += loop_mult;
                         wi_compute_ops += loop_mult;
                     }

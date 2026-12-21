@@ -751,11 +751,8 @@ fn analyze_factors(
     if factors.len() < 2 {
         return None;
     }
-    let out_axes: Vec<OpId> = c_map
-        .keys()
-        .copied()
-        .filter(|&v| !v.is_null() && matches!(k.at(v), Op::Range { .. } | Op::Unroll { .. }))
-        .collect();
+    let out_axes: Vec<OpId> =
+        c_map.keys().copied().filter(|&v| !v.is_null() && matches!(k.at(v), Op::Range { .. } | Op::Unroll { .. })).collect();
     if out_axes.is_empty() {
         return None;
     }
@@ -769,8 +766,7 @@ fn analyze_factors(
     // The contraction coordinate: the pre-split loop variable, or after a
     // split the common expression combining the outer loop and the K lane.
     let k_leaf = if let Some(lane) = reduce_axis {
-        let mut common: Vec<OpId> =
-            reaches[0].iter().copied().filter(|id| reaches[1..].iter().all(|s| s.contains(id))).collect();
+        let mut common: Vec<OpId> = reaches[0].iter().copied().filter(|id| reaches[1..].iter().all(|s| s.contains(id))).collect();
         common.sort_by_key(|id| id.0);
         let mut best = None;
         let mut best_vars = 0usize;
@@ -856,11 +852,7 @@ fn analyze_factors(
         // The outer M axis: the A-only output axis with the larger stride, or
         // the only one when the A tile is one dimensional.
         let mut keys = a_only;
-        keys.sort_by_key(|&axis| {
-            c_map
-                .get(&axis)
-                .map_or(0, |&(_, stride)| -stride.abs())
-        });
+        keys.sort_by_key(|&axis| c_map.get(&axis).map_or(0, |&(_, stride)| -stride.abs()));
         keys.first().copied()
     };
 
@@ -886,16 +878,7 @@ fn analyze_factors(
     };
     let a = operand_quant(&a_factors, a_mn)?;
     let b = operand_quant(&b_factors, b_mn)?;
-    Some(FactorAnalysis {
-        a,
-        b,
-        a_mn,
-        b_mn,
-        k_leaf,
-        k_extent,
-        n_key,
-        m_key,
-    })
+    Some(FactorAnalysis { a, b, a_mn, b_mn, k_leaf, k_extent, n_key, m_key })
 }
 
 /// The two leaves an operand's element index is composed of: the row/column
@@ -1807,11 +1790,7 @@ fn coop_fill_load_with(
     } else {
         debug_assert_eq!(sc, 1, "cooperative fill: the K view must be contiguous");
     }
-    let (outer_extent, inner_extent, outer_stride) = if trans {
-        (chunk, rows, sc)
-    } else {
-        (rows, chunk, sr)
-    };
+    let (outer_extent, inner_extent, outer_stride) = if trans { (chunk, rows, sc) } else { (rows, chunk, sr) };
     // The widest vector access this tile can use: 16 bytes (`half8`) where
     // the contiguous extent and the thread count divide into it, then 8 bytes
     // (`half4`), then one `half2`. This is the width the reference's
@@ -1831,10 +1810,7 @@ fn coop_fill_load_with(
     };
     debug_assert_eq!(inner_extent % vec, 0, "cooperative fill: inner extent not a whole number of vectors");
     let per_row = inner_extent / vec;
-    debug_assert!(
-        outer_extent * per_row % threads == 0,
-        "cooperative fill: vector count not divisible by the threads"
-    );
+    debug_assert!(outer_extent * per_row % threads == 0, "cooperative fill: vector count not divisible by the threads");
     // One vector access per step, with the steps emitted rather than laned:
     // a step *lane* makes the value a two-dimensional `[steps x vec]`, which
     // no backend renders as one vector access, and `devectorize` then unfolds
@@ -2143,8 +2119,7 @@ fn coop_fill_tile(
             put(kernel, Op::Store { dst: tile, dst_idx: base, src: q });
         } else {
             assert!(
-                word.bits == 2
-                    && ((word.codes == 4 && word.dtype == DType::U8) || (word.codes == 8 && word.dtype == DType::U16)),
+                word.bits == 2 && ((word.codes == 4 && word.dtype == DType::U8) || (word.codes == 8 && word.dtype == DType::U16)),
                 "the packed word fill unpacks two-bit codes in four-code bytes or eight-code halfwords"
             );
             // The word's codes index the table `i - zero`; the mask and prmt
@@ -3908,8 +3883,7 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
                 let sect = kernel.insert_const_idx_before(end, Dim::from((mt * wwidth) as i64));
                 let ws = kernel.insert_const_idx_before(end, Dim::from(wwidth as i64));
                 let tb = kernel.insert_before(end, Op::Binary { x: tlane, y: ws, bop: BOp::Mul });
-                let wl =
-                    kernel.insert_before(end, Op::Unroll { axis: 1, len: u16::try_from(wwidth).expect("fragment width") });
+                let wl = kernel.insert_before(end, Op::Unroll { axis: 1, len: u16::try_from(wwidth).expect("fragment width") });
                 {
                     // A: the K pairs are its outer lane, the tile grid its
                     // inner one, and its own shared section starts at zero.
@@ -4798,8 +4772,7 @@ impl Kernel {
 
                 // Output stores: every store whose value reaches the accumulator,
                 // with its index map and value path.
-                let mut raw_epilogue: Vec<(OpId, OpId, Vec<EpiStep>, Vec<crate::DType>, Map<OpId, (Dim, Dim)>)> =
-                    Vec::new();
+                let mut raw_epilogue: Vec<(OpId, OpId, Vec<EpiStep>, Vec<crate::DType>, Map<OpId, (Dim, Dim)>)> = Vec::new();
                 for (sid, sop) in self.iter_unordered() {
                     if sid == update {
                         continue;
@@ -4930,7 +4903,9 @@ impl Kernel {
                         let Some(m) = self.get_strides(fa.a_mn) else { continue };
                         m
                     };
-                    let Some(row_map_b) = self.get_strides(fa.b_mn) else { continue };
+                    let Some(row_map_b) = self.get_strides(fa.b_mn) else {
+                        continue;
+                    };
                     let Some(k_map) = self.get_strides(fa.k_leaf) else { continue };
                     let m_var = row_map_a
                         .keys()
@@ -4962,8 +4937,34 @@ impl Kernel {
                         continue;
                     }
                     let _ = outer_len;
-                    Match::Factored {
-                        fa,
+                    Match::Factored { fa, a_map, b_map, m_var, n_var, k_var, m_len, n_len, k_len }
+                };
+
+                let (
+                    a_src,
+                    a_chain,
+                    b_src,
+                    b_chain,
+                    a_quant,
+                    b_quant,
+                    a_dtype,
+                    b_dtype,
+                    a_map,
+                    b_map,
+                    m_var,
+                    n_var,
+                    k_var,
+                    m_len,
+                    n_len,
+                    k_len,
+                ) = match matched {
+                    Match::Direct {
+                        la,
+                        lb,
+                        a_src,
+                        a_chain,
+                        b_src,
+                        b_chain,
                         a_map,
                         b_map,
                         m_var,
@@ -4972,63 +4973,43 @@ impl Kernel {
                         m_len,
                         n_len,
                         k_len,
-                    }
+                    } => (
+                        a_src,
+                        a_chain.clone(),
+                        b_src,
+                        b_chain.clone(),
+                        a_chain.as_ref().and_then(|c| Quant::at(self, c)),
+                        b_chain.as_ref().and_then(|c| Quant::at(self, c)),
+                        self.dtype(la),
+                        self.dtype(lb),
+                        a_map,
+                        b_map,
+                        m_var,
+                        n_var,
+                        k_var,
+                        m_len,
+                        n_len,
+                        k_len,
+                    ),
+                    Match::Factored { fa, a_map, b_map, m_var, n_var, k_var, m_len, n_len, k_len } => (
+                        OpId::NULL,
+                        Some(fa.a.code.clone()),
+                        OpId::NULL,
+                        Some(fa.b.code.clone()),
+                        Some(fa.a.clone()),
+                        Some(fa.b.clone()),
+                        self.dtype(fa.a.code.value),
+                        self.dtype(fa.b.code.value),
+                        a_map,
+                        b_map,
+                        m_var,
+                        n_var,
+                        k_var,
+                        m_len,
+                        n_len,
+                        k_len,
+                    ),
                 };
-
-                let (a_src, a_chain, b_src, b_chain, a_quant, b_quant, a_dtype, b_dtype, a_map, b_map, m_var, n_var, k_var, m_len, n_len, k_len) =
-                    match matched {
-                        Match::Direct {
-                            la,
-                            lb,
-                            a_src,
-                            a_chain,
-                            b_src,
-                            b_chain,
-                            a_map,
-                            b_map,
-                            m_var,
-                            n_var,
-                            k_var,
-                            m_len,
-                            n_len,
-                            k_len,
-                        } => (
-                            a_src,
-                            a_chain.clone(),
-                            b_src,
-                            b_chain.clone(),
-                            a_chain.as_ref().and_then(|c| Quant::at(self, c)),
-                            b_chain.as_ref().and_then(|c| Quant::at(self, c)),
-                            self.dtype(la),
-                            self.dtype(lb),
-                            a_map,
-                            b_map,
-                            m_var,
-                            n_var,
-                            k_var,
-                            m_len,
-                            n_len,
-                            k_len,
-                        ),
-                        Match::Factored { fa, a_map, b_map, m_var, n_var, k_var, m_len, n_len, k_len } => (
-                            OpId::NULL,
-                            Some(fa.a.code.clone()),
-                            OpId::NULL,
-                            Some(fa.b.code.clone()),
-                            Some(fa.a.clone()),
-                            Some(fa.b.clone()),
-                            self.dtype(fa.a.code.value),
-                            self.dtype(fa.b.code.value),
-                            a_map,
-                            b_map,
-                            m_var,
-                            n_var,
-                            k_var,
-                            m_len,
-                            n_len,
-                            k_len,
-                        ),
-                    };
 
                 // Epilogue stores with the axis stride removed into fixed terms.
                 let mut epilogue: Vec<Epi> = Vec::new();
@@ -5855,16 +5836,8 @@ impl Kernel {
                                                                 region: None,
                                                                 tiled: None,
                                                                 grid: Some((
-                                                                    m_range,
-                                                                    n_range,
-                                                                    loop_id,
-                                                                    m_lanes,
-                                                                    n_lanes,
-                                                                    k_lanes,
-                                                                    fm,
-                                                                    fn_,
-                                                                    fk,
-                                                                    false,
+                                                                    m_range, n_range, loop_id, m_lanes, n_lanes, k_lanes, fm,
+                                                                    fn_, fk, false,
                                                                 )),
                                                                 layout,
                                                                 staged: true,

@@ -87,12 +87,19 @@ impl Adam {
                 } else {
                     self.vm.push(vh);
                 }
-                let updated =
-                    (&*param - self.learning_rate * mh / (self.vm[i].sqrt() + self.eps)).cast(param.dtype());
-                param.clone().assign(&updated).expect("Adam: failed to assign the updated parameter");
+                let updated = (&*param - self.learning_rate * mh / (self.vm[i].sqrt() + self.eps))
+                    .cast(param.dtype());
+                param
+                    .clone()
+                    .assign(&updated)
+                    .expect("Adam: failed to assign the updated parameter");
             } else {
-                let updated = (&*param - self.learning_rate * mh / (vh.sqrt() + self.eps)).cast(param.dtype());
-                param.clone().assign(&updated).expect("Adam: failed to assign the updated parameter");
+                let updated = (&*param - self.learning_rate * mh / (vh.sqrt() + self.eps))
+                    .cast(param.dtype());
+                param
+                    .clone()
+                    .assign(&updated)
+                    .expect("Adam: failed to assign the updated parameter");
             }
         }
     }

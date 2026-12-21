@@ -14,7 +14,11 @@ use pyo3::types::PyModule;
 /// because that path goes through the attribute. Registering in
 /// `sys.modules` is what makes the plain `import` form work, and it also
 /// stops a later `import zyx.nn` from re-executing the module.
-fn add_submodule(parent: &Bound<'_, PyModule>, child: &Bound<'_, PyModule>, dotted: &str) -> PyResult<()> {
+fn add_submodule(
+    parent: &Bound<'_, PyModule>,
+    child: &Bound<'_, PyModule>,
+    dotted: &str,
+) -> PyResult<()> {
     parent.add_submodule(child)?;
     parent
         .py()

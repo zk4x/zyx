@@ -108,12 +108,21 @@ fn kv_assign(i: &[Tensor]) -> Result<Tensor, ZyxError> {
 /// on-demand run, not a regression gate.
 fn manifest(dev: Dev) -> Result<Vec<Case>, ZyxError> {
     use crate::bench::llama::shapes::{
-        CTX, EPS, HEAD_DIM, HEADS, HIDDEN, INTERMEDIATE, KV_HEADS, SCALE, SEQ, VOCAB,
+        CTX, EPS, HEADS, HEAD_DIM, HIDDEN, INTERMEDIATE, KV_HEADS, SCALE, SEQ, VOCAB,
     };
 
     let mut cases = Vec::new();
-    let mut add = |name: &'static str, shape: String, inputs: Vec<Tensor>, op: fn(&[Tensor]) -> Result<Tensor, ZyxError>| {
-        cases.push(Case { name, dtype: "f16", shape, inputs, op });
+    let mut add = |name: &'static str,
+                   shape: String,
+                   inputs: Vec<Tensor>,
+                   op: fn(&[Tensor]) -> Result<Tensor, ZyxError>| {
+        cases.push(Case {
+            name,
+            dtype: "f16",
+            shape,
+            inputs,
+            op,
+        });
     };
 
     // --- projections, both phases (q/o share a shape; both are reported) ---
@@ -141,7 +150,12 @@ fn manifest(dev: Dev) -> Result<Vec<Case>, ZyxError> {
     {
         let x = Tensor::rand([1i64, HIDDEN], DType::F16)?.to(dev)?;
         let w = Tensor::rand([VOCAB, HIDDEN], DType::F16)?.to(dev)?;
-        add("matmul/decode/lm_head", format!("[1x{HIDDEN}]x[{HIDDEN}x{VOCAB}]"), vec![x, w], matmul);
+        add(
+            "matmul/decode/lm_head",
+            format!("[1x{HIDDEN}]x[{HIDDEN}x{VOCAB}]"),
+            vec![x, w],
+            matmul,
+        );
     }
 
     // --- swiglu: `down(silu(gate(x)) * up(x))` ---
@@ -151,7 +165,9 @@ fn manifest(dev: Dev) -> Result<Vec<Case>, ZyxError> {
         let up = Tensor::rand([INTERMEDIATE, HIDDEN], DType::F16)?.to(dev)?;
         let down = Tensor::rand([HIDDEN, INTERMEDIATE], DType::F16)?.to(dev)?;
         add(
-            Box::leak(format!("swiglu/{}", if seq == 1 { "decode" } else { "prefill" }).into_boxed_str()),
+            Box::leak(
+                format!("swiglu/{}", if seq == 1 { "decode" } else { "prefill" }).into_boxed_str(),
+            ),
             format!("[1x{seq}x{HIDDEN}]"),
             vec![x, gate, up, down],
             swiglu,
@@ -163,7 +179,9 @@ fn manifest(dev: Dev) -> Result<Vec<Case>, ZyxError> {
         let x = Tensor::rand([1, seq, HIDDEN], DType::F16)?.to(dev)?;
         let w = Tensor::rand([HIDDEN], DType::F16)?.to(dev)?;
         add(
-            Box::leak(format!("rmsnorm/{}", if seq == 1 { "decode" } else { "prefill" }).into_boxed_str()),
+            Box::leak(
+                format!("rmsnorm/{}", if seq == 1 { "decode" } else { "prefill" }).into_boxed_str(),
+            ),
             format!("[1x{seq}x{HIDDEN}]"),
             vec![x, w],
             rmsnorm,
@@ -179,7 +197,9 @@ fn manifest(dev: Dev) -> Result<Vec<Case>, ZyxError> {
         let cos = cos.narrow(0, 0i64, seq)?;
         let sin = sin.narrow(0, 0i64, seq)?;
         add(
-            Box::leak(format!("rope/{}", if seq == 1 { "decode" } else { "prefill" }).into_boxed_str()),
+            Box::leak(
+                format!("rope/{}", if seq == 1 { "decode" } else { "prefill" }).into_boxed_str(),
+            ),
             format!("[1x{HEADS}x{seq}x{HEAD_DIM}]"),
             vec![x, cos, sin],
             rope,
@@ -219,7 +239,10 @@ fn manifest(dev: Dev) -> Result<Vec<Case>, ZyxError> {
             // the same gather with a leading batch axis.
             let idx = Tensor::from(vec![0u32; seq as usize]).to(dev)?;
             add(
-                Box::leak(format!("embedding/{}", if seq == 1 { "decode" } else { "prefill" }).into_boxed_str()),
+                Box::leak(
+                    format!("embedding/{}", if seq == 1 { "decode" } else { "prefill" })
+                        .into_boxed_str(),
+                ),
                 format!("[{seq}] of [{VOCAB}x{HIDDEN}]"),
                 vec![w.clone(), idx],
                 embedding,
@@ -232,7 +255,10 @@ fn manifest(dev: Dev) -> Result<Vec<Case>, ZyxError> {
         let cache = Tensor::zeros([CTX, KV_HEADS, HEAD_DIM], DType::F16).to(dev)?;
         let k = Tensor::rand([seq, KV_HEADS, HEAD_DIM], DType::F16)?.to(dev)?;
         add(
-            Box::leak(format!("kv_assign/{}", if seq == 1 { "decode" } else { "prefill" }).into_boxed_str()),
+            Box::leak(
+                format!("kv_assign/{}", if seq == 1 { "decode" } else { "prefill" })
+                    .into_boxed_str(),
+            ),
             format!("[{seq}x{KV_HEADS}x{HEAD_DIM}] into [{CTX}x..]"),
             vec![cache, k],
             kv_assign,
@@ -358,7 +384,12 @@ pub(crate) fn run(save: bool, tol: f64) -> Result<(), ZyxError> {
             case.shape,
             ms(nanos)
         );
-        measured.push((case.name.to_string(), case.dtype.to_string(), case.shape.clone(), nanos));
+        measured.push((
+            case.name.to_string(),
+            case.dtype.to_string(),
+            case.shape.clone(),
+            nanos,
+        ));
     }
 
     let path = db_path();
@@ -372,11 +403,15 @@ pub(crate) fn run(save: bool, tol: f64) -> Result<(), ZyxError> {
         let mut rows = stmt
             .query([&dev_label])
             .map_err(|e| ZyxError::kernel_error(e.to_string().into()))?;
-        let row = rows.next().map_err(|e| ZyxError::kernel_error(e.to_string().into()))?;
+        let row = rows
+            .next()
+            .map_err(|e| ZyxError::kernel_error(e.to_string().into()))?;
         match row {
             Some(row) => Some((
-                row.get(0).map_err(|e| ZyxError::kernel_error(e.to_string().into()))?,
-                row.get(1).map_err(|e| ZyxError::kernel_error(e.to_string().into()))?,
+                row.get(0)
+                    .map_err(|e| ZyxError::kernel_error(e.to_string().into()))?,
+                row.get(1)
+                    .map_err(|e| ZyxError::kernel_error(e.to_string().into()))?,
             )),
             None => None,
         }
@@ -390,7 +425,9 @@ pub(crate) fn run(save: bool, tol: f64) -> Result<(), ZyxError> {
             .map_err(|e| ZyxError::kernel_error(e.to_string().into()))?;
         for (name, dtype, shape, nanos) in &measured {
             let base: Option<i64> = stmt
-                .query_row(rusqlite::params![run_id, name, shape, dtype], |row| row.get(0))
+                .query_row(rusqlite::params![run_id, name, shape, dtype], |row| {
+                    row.get(0)
+                })
                 .ok();
             let Some(base) = base else {
                 println!("{:38} {:4} {:40} no baseline", name, dtype, shape);
@@ -418,7 +455,9 @@ pub(crate) fn run(save: bool, tol: f64) -> Result<(), ZyxError> {
     }
 
     if save {
-        let tx = conn.unchecked_transaction().map_err(|e| ZyxError::kernel_error(e.to_string().into()))?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| ZyxError::kernel_error(e.to_string().into()))?;
         tx.execute(
             "INSERT INTO runs (ts, code_version, dev) VALUES (?1, ?2, ?3)",
             rusqlite::params![now(), version, dev_label],
@@ -430,11 +469,19 @@ pub(crate) fn run(save: bool, tol: f64) -> Result<(), ZyxError> {
                 .prepare("INSERT INTO perf (run_id, name, dtype, shape, dev, nanos) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
                 .map_err(|e| ZyxError::kernel_error(e.to_string().into()))?;
             for (name, dtype, shape, nanos) in &measured {
-                stmt.execute(rusqlite::params![run_id, name, dtype, shape, dev_label, *nanos as i64])
-                    .map_err(|e| ZyxError::kernel_error(e.to_string().into()))?;
+                stmt.execute(rusqlite::params![
+                    run_id,
+                    name,
+                    dtype,
+                    shape,
+                    dev_label,
+                    *nanos as i64
+                ])
+                .map_err(|e| ZyxError::kernel_error(e.to_string().into()))?;
             }
         }
-        tx.commit().map_err(|e| ZyxError::kernel_error(e.to_string().into()))?;
+        tx.commit()
+            .map_err(|e| ZyxError::kernel_error(e.to_string().into()))?;
         println!("\nsaved run #{run_id} to {}", path.display());
     }
 
@@ -442,7 +489,12 @@ pub(crate) fn run(save: bool, tol: f64) -> Result<(), ZyxError> {
         Ok(())
     } else {
         Err(ZyxError::kernel_error(
-            format!("{} performance regression(s) over {tol:.1}%:\n  {}", regressions.len(), regressions.join("\n  ")).into(),
+            format!(
+                "{} performance regression(s) over {tol:.1}%:\n  {}",
+                regressions.len(),
+                regressions.join("\n  ")
+            )
+            .into(),
         ))
     }
 }

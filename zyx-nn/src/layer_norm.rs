@@ -50,8 +50,7 @@ impl LayerNorm {
         bias: bool,
         dtype: DType,
     ) -> Result<Self, ZyxError> {
-        let normalized_shape: Vec<Tensor> =
-            normalized_shape.into_iter().map(|s| s.into()).collect();
+        let normalized_shape: Vec<Tensor> = normalized_shape.into_iter().map(|s| s.into()).collect();
 
         let weight = if elementwise_affine {
             Some(Tensor::ones(normalized_shape.iter().cloned(), dtype))
@@ -65,12 +64,7 @@ impl LayerNorm {
             None
         };
 
-        Ok(Self {
-            normalized_shape,
-            eps,
-            weight,
-            bias_tensor,
-        })
+        Ok(Self { normalized_shape, eps, weight, bias_tensor })
     }
 
     /// Performs the forward pass of the LayerNorm layer.
@@ -104,18 +98,12 @@ impl LayerNorm {
 
         if input_rank < norm_rank {
             return Err(ZyxError::shape_error(
-                format!(
-                    "LayerNorm: input rank ({}) smaller than normalized_shape rank ({})",
-                    input_rank, norm_rank
-                )
-                .into(),
+                format!("LayerNorm: input rank ({}) smaller than normalized_shape rank ({})", input_rank, norm_rank).into(),
             ));
         }
 
         // Determine axes to normalize over (last `norm_rank` dims)
-        let axes: Vec<i32> = (input_rank - norm_rank..input_rank)
-            .map(|i| i as i32)
-            .collect();
+        let axes: Vec<i32> = (input_rank - norm_rank..input_rank).map(|i| i as i32).collect();
 
         // Compute mean and variance along those axes (keep dims for broadcasting).
         // `correction = 0` is the biased variance (divide by n), which is what

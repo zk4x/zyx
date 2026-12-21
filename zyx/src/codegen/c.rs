@@ -21,6 +21,12 @@ impl Kernel {
     /// only decodes positions and drives clang. The unlowered ops are
     /// consumed, never carried.
     pub(crate) fn render_c(&self) -> Result<Kernel, BackendError> {
+        if self.ops.len().0 > 10000 {
+            return Err(BackendError {
+                status: ErrorStatus::KernelCompilation,
+                context: format!("too large kernel with more than 10k ops").into(),
+            });
+        }
         // Symbol name keys on the ORIGINAL kernel hash: compile hashes
         // pre-render for its disk cache, so both sides compute the same
         // value independently.
