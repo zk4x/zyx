@@ -59,7 +59,9 @@ impl Kernel {
     }
 
     pub(crate) fn format(&self, f: &mut Formatter<'_>, colorless: bool) -> std::fmt::Result {
-        let remap_ids = true;
+        // Pretty sequential ids by default; `ZYX_NICE_IDS=0` prints the raw
+        // OpIds so operands printed raw (ldmatrix addr/src) resolve to a line.
+        let remap_ids = std::env::var("ZYX_NICE_IDS").is_ok_and(|v| v != "0");
         let mut indent = String::from(" ");
         let bounds = self.compute_bounds();
         // Value shapes for display: single map computation up front, no

@@ -721,12 +721,9 @@ impl Kernel {
                                 // Combine nested constant masks: `(t & c1) & c2`
                                 // keeps only the bits both masks keep.
                                 if let Op::Binary { x: inner_x, y: inner_y, bop: BOp::BitAnd } = *self.at(x) {
-                                    let inner_const = match (
-                                        self.resolve_const(inner_x).and_then(Constant::as_dim),
-                                        self.resolve_const(inner_y).and_then(Constant::as_dim),
-                                    ) {
-                                        (Some(c1), _) => Some((inner_y, c1)),
-                                        (_, Some(c1)) => Some((inner_x, c1)),
+                                    let inner_const = match (self.at(inner_x), self.at(inner_y)) {
+                                        (Op::Const(c), _) => c.as_dim().map(|c1| (inner_y, c1)),
+                                        (_, Op::Const(c)) => c.as_dim().map(|c1| (inner_x, c1)),
                                         _ => None,
                                     };
                                     if let Some((inner_term, c1)) = inner_const

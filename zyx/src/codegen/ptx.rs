@@ -1707,11 +1707,16 @@ impl Kernel {
                     comp.release_reg(b_word);
                 }
                 Op::Wmma { dims, layout, dtype, c, a, b } => {
-                    // Only the m16n8k8 f16->f32 path is implemented; other
-                    // combos must be added with their correct operand packing.
-                    if dims != MMADims::m16n8k8 || layout != MMALayout::row_col || dtype != MMADType::f16_f16_f16_f32 {
-                        todo!("PTX: wmma combo dims={dims:?} layout={layout:?} dtype={dtype:?} not implemented");
+                    // The m16n8k8 f16 paths (f32 and f16 accumulator) are
+                    // implemented; other combos must be added with their
+                    // correct operand packing.
+                    if dims != MMADims::m16n8k8 || layout != MMALayout::row_col {
+                        todo!("PTX: wmma combo dims={dims:?} layout={layout:?} not implemented");
                     }
+                    if dtype != MMADType::f16_f16_f16_f32 && dtype != MMADType::f16_f16_f16_f16 {
+                        todo!("PTX: wmma combo dtype={dtype:?} not implemented");
+                    }
+                    let f16_acc = dtype == MMADType::f16_f16_f16_f16;
                     // A scalar operand broadcasts into every slot: `a`, `b`
                     // and `c` are all allowed to be one value, so a
                     // single-component operand names its register once per slot
@@ -1771,21 +1776,45 @@ impl Kernel {
                         packed.extend([a01, a23, b01]);
                         (a01, a23, b01)
                     };
-                    // Result: fresh 4-wide f32 vector, mma.sync writes D in place.
                     let rc = rcs[&op_id];
-                    let reg = comp.new_var(op_id, DType::F32, vec![4], rc);
-                    _ = writeln!(
-                        comp.body,
-                        "{}mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {{%r{reg}, %r{}, %r{}, %r{}}}, {{%r{a01}, %r{a23}}}, {{%r{b01}}}, {{%r{}, %r{}, %r{}, %r{}}};",
-                        comp.indent,
-                        reg + 1,
-                        reg + 2,
-                        reg + 3,
-                        c_comps[0],
-                        c_comps[1],
-                        c_comps[2],
-                        c_comps[3],
-                    );
+                    if f16_acc {
+                        // The f16 accumulator reads C and writes D as two
+                        // packed .b32 words (two f16 each); the IR carries four
+                        // f16 per lane in individual slots, so pack C in and
+                        // unpack D out around the instruction.
+                        let c01 = comp.new_reg(DType::U32, Vec::new(), 1);
+                        let c23 = comp.new_reg(DType::U32, Vec::new(), 1);
+                        _ = writeln!(comp.body, "{}mov.b32 %r{c01}, {{%r{}, %r{}}};", comp.indent, c_comps[0], c_comps[1]);
+                        _ = writeln!(comp.body, "{}mov.b32 %r{c23}, {{%r{}, %r{}}};", comp.indent, c_comps[2], c_comps[3]);
+                        let d0 = comp.new_reg(DType::U32, Vec::new(), 1);
+                        let d1 = comp.new_reg(DType::U32, Vec::new(), 1);
+                        _ = writeln!(
+                            comp.body,
+                            "{}mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {{%r{d0}, %r{d1}}}, {{%r{a01}, %r{a23}}}, {{%r{b01}}}, {{%r{c01}, %r{c23}}};",
+                            comp.indent,
+                        );
+                        let reg = comp.new_var(op_id, DType::F16, vec![4], rc);
+                        _ = writeln!(comp.body, "{}mov.b32 {{%r{reg}, %r{}}}, %r{d0};", comp.indent, reg + 1);
+                        _ = writeln!(comp.body, "{}mov.b32 {{%r{reg}, %r{}}}, %r{d1};", comp.indent, reg + 2);
+                        for r in [c01, c23, d0, d1] {
+                            comp.release_reg(r);
+                        }
+                    } else {
+                        // Result: fresh 4-wide f32 vector, mma.sync writes D in place.
+                        let reg = comp.new_var(op_id, DType::F32, vec![4], rc);
+                        _ = writeln!(
+                            comp.body,
+                            "{}mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {{%r{reg}, %r{}, %r{}, %r{}}}, {{%r{a01}, %r{a23}}}, {{%r{b01}}}, {{%r{}, %r{}, %r{}, %r{}}};",
+                            comp.indent,
+                            reg + 1,
+                            reg + 2,
+                            reg + 3,
+                            c_comps[0],
+                            c_comps[1],
+                            c_comps[2],
+                            c_comps[3],
+                        );
+                    }
                     for r in packed {
                         comp.release_reg(r);
                     }

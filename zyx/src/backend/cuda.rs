@@ -653,6 +653,7 @@ fn spawn_worker(
         cuMemcpyPeerAsync,
         cuLaunchKernel,
         cuMemAlloc,
+        cuMemGetInfo,
         cuMemFree,
         cuMemcpyDtoHAsync,
         cuMemcpyHtoDAsync,
@@ -771,7 +772,17 @@ fn spawn_worker(
                         continue;
                     }
                     let mut ptr: CUdeviceptr = 0;
-                    if let Err(err) = unsafe { (cuMemAlloc)(&raw mut ptr, bytes as usize) }.check(ErrorStatus::MemoryAllocation) {
+                    let alloc = unsafe { (cuMemAlloc)(&raw mut ptr, bytes as usize) };
+                    if alloc == CUDAStatus::CUDA_ERROR_OUT_OF_MEMORY {
+                        // Resync the free counter from the driver. It tracks
+                        // total - live and over-reports when another process
+                        // holds VRAM, so an OOM is the moment to correct it.
+                        let (mut free, mut total) = (0usize, 0usize);
+                        if unsafe { (cuMemGetInfo)(&raw mut free, &raw mut total) } == CUDAStatus::CUDA_SUCCESS {
+                            free_bytes_atomic.store(free as u64, Ordering::SeqCst);
+                        }
+                    }
+                    if let Err(err) = alloc.check(ErrorStatus::MemoryAllocation) {
                         let _ = reply.send(Err(err));
                         continue;
                     }
@@ -980,8 +991,18 @@ fn spawn_worker(
                                             }
                                             None => {
                                                 let mut ptr: CUdeviceptr = 0;
-                                                unsafe { (cuMemAlloc)(&raw mut ptr, bytes as usize) }
-                                                    .check(ErrorStatus::MemoryAllocation)?;
+                                                let alloc = unsafe { (cuMemAlloc)(&raw mut ptr, bytes as usize) };
+                                                if alloc == CUDAStatus::CUDA_ERROR_OUT_OF_MEMORY {
+                                                    // Resync the free counter from the driver (see the
+                                                    // Allocate path): total - live over-reports when
+                                                    // another process holds VRAM.
+                                                    let (mut free, mut total) = (0usize, 0usize);
+                                                    if unsafe { (cuMemGetInfo)(&raw mut free, &raw mut total) } == CUDAStatus::CUDA_SUCCESS
+                                                    {
+                                                        free_bytes_atomic.store(free as u64, Ordering::SeqCst);
+                                                    }
+                                                }
+                                                alloc.check(ErrorStatus::MemoryAllocation)?;
                                                 assert!(ptr.is_multiple_of(8), "Memory is not 8-byte aligned!");
                                                 debug_assert!(free_bytes_atomic.load(Ordering::SeqCst) > bytes as u64);
                                                 free_bytes_atomic.fetch_sub(bytes as u64, Ordering::SeqCst);
