@@ -2690,6 +2690,7 @@ impl Runtime {
                             .is_ok_and(|info| required_caps.iter().all(|(dt, caps)| info.supports_dtype(*dt).contains(*caps)))
                 })
                 .collect();
+            let mut tuned = false;
             for &dev_id in &capable_devices {
                 let mut kernel = ek.kernel.clone();
                 kernel.dev = dev_id;
@@ -2704,6 +2705,7 @@ impl Runtime {
                 // here allocates or aliases a store destination.
                 let mut mut_bytes: Vec<Dim> = Vec::with_capacity(mut_lens.len());
                 let mut fresh: Vec<Arc<Placement>> = Vec::new();
+                let mut fits = true;
                 {
                     let (mut vi, mut rli, mut mli) = (0usize, 0usize, 0usize);
                     let mut p = kernel.head;
@@ -2760,6 +2762,18 @@ impl Runtime {
                                         (dtype.bit_size() as Dim * (len + 1)) / 8
                                     };
                                     if !is_mut {
+                                        // Skip devices whose pool cannot hold
+                                        // the destination timing buffer (and
+                                        // the host staging copy) instead of
+                                        // failing the whole plan.
+                                        let alloc_bytes = bytes_alloc + 8;
+                                        let needed = if pool_id == Pool::Host { alloc_bytes * 2 } else { alloc_bytes };
+                                        if pool_id.free_bytes() < needed
+                                            || (pool_id != Pool::Host && Pool::Host.free_bytes() < alloc_bytes)
+                                        {
+                                            fits = false;
+                                            break;
+                                        }
                                         // Fill with dtype ONE, element by
                                         // element, directly into a HOST-POOL
                                         // staging buffer — never a Vec (tensors
@@ -2849,6 +2863,16 @@ impl Runtime {
                         p = kernel.next_op(p);
                     }
                 }
+                if !fits {
+                    continue;
+                }
+                let mut needed_mut: Dim = 0;
+                for &bytes in &mut_bytes {
+                    needed_mut += bytes + 8;
+                }
+                if pool_id.free_bytes() < needed_mut {
+                    continue;
+                }
                 let (dev_prog, timing) = self.get_or_autotune(kernel, &full_args, &mut_bytes)?;
                 // Dropping the fresh placements returns every timing buffer
                 // to its pool's free list (last-owner Drop).
@@ -2859,6 +2883,12 @@ impl Runtime {
                 let inputs = g.push_op(Op::Stack { ops: ek.loads.clone().into() });
                 let outputs = g.push_op(Op::Stack { ops: ek.stores.clone().into() });
                 g.mint_node(Op::Program { inputs, outputs, info: Box::new((prog, timing)) }, class_of);
+                tuned = true;
+            }
+            if !tuned {
+                return Err(ZyxError::AllocationError(
+                    format!("autotune: no device has enough memory for kernel {}", ek.kernel.name()).into(),
+                ));
             }
         }
 

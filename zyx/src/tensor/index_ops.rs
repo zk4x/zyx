@@ -346,23 +346,18 @@ impl Tensor {
         let is_negative = indices.cmplt(0)?.cast(indices.dtype());
         let indices = indices + is_negative * dim_size;
 
-        // Prepare one-hot along dim
+        // Follow tinygrad's gather: shrink the non-gather dims to the index
+        // shape, transpose the source axis to the end, and select with the
+        // one-hot mask before summing that axis.
+        let dims: Vec<(Dim, Dim)> = index_shape
+            .iter()
+            .enumerate()
+            .map(|(d, &i)| if d == dim { (Dim::from(0), dim_size) } else { (Dim::from(0), i) })
+            .collect();
+        let x = self.shrink(dims)?.unsqueeze(-1)?.transpose(-1, dim as i32)?;
         let one_hot = indices.unsqueeze(-1)?.one_hot_along_dim(dim_size, -1)?;
-
-        // Prepare negative padding for shrink
-        let mut padding = Vec::new();
-        for d in (0..index_shape.len()).rev() {
-            if d == dim {
-                padding.push((0i64, 0i64));
-            } else {
-                padding.push((0i64, -(shape[d] - index_shape[d])));
-            }
-        }
-
-        let x = self.rpad_zeros(padding)?.unsqueeze(-1)?.transpose(-1, dim as i32)?;
-        let result = one_hot.mul(&x).sum_dtype([-1], self.dtype())?;
-
-        Ok(result)
+        let zero = Tensor::from(0).cast(self.dtype());
+        one_hot.select(&x, zero)?.sum_dtype([-1], self.dtype())
     }
 
     /// Copy values from `src` into a copy of `self` along `axis` per `indices`

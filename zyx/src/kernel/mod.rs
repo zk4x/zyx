@@ -3123,7 +3123,12 @@ impl Kernel {
                 // them mistakes symbolic shape expressions (Binary/Cast
                 // over dims) for compute and force-stores pure movement
                 // chains at every broadcast.
-                Op::Reshape { x, .. } | Op::Expand { x, .. } | Op::Narrow { x, .. } => params.push(*x),
+                Op::Reshape { x, .. }
+                | Op::Expand { x, .. }
+                | Op::Narrow { x, .. }
+                | Op::Pad { x, .. }
+                | Op::Permute { x, .. }
+                | Op::Flip { x, .. } => params.push(*x),
                 Op::Reduce { x, .. } => {
                     has_compute = true;
                     params.push(*x);

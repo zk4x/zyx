@@ -671,21 +671,38 @@ struct CachedExpert {
 
 struct ExpertCache {
     budget: usize,
-    tick: u64,
-    entries: HashMap<(usize, u32), (CachedExpert, u64)>,
+    n_layers: usize,
+    layer_next: Vec<usize>,
+    entries: HashMap<(usize, u32), CachedExpert>,
     hits: u64,
     misses: u64,
 }
 
 impl ExpertCache {
-    fn new(budget: usize) -> Self {
+    fn new(budget: usize, n_layers: usize) -> Self {
+        assert!(n_layers > 0, "ExpertCache needs at least one layer");
         Self {
             budget,
-            tick: 0,
+            n_layers,
+            layer_next: vec![0; n_layers],
             entries: HashMap::new(),
             hits: 0,
             misses: 0,
         }
+    }
+
+    /// Slots layer `layer` may admit into, matching strata's per-layer admission:
+    /// `q = slots / n_layers`, layer `l` owns `[l*q, (l+1)*q)` and the last
+    /// layer takes the remainder.
+    fn layer_slot_range(&self, layer: usize) -> (usize, usize) {
+        let q = self.budget / self.n_layers;
+        let lo = layer * q;
+        let hi = if layer == self.n_layers - 1 {
+            self.budget
+        } else {
+            (layer + 1) * q
+        };
+        (lo, hi)
     }
 
     fn get(
@@ -696,24 +713,11 @@ impl ExpertCache {
         dev: Dev,
     ) -> Result<CachedExpert, ZyxError> {
         let key = (layer, expert);
-        self.tick += 1;
-        let tick = self.tick;
-        if let Some((entry, last)) = self.entries.get_mut(&key) {
-            *last = tick;
+        if let Some(entry) = self.entries.get(&key) {
             self.hits += 1;
             return Ok(entry.clone());
         }
         self.misses += 1;
-        if self.entries.len() >= self.budget {
-            if let Some(cold) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, last))| *last)
-                .map(|(k, _)| *k)
-            {
-                self.entries.remove(&cold);
-            }
-        }
         let id = i64::from(expert);
         let gate = host
             .gate
@@ -728,7 +732,11 @@ impl ExpertCache {
             .narrow(0, id * host.down_blocks, host.down_blocks)?
             .to(dev)?;
         let entry = CachedExpert { gate, up, down };
-        self.entries.insert(key, (entry.clone(), tick));
+        let (_, hi) = self.layer_slot_range(layer);
+        if self.layer_next[layer] < hi {
+            self.layer_next[layer] += 1;
+            self.entries.insert(key, entry.clone());
+        }
         Ok(entry)
     }
 }
@@ -1031,17 +1039,25 @@ impl NgramHash {
 
 struct EngramTable {
     blocks: Tensor,
+    lookup_plan: Option<FrozenTape>,
 }
 
 impl EngramTable {
-    fn lookup_blocks(&self, ids: &[u64], dev: Dev) -> Result<Tensor, ZyxError> {
+    fn lookup_blocks(&mut self, ids: &[u64], dev: Dev) -> Result<Tensor, ZyxError> {
         let rows = Tensor::from(ids);
-        let starts = rows.reshape([PLE_HEADS as i64, 1i64])? * 4i64;
-        let offs = Tensor::arange(0i64, 4i64, 1i64)?.reshape([1i64, 4i64])?;
-        let index = (starts + offs)
-            .reshape([PLE_BLOCKS_PER_TOKEN as i64])?
-            .cast(DType::I32);
-        self.blocks.index_select(0, index)?.to(dev)
+        if self.lookup_plan.is_none() {
+            let tape = Tape::new([&self.blocks])?;
+            tape.add(&rows)?;
+            let starts = rows.reshape([PLE_HEADS as i64, 1i64])? * 4i64;
+            let offs = Tensor::arange(0i64, 4i64, 1i64)?.reshape([1i64, 4i64])?;
+            let index = (starts + offs)
+                .reshape([PLE_BLOCKS_PER_TOKEN as i64])?
+                .cast(DType::I32);
+            let gathered = self.blocks.index_select(0, index)?;
+            self.lookup_plan = Some(tape.freeze([&rows], [&gathered])?);
+        }
+        let gathered = self.lookup_plan.as_ref().unwrap().replay([&rows])?.remove(0);
+        gathered.to(dev)
     }
 }
 
@@ -1065,6 +1081,7 @@ fn load_engram<B: AsRef<Path>>(path: B) -> Result<EngramTable, ZyxError> {
     }
     Ok(EngramTable {
         blocks: t.to(Dev::C)?,
+        lookup_plan: None,
     })
 }
 
@@ -1413,6 +1430,7 @@ impl Qwen4 {
             });
         }
 
+        let n_layers = blocks.len();
         Ok(Self {
             dev,
             blocks,
@@ -1420,7 +1438,7 @@ impl Qwen4 {
             emb_blocks_per_token,
             output,
             hc_head,
-            cache: ExpertCache::new(hot_experts),
+            cache: ExpertCache::new(hot_experts, n_layers),
             max_context,
             pos: 0,
             engram,
