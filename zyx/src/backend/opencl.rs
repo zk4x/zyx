@@ -138,8 +138,10 @@ enum Command {
         src_pool: Pool,
         src_buf: ChunkId,
         src_ptr: *const u8,
+        src_offset: usize,
         bytes: Dim,
         dst_buf: ChunkId,
+        dst_offset: usize,
         reply: Sender<Result<(), BackendError>>,
     },
     Compile {
@@ -655,7 +657,7 @@ pub(super) fn ensure_pool_table(config: &OpenCLConfig, debug_dev: bool) -> Resul
                                 }
                                 let _ = reply.send(Ok(ok));
                             }
-                            Command::Copy { src_pool, src_buf, src_ptr, bytes, dst_buf, reply } => {
+                            Command::Copy { src_pool, src_buf, src_ptr, src_offset, bytes, dst_buf, dst_offset, reply } => {
                                 // Blocking: drain every queue (prior launches
                                 // on any queue are ordered before this), run
                                 // the transfer on queue 0, reply after the
@@ -686,8 +688,8 @@ pub(super) fn ensure_pool_table(config: &OpenCLConfig, debug_dev: bool) -> Resul
                                             queues[0].queue,
                                             src_ptr,
                                             dst_ptr,
-                                            0,
-                                            0,
+                                            src_offset,
+                                            dst_offset,
                                             bytes as usize,
                                             0,
                                             ptr::null(),
@@ -702,7 +704,7 @@ pub(super) fn ensure_pool_table(config: &OpenCLConfig, debug_dev: bool) -> Resul
                                             queues[0].queue,
                                             dst_ptr,
                                             CL_BLOCKING,
-                                            0,
+                                            dst_offset,
                                             bytes as usize,
                                             src_ptr.cast(),
                                             0,
@@ -1600,8 +1602,10 @@ impl OpenCLDevice {
                     src_pool: p,
                     src_buf: src_shard.chunk,
                     src_ptr: ptr::null(),
+                    src_offset: src_shard.offset,
                     bytes,
                     dst_buf: dst_shard.chunk,
+                    dst_offset: dst_shard.offset,
                     reply,
                 })?;
             }
@@ -1610,13 +1614,17 @@ impl OpenCLDevice {
                 // source pointer stays valid. The worker never takes it.
                 let host = super::host::pool();
                 let pool = super::lock(Pool::Host, host);
-                let src_ptr = pool.get_buffer(src_shard.chunk).as_ptr();
+                let src_bytes = pool.get_buffer(src_shard.chunk);
+                assert!(src_shard.offset + bytes as usize <= src_bytes.len(), "OpenCL upload source extent exceeded");
+                let src_ptr = unsafe { src_bytes.as_ptr().add(src_shard.offset) };
                 send(Command::Copy {
                     src_pool: Pool::Host,
                     src_buf: src_shard.chunk,
                     src_ptr,
+                    src_offset: 0,
                     bytes,
                     dst_buf: dst_shard.chunk,
+                    dst_offset: dst_shard.offset,
                     reply,
                 })?;
             }
@@ -1629,14 +1637,18 @@ impl OpenCLDevice {
                 // caller-side after the reply).
                 let disk = super::disk::pool();
                 let dpool = super::lock(Pool::Disk, disk);
-                let (ptr, extent) = dpool.mapped_ptr(src_shard.chunk);
-                let n = bytes.min(extent);
+                let (base, extent) = dpool.mapped_ptr(src_shard.chunk);
+                assert!(src_shard.offset + bytes as usize <= extent as usize, "OpenCL disk upload source extent exceeded");
+                let ptr = unsafe { base.add(src_shard.offset) };
+                let n = bytes.min(extent - src_shard.offset as Dim);
                 send(Command::Copy {
                     src_pool: Pool::Disk,
                     src_buf: src_shard.chunk,
                     src_ptr: ptr,
+                    src_offset: 0,
                     bytes: n,
                     dst_buf: dst_shard.chunk,
+                    dst_offset: dst_shard.offset,
                     reply,
                 })?;
             }

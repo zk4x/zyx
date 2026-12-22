@@ -59,10 +59,12 @@ pub(super) fn copy(src: &Placement, dst: &Placement, bytes: Dim) -> Result<(), B
         todo!("host copy of multi-shard destination placement")
     };
     debug_assert_eq!(dst_shard.pool, Pool::Host, "host copy destination is not host-resident");
+    let dst_ptr = unsafe { pool.buffer_ptr_mut(dst_shard.chunk).add(dst_shard.offset) };
     match src_shard.pool {
         Pool::Host => {
-            let src_ptr = pool.get_buffer(src_shard.chunk).as_ptr();
-            let dst_ptr = pool.buffer_ptr_mut(dst_shard.chunk);
+            let src_bytes = pool.get_buffer(src_shard.chunk);
+            assert!(src_shard.offset + bytes as usize <= src_bytes.len(), "host copy source extent exceeded");
+            let src_ptr = unsafe { src_bytes.as_ptr().add(src_shard.offset) };
             unsafe {
                 std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, bytes as usize);
             }
@@ -73,34 +75,33 @@ pub(super) fn copy(src: &Placement, dst: &Placement, bytes: Dim) -> Result<(), B
             // extra element); the extent holds exact tensor bytes only.
             let disk = super::disk::pool();
             let mut dpool = super::lock(Pool::Disk, disk);
-            let n = bytes.min(dpool.buffer_bytes(src_shard.chunk));
-            let dst_ptr = pool.buffer_ptr_mut(dst_shard.chunk);
-            dpool.pool_to_host(src_shard.chunk, unsafe { std::slice::from_raw_parts_mut(dst_ptr, n as usize) })?;
+            let n = (bytes as usize).min(dpool.buffer_bytes(src_shard.chunk) as usize - src_shard.offset);
+            dpool.pool_to_host_at(src_shard.chunk, src_shard.offset, unsafe { std::slice::from_raw_parts_mut(dst_ptr, n) })?;
         }
         Pool::Cuda(id) => {
             // Device-to-host DMA straight into the destination, no
             // staging buffer: the worker drains the stream first, the
             // reply arrives after the data did.
+            assert_eq!(src_shard.offset, 0, "host copy from CUDA with a nonzero source offset");
             let cuda = super::cuda::pool(id)?;
             let mut cpool = super::lock(Pool::Cuda(id), cuda);
-            let dst_ptr = pool.buffer_ptr_mut(dst_shard.chunk);
             cpool.pool_to_host(src_shard.chunk, unsafe { std::slice::from_raw_parts_mut(dst_ptr, bytes as usize) })?;
         }
         Pool::OpenCL(id) => {
             // Device-to-host read straight into the destination, no
             // staging buffer: the worker drains every queue first, the
             // reply arrives after the data did.
+            assert_eq!(src_shard.offset, 0, "host copy from OpenCL with a nonzero source offset");
             let ocl = super::opencl::pool(id)?;
             let mut opool = super::lock(Pool::OpenCL(id), ocl);
-            let dst_ptr = pool.buffer_ptr_mut(dst_shard.chunk);
             opool.pool_to_host(src_shard.chunk, unsafe { std::slice::from_raw_parts_mut(dst_ptr, bytes as usize) })?;
         }
         Pool::TT(id) => {
             // Device DRAM read straight into the destination, no staging
             // buffer: `Pool::TT` chunks are the card's GDDR6, never host memory.
+            assert_eq!(src_shard.offset, 0, "host copy from TT with a nonzero source offset");
             let tt = super::tenstorrent::pool(id)?;
             let mut tpool = super::lock(src_shard.pool, tt);
-            let dst_ptr = pool.buffer_ptr_mut(dst_shard.chunk);
             // SAFETY: the destination is a host chunk of `bytes` bytes (the
             // caller sized the allocation); the read fills at most that much.
             tpool.pool_to_host(src_shard.chunk, unsafe { std::slice::from_raw_parts_mut(dst_ptr, bytes as usize) })?;

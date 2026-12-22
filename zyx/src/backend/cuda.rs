@@ -330,6 +330,7 @@ enum CUDACommand {
     CopyHtoD {
         src: *const u8,
         dst: ChunkId,
+        dst_offset: usize,
         bytes: Dim,
         reply: Sender<Result<(), BackendError>>,
     },
@@ -342,12 +343,15 @@ enum CUDACommand {
         extent: Dim,
         bytes: Dim,
         dst: ChunkId,
+        dst_offset: usize,
         reply: Sender<Result<(), BackendError>>,
     },
     /// Blocking same-device device-to-device copy (single pool).
     CopyDtoD {
         src: ChunkId,
+        src_offset: usize,
         dst: ChunkId,
+        dst_offset: usize,
         bytes: Dim,
         reply: Sender<Result<(), BackendError>>,
     },
@@ -1388,7 +1392,7 @@ fn spawn_worker(
                     })();
                     let _ = reply.send(result);
                 }
-                CUDACommand::CopyHtoD { src, dst, bytes, reply } => {
+                CUDACommand::CopyHtoD { src, dst, dst_offset, bytes, reply } => {
                     let result = (|| -> Result<(), BackendError> {
                         // Sync point: drain first so no in-flight writer
                         // aliases the fresh destination.
@@ -1401,9 +1405,10 @@ fn spawn_worker(
                                 context: "upload into unknown buffer".into(),
                             });
                         };
-                        let bytes = bytes.min(dst_buf.bytes);
+                        assert!(dst_offset + bytes as usize <= dst_buf.bytes as usize, "CUDA upload past destination extent");
+                        let dst_ptr = dst_buf.ptr + dst_offset as u64;
                         if std::env::var("ZYX_DRY_RUN").is_err() {
-                            unsafe { (cuMemcpyHtoDAsync)(dst_buf.ptr, src.cast(), bytes as usize, streams[0].stream) }
+                            unsafe { (cuMemcpyHtoDAsync)(dst_ptr, src.cast(), bytes as usize, streams[0].stream) }
                                 .check(ErrorStatus::MemoryCopyP2P)?;
                             unsafe { (cuStreamSynchronize)(streams[0].stream) }.check(ErrorStatus::MemoryCopyP2P)?;
                         }
@@ -1411,7 +1416,7 @@ fn spawn_worker(
                     })();
                     let _ = reply.send(result);
                 }
-                CUDACommand::CopyDiskToD { ptr, extent, bytes, dst, reply } => {
+                CUDACommand::CopyDiskToD { ptr, extent, bytes, dst, dst_offset, reply } => {
                     let result = (|| -> Result<(), BackendError> {
                         for st in &streams {
                             unsafe { (cuStreamSynchronize)(st.stream) }.check(ErrorStatus::MemoryCopyP2P)?;
@@ -1422,14 +1427,15 @@ fn spawn_worker(
                                 context: "disk upload into unknown buffer".into(),
                             });
                         };
-                        let bytes = bytes.min(dst_buf.bytes);
+                        assert!(dst_offset + bytes as usize <= dst_buf.bytes as usize, "CUDA disk upload past destination extent");
                         // No pinning: the driver rejects registering file
                         // mappings, and async DMA needs none (registration
                         // is bandwidth-only, a measured optimization later).
                         // The caller clamps to the mapped extent already.
                         debug_assert!(bytes <= extent, "disk upload past the mapped extent");
+                        let dst_ptr = dst_buf.ptr + dst_offset as u64;
                         if std::env::var("ZYX_DRY_RUN").is_err() {
-                            unsafe { (cuMemcpyHtoDAsync)(dst_buf.ptr, ptr.cast(), bytes as usize, streams[0].stream) }
+                            unsafe { (cuMemcpyHtoDAsync)(dst_ptr, ptr.cast(), bytes as usize, streams[0].stream) }
                                 .check(ErrorStatus::MemoryCopyP2P)?;
                             unsafe { (cuStreamSynchronize)(streams[0].stream) }.check(ErrorStatus::MemoryCopyP2P)?;
                         }
@@ -1437,13 +1443,17 @@ fn spawn_worker(
                     })();
                     let _ = reply.send(result);
                 }
-                CUDACommand::CopyDtoD { src, dst, bytes, reply } => {
+                CUDACommand::CopyDtoD { src, src_offset, dst, dst_offset, bytes, reply } => {
                     let result = (|| -> Result<(), BackendError> {
                         for st in &streams {
                             unsafe { (cuStreamSynchronize)(st.stream) }.check(ErrorStatus::MemoryCopyP2P)?;
                         }
                         let (src_ptr, dst_ptr) = match (buffers.get(src), buffers.get(dst)) {
-                            (Some(s), Some(d)) => (s.ptr, d.ptr),
+                            (Some(s), Some(d)) => {
+                                assert!(src_offset + bytes as usize <= s.bytes as usize, "CUDA copy past source extent");
+                                assert!(dst_offset + bytes as usize <= d.bytes as usize, "CUDA copy past destination extent");
+                                (s.ptr + src_offset as u64, d.ptr + dst_offset as u64)
+                            }
                             _ => {
                                 return Err(BackendError {
                                     status: ErrorStatus::MemoryCopyP2P,
@@ -2106,7 +2116,16 @@ impl CUDADevice {
         match src_shard.pool {
             p if p == self.memory_pool => {
                 let (reply, reply_rx) = channel();
-                self.tx.send(CUDACommand::CopyDtoD { src: src_shard.chunk, dst: dst_shard.chunk, bytes, reply }).map_err(dead)?;
+                self.tx
+                    .send(CUDACommand::CopyDtoD {
+                        src: src_shard.chunk,
+                        src_offset: src_shard.offset,
+                        dst: dst_shard.chunk,
+                        dst_offset: dst_shard.offset,
+                        bytes,
+                        reply,
+                    })
+                    .map_err(dead)?;
                 reply_rx.recv().map_err(dead_rx)?
             }
             Pool::Host => {
@@ -2114,9 +2133,19 @@ impl CUDADevice {
                 // source pointer stays valid. The worker never takes it.
                 let host = super::host::pool();
                 let pool = super::lock(Pool::Host, host);
-                let src_ptr = pool.get_buffer(src_shard.chunk).as_ptr();
+                let src_bytes = pool.get_buffer(src_shard.chunk);
+                assert!(src_shard.offset + bytes as usize <= src_bytes.len(), "CUDA upload source extent exceeded");
+                let src_ptr = unsafe { src_bytes.as_ptr().add(src_shard.offset) };
                 let (reply, reply_rx) = channel();
-                self.tx.send(CUDACommand::CopyHtoD { src: src_ptr, dst: dst_shard.chunk, bytes, reply }).map_err(dead)?;
+                self.tx
+                    .send(CUDACommand::CopyHtoD {
+                        src: src_ptr,
+                        dst: dst_shard.chunk,
+                        dst_offset: dst_shard.offset,
+                        bytes,
+                        reply,
+                    })
+                    .map_err(dead)?;
                 reply_rx.recv().map_err(dead_rx)?
             }
             #[cfg(unix)]
@@ -2128,10 +2157,21 @@ impl CUDADevice {
                 // extent.
                 let disk = super::disk::pool();
                 let dpool = super::lock(Pool::Disk, disk);
-                let (ptr, extent) = dpool.mapped_ptr(src_shard.chunk);
-                let n = bytes.min(extent);
+                let (base, extent) = dpool.mapped_ptr(src_shard.chunk);
+                assert!(src_shard.offset + bytes as usize <= extent as usize, "CUDA disk upload source extent exceeded");
+                let ptr = unsafe { base.add(src_shard.offset) };
+                let n = bytes.min(extent - src_shard.offset as Dim);
                 let (reply, reply_rx) = channel();
-                self.tx.send(CUDACommand::CopyDiskToD { ptr, extent, bytes: n, dst: dst_shard.chunk, reply }).map_err(dead)?;
+                self.tx
+                    .send(CUDACommand::CopyDiskToD {
+                        ptr,
+                        extent,
+                        bytes: n,
+                        dst: dst_shard.chunk,
+                        dst_offset: dst_shard.offset,
+                        reply,
+                    })
+                    .map_err(dead)?;
 
                 reply_rx.recv().map_err(dead_rx)?
             }

@@ -429,6 +429,7 @@ enum VulkanCommand {
         src_ptr: *const u8,
         bytes: usize,
         dst_buf: ChunkId,
+        dst_offset: usize,
         reply: Sender<Result<(), BackendError>>,
     },
     /// Blocking read-back: the reply is sent after the data arrived in host
@@ -436,6 +437,7 @@ enum VulkanCommand {
     /// every in-flight batch is drained first.
     PoolToHost {
         src: ChunkId,
+        src_offset: usize,
         dst: *mut u8,
         bytes: usize,
         reply: Sender<Result<(), BackendError>>,
@@ -574,8 +576,13 @@ impl VulkanMemoryPool {
     }
     /// Blocking read-back (sync point).
     pub(super) fn pool_to_host(&mut self, src: ChunkId, dst: &mut [u8]) -> Result<(), BackendError> {
+        self.pool_to_host_at(src, 0, dst)
+    }
+    pub(super) fn pool_to_host_at(&mut self, src: ChunkId, src_offset: usize, dst: &mut [u8]) -> Result<(), BackendError> {
         let (reply, rx) = channel();
-        self.tx.send(VulkanCommand::PoolToHost { src, dst: dst.as_mut_ptr(), bytes: dst.len(), reply }).unwrap();
+        self.tx
+            .send(VulkanCommand::PoolToHost { src, src_offset, dst: dst.as_mut_ptr(), bytes: dst.len(), reply })
+            .unwrap();
         rx.recv().unwrap()
     }
 }
@@ -673,12 +680,12 @@ impl VulkanDevice {
                 let Pool::Vulkan(id) = p else {
                     unreachable!("Vulkan copy source pool is not Vulkan")
                 };
-                super::lock(self.memory_pool, pool(id)?).pool_to_host(src_shard.chunk, stage_slice)?;
+                super::lock(self.memory_pool, pool(id)?).pool_to_host_at(src_shard.chunk, src_shard.offset, stage_slice)?;
             }
             Pool::Host => {
                 let src_bytes = hpool.get_buffer(src_shard.chunk);
-                debug_assert!(src_bytes.len() >= n, "Vulkan copy source host buffer is short");
-                unsafe { std::ptr::copy_nonoverlapping(src_bytes.as_ptr(), stage_ptr, n) };
+                assert!(src_shard.offset + n <= src_bytes.len(), "Vulkan copy source host buffer is short");
+                unsafe { std::ptr::copy_nonoverlapping(src_bytes.as_ptr().add(src_shard.offset), stage_ptr, n) };
             }
             #[cfg(unix)]
             Pool::Disk => {
@@ -687,8 +694,10 @@ impl VulkanDevice {
                 // caller-side with the plan's deaths).
                 let disk = super::disk::pool();
                 let dpool = super::lock(Pool::Disk, disk);
-                let (ptr, extent) = dpool.mapped_ptr(src_shard.chunk);
-                let m = bytes.min(extent);
+                let (base, extent) = dpool.mapped_ptr(src_shard.chunk);
+                assert!(src_shard.offset + n <= extent as usize, "Vulkan disk copy source extent exceeded");
+                let ptr = unsafe { base.add(src_shard.offset) };
+                let m = bytes.min(extent - src_shard.offset as Dim);
                 debug_assert!(m >= 0, "Vulkan copy mapped extent is negative");
                 unsafe { std::ptr::copy_nonoverlapping(ptr, stage_ptr, m as usize) };
             }
@@ -696,11 +705,14 @@ impl VulkanDevice {
             Pool::Disk => todo!("Vulkan copy from disk on windows"),
             p => {
                 // Other device pools read back through their own ordered path.
+                assert_eq!(src_shard.offset, 0, "Vulkan copy from {p:?} with a nonzero source offset");
                 p.pool_to_host(src_shard.chunk, stage_slice)?;
             }
         }
         let (reply, reply_rx) = channel();
-        self.tx.send(VulkanCommand::Copy { src_ptr: stage_ptr, bytes: n, dst_buf: dst_shard.chunk, reply }).map_err(dead)?;
+        self.tx
+            .send(VulkanCommand::Copy { src_ptr: stage_ptr, bytes: n, dst_buf: dst_shard.chunk, dst_offset: dst_shard.offset, reply })
+            .map_err(dead)?;
         let out = reply_rx.recv().map_err(dead_rx)?;
         // Staging is caller-owned: release it through the held guard
         // (Pool::release would re-lock the held host pool).
@@ -2020,7 +2032,7 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                             }
                             let _ = reply.send(Ok(ok));
                         }
-                        VulkanCommand::Copy { src_ptr, bytes, dst_buf, reply } => {
+                        VulkanCommand::Copy { src_ptr, bytes, dst_buf, dst_offset, reply } => {
                             // Host-mapped memcpy done on the worker. Full
                             // sync point (like PoolToHost): the destination
                             // chunk may have been claimed from the free
@@ -2073,14 +2085,15 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                                 free_set.entry(reserved(buffers[id].bytes)).or_default().push(id);
                             }
                             let VulkanBuffer { ptr, .. } = buffers[dst_buf];
-                            unsafe { std::ptr::copy_nonoverlapping(src_ptr, ptr, bytes) };
+                            assert!(dst_offset + bytes <= buffers[dst_buf].bytes, "Vulkan copy past destination extent");
+                            unsafe { std::ptr::copy_nonoverlapping(src_ptr, ptr.add(dst_offset), bytes) };
                             // No release here: the caller releases the
                             // staging chunk after the reply, holding the
                             // host lock throughout (releasing here would
                             // deadlock on the caller's held lock).
                             let _ = reply.send(Ok(()));
                         }
-                        VulkanCommand::PoolToHost { src, dst, bytes, reply } => {
+                        VulkanCommand::PoolToHost { src, src_offset, dst, bytes, reply } => {
                             // Sync point: submit everything pending, drain all
                             // in-flight batches, surface async submission
                             // errors, then read back.
@@ -2128,7 +2141,8 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                                 continue;
                             }
                             let VulkanBuffer { ptr, .. } = buffers[src];
-                            unsafe { std::ptr::copy_nonoverlapping(ptr, dst, bytes) };
+                            assert!(src_offset + bytes <= buffers[src].bytes, "Vulkan readback past source extent");
+                            unsafe { std::ptr::copy_nonoverlapping(ptr.add(src_offset), dst, bytes) };
                             let _ = reply.send(Ok(()));
                         }
                         VulkanCommand::Compile { kernel, debug_asm: _debug_asm, reply } => {

@@ -585,19 +585,41 @@ impl TTDevice {
             todo!("TT copy of multi-shard destination placement")
         };
         debug_assert_eq!(dst_shard.pool, self.memory_pool, "TT copy destination is not on this device");
-        debug_assert_eq!(src_shard.offset, 0, "TT copy source has a nonzero offset");
-        debug_assert_eq!(dst_shard.offset, 0, "TT copy destination has a nonzero offset");
-        if src_shard.pool == self.memory_pool {
-            // Same device: a placement copy is a no-op (the chunk is the same).
-            return Ok(());
-        }
-        let mut buf = vec![0u8; bytes as usize];
-        src_shard.pool.pool_to_host(src_shard.chunk, &mut buf)?;
         let Pool::TT(dev_id) = self.memory_pool else {
             unreachable!("TT device carries {:?}, not a TT pool", self.memory_pool)
         };
+        if src_shard.pool == self.memory_pool {
+            if src_shard.chunk == dst_shard.chunk && src_shard.offset == dst_shard.offset {
+                return Ok(());
+            }
+            let mut buf = vec![0u8; bytes as usize];
+            let mut tpool = super::lock(self.memory_pool, pool(dev_id)?);
+            tpool.read_at(src_shard.chunk, src_shard.offset, &mut buf)?;
+            tpool.write_at(dst_shard.chunk, dst_shard.offset, &buf)?;
+            return Ok(());
+        }
+        let mut buf = vec![0u8; bytes as usize];
+        match src_shard.pool {
+            Pool::Host => {
+                let host = super::host::pool();
+                let hpool = super::lock(Pool::Host, host);
+                let src = hpool.get_buffer(src_shard.chunk);
+                assert!(src_shard.offset + bytes as usize <= src.len(), "TT copy source host buffer is short");
+                buf.copy_from_slice(&src[src_shard.offset..src_shard.offset + bytes as usize]);
+            }
+            #[cfg(unix)]
+            Pool::Disk => {
+                let disk = super::disk::pool();
+                let mut dpool = super::lock(Pool::Disk, disk);
+                dpool.pool_to_host_at(src_shard.chunk, src_shard.offset, &mut buf)?;
+            }
+            p => {
+                assert_eq!(src_shard.offset, 0, "TT copy from {p:?} with a nonzero source offset");
+                p.pool_to_host(src_shard.chunk, &mut buf)?;
+            }
+        }
         let mut tpool = super::lock(self.memory_pool, pool(dev_id)?);
-        tpool.host_to_pool(&buf, dst_shard.chunk)
+        tpool.write_at(dst_shard.chunk, dst_shard.offset, &buf)
     }
 
     /// Schedule a command run for a Tenstorrent device. A slot dies at its

@@ -341,7 +341,11 @@ impl WGPUMemoryPool {
     #[allow(clippy::unnecessary_box_returns)]
     #[allow(clippy::unnecessary_wraps)]
     pub fn pool_to_host(&mut self, src: ChunkId, dst: &mut [u8]) -> Result<(), BackendError> {
+        self.pool_to_host_at(src, 0, dst)
+    }
+    pub fn pool_to_host_at(&mut self, src: ChunkId, src_offset: usize, dst: &mut [u8]) -> Result<(), BackendError> {
         // Get the source buffer
+        assert!(src_offset + dst.len() <= self.buffers[src].bytes as usize, "WGPU readback past source extent");
         let src = &self.buffers[src].buffer;
 
         // Create a temporary download buffer to receive data from the GPU
@@ -359,7 +363,7 @@ impl WGPUMemoryPool {
         // Copy data from the source buffer to the download buffer
         encoder.copy_buffer_to_buffer(
             src,
-            0, // Start at the beginning of the source buffer
+            src_offset as u64,
             &download_buffer,
             0,                // Start at the beginning of the destination buffer
             dst.len() as u64, // The number of bytes to copy
@@ -511,12 +515,12 @@ impl WGPUDevice {
                 let Pool::WGPU(id) = p else {
                     unreachable!("WGPU copy source pool is not WGPU")
                 };
-                super::lock(self.memory_pool, pool(id)?).pool_to_host(src_shard.chunk, stage_slice)?;
+                super::lock(self.memory_pool, pool(id)?).pool_to_host_at(src_shard.chunk, src_shard.offset, stage_slice)?;
             }
             Pool::Host => {
                 let src_bytes = hpool.get_buffer(src_shard.chunk);
-                debug_assert!(src_bytes.len() >= n, "WGPU copy source host buffer is short");
-                unsafe { std::ptr::copy_nonoverlapping(src_bytes.as_ptr(), stage_ptr, n) };
+                assert!(src_shard.offset + n <= src_bytes.len(), "WGPU copy source host buffer is short");
+                unsafe { std::ptr::copy_nonoverlapping(src_bytes.as_ptr().add(src_shard.offset), stage_ptr, n) };
             }
             #[cfg(unix)]
             Pool::Disk => {
@@ -525,8 +529,10 @@ impl WGPUDevice {
                 // caller-side with the plan's deaths).
                 let disk = super::disk::pool();
                 let dpool = super::lock(Pool::Disk, disk);
-                let (ptr, extent) = dpool.mapped_ptr(src_shard.chunk);
-                let m = bytes.min(extent);
+                let (base, extent) = dpool.mapped_ptr(src_shard.chunk);
+                assert!(src_shard.offset + n <= extent as usize, "WGPU disk copy source extent exceeded");
+                let ptr = unsafe { base.add(src_shard.offset) };
+                let m = bytes.min(extent - src_shard.offset as Dim);
                 debug_assert!(m >= 0, "WGPU copy mapped extent is negative");
                 unsafe { std::ptr::copy_nonoverlapping(ptr, stage_ptr, m as usize) };
             }
@@ -534,6 +540,7 @@ impl WGPUDevice {
             Pool::Disk => todo!("WGPU copy from disk on windows"),
             p => {
                 // Other device pools read back through their own ordered path.
+                assert_eq!(src_shard.offset, 0, "WGPU copy from {p:?} with a nonzero source offset");
                 p.pool_to_host(src_shard.chunk, stage_slice)?;
             }
         }
@@ -541,7 +548,7 @@ impl WGPUDevice {
             unreachable!("WGPU copy destination pool is not WGPU")
         };
         let dst_pool = super::lock(self.memory_pool, pool(id)?);
-        self.queue.write_buffer(&dst_pool.buffers[dst_shard.chunk].buffer, 0, stage_slice);
+        self.queue.write_buffer(&dst_pool.buffers[dst_shard.chunk].buffer, dst_shard.offset as u64, stage_slice);
         // Staging is caller-owned: release it through the held guard
         // (Pool::release would re-lock the held host pool).
         hpool.release(stage);

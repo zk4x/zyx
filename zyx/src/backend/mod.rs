@@ -36,7 +36,7 @@ use crate::{
 };
 use nanoserde::{DeBin, DeBinErr, DeJson, SerBin};
 use std::sync::{Mutex, OnceLock};
-use std::{hash::BuildHasherDefault, sync::Arc, time::Instant};
+use std::{hash::BuildHasherDefault, mem::ManuallyDrop, sync::Arc, time::Instant};
 
 mod c;
 mod cuda;
@@ -1036,10 +1036,25 @@ fn allocate_pair(src_pool: Pool, dst_pool: Pool, bytes: Dim) -> Option<(Arc<Plac
     Some((make(src_pool)?, make(dst_pool)?))
 }
 
-fn copy_to_placement(src: &Arc<Placement>, dst: &Arc<Placement>, bytes: Dim) -> Result<(), BackendError> {
-    let [dst_shard] = &dst.shards[..] else {
-        todo!("copy timing of multi-shard destination placement")
+pub(crate) fn copy_to_placement(src: &Arc<Placement>, dst: &Arc<Placement>, bytes: Dim) -> Result<(), BackendError> {
+    let [src_shard] = &src.shards[..] else {
+        todo!("copy of multi-shard source placement")
     };
+    let [dst_shard] = &dst.shards[..] else {
+        todo!("copy of multi-shard destination placement")
+    };
+    copy_shards(*src_shard, *dst_shard, bytes)
+}
+
+/// Copy `bytes` from `src_shard` to `dst_shard`, honoring each shard's byte
+/// offset. The placements are borrowed as shards so no ownership release runs.
+pub(crate) fn copy_shards(src_shard: Shard, dst_shard: Shard, bytes: Dim) -> Result<(), BackendError> {
+    let src_owned = ManuallyDrop::new(Placement { shards: vec![src_shard] });
+    let dst_owned = ManuallyDrop::new(Placement { shards: vec![dst_shard] });
+    // SAFETY: `ManuallyDrop` is repr(transparent); the references never escape
+    // this call and the inner Placement is never dropped here.
+    let src = unsafe { &*(&src_owned as *const ManuallyDrop<Placement>).cast::<Placement>() };
+    let dst = unsafe { &*(&dst_owned as *const ManuallyDrop<Placement>).cast::<Placement>() };
     match dst_shard.pool {
         Pool::Host => host::copy(src, dst, bytes),
         Pool::Cuda(id) => {
@@ -1062,7 +1077,7 @@ fn copy_to_placement(src: &Arc<Placement>, dst: &Arc<Placement>, bytes: Dim) -> 
             let dev = dlock(Dev::TT(id), device);
             dev.copy(src, dst, bytes)
         }
-        Pool::Disk => todo!("copy timing into the disk pool"),
+        Pool::Disk => todo!("copy into the disk pool"),
         #[cfg(feature = "wgpu")]
         Pool::WGPU(id) => {
             let device = wgpu::device(id)?;

@@ -3285,6 +3285,74 @@ impl Runtime {
     /// Returns [`ZyxError::DTypeError`] if the dtypes do not match.
     ///
     /// Returns [`ZyxError::ShapeError`] if the shapes do not match.
+    /// Resolve a realized leaf or a contiguous axis-0 narrow view of one to
+    /// its single backing shard, with the view's absolute byte offset and
+    /// byte length. Returns `None` for any other shape of computation so the
+    /// caller can fall back to the kernel store path.
+    fn resolve_contiguous_shard(&self, tid: TensorId) -> Option<(Shard, Dim)> {
+        let dtype = self.dtype(tid);
+        if dtype.bit_size() % 8 != 0 {
+            return None;
+        }
+        let elem_bytes = (dtype.bit_size() / 8) as Dim;
+        let shape = self.resolve_shape(tid);
+        let numel = shape.iter().try_fold(1i64, |a, &b| a.checked_mul(b))?;
+        let bytes = numel.checked_mul(elem_bytes)?;
+        match &self.tensors[tid] {
+            TensorData::Leaf { buffer, .. } | TensorData::GraphLeaf { buffer, .. } => {
+                let [s] = &buffer.shards[..] else { return None };
+                return Some((Shard { pool: s.pool, chunk: s.chunk, offset: s.offset, len: bytes as usize }, bytes));
+            }
+            TensorData::Eager { kernel_id, op_id, .. } | TensorData::Promoted { kernel_id, op_id, .. } => {
+                let kernel_id = *kernel_id;
+                let mut cur = *op_id;
+                let kernel = &self.kernels[kernel_id].kernel;
+                let loads = &self.kernels[kernel_id].loads;
+                let mut base: Option<TensorId> = None;
+                for &t in loads {
+                    if let Some(_b) = self.leaf_buffer(t) {
+                        if base.is_some() {
+                            return None;
+                        }
+                        base = Some(t);
+                    } else if matches!(self.tensors[t], TensorData::Symbolic { .. }) {
+                        return None;
+                    } else {
+                        return None;
+                    }
+                }
+                let base = base?;
+                let base_buf = self.leaf_buffer(base)?;
+                let [bs] = &base_buf.shards[..] else { return None };
+                let base_shape = self.resolve_shape(base);
+                if base_shape.is_empty() {
+                    return None;
+                }
+                let row_stride = base_shape[1..].iter().try_fold(1i64, |a, &b| a.checked_mul(b))?;
+                let mut off_rows = 0i64;
+                for _ in 0..1000 {
+                    match kernel.ops[cur].op {
+                        Op::Param { .. } => break,
+                        Op::Narrow { x, axis: 0, start, .. } => {
+                            let st = kernel.resolve_const(start)?.as_dim()?;
+                            off_rows = off_rows.checked_add(st)?;
+                            cur = x;
+                        }
+                        Op::Reshape { x, .. } => cur = x,
+                        _ => return None,
+                    }
+                }
+                let byte_off = off_rows.checked_mul(row_stride)?.checked_mul(elem_bytes)?;
+                let abs_off = usize::try_from(byte_off).ok()?.checked_add(bs.offset)?;
+                if abs_off.checked_add(usize::try_from(bytes).ok()?)? > bs.offset.checked_add(bs.len)? {
+                    return None;
+                }
+                Some((Shard { pool: bs.pool, chunk: bs.chunk, offset: abs_off, len: bytes as usize }, bytes))
+            }
+            _ => None,
+        }
+    }
+
     pub fn assign(&mut self, dst: TensorId, src: TensorId) -> Result<(), ZyxError> {
         #[cfg(feature = "debug_tensor_op")]
         println!("runtime::assign(dst={dst}, src={src})");
@@ -3501,6 +3569,27 @@ impl Runtime {
             }
             TensorData::Eager { .. } | TensorData::Leaf { .. } | TensorData::PendingLeaf { .. } | TensorData::Symbolic { .. } => {
             }
+        }
+        // Direct cross-pool / offset copy into an already-realized backing
+        // buffer: a realized leaf or a contiguous narrow view of one on each
+        // side. This is the expert-slot fill path (mmap-backed Disk tensor
+        // slice straight into a device slot slice) and avoids materializing
+        // either side through a kernel or host staging buffer.
+        if let (Some((src_shard, src_bytes)), Some((dst_shard, dst_bytes))) =
+            (self.resolve_contiguous_shard(src), self.resolve_contiguous_shard(dst))
+            && src_bytes == dst_bytes
+        {
+            if src_shard.pool == dst_shard.pool && src_shard.chunk == dst_shard.chunk {
+                let s0 = src_shard.offset;
+                let s1 = s0 + src_shard.len;
+                let d0 = dst_shard.offset;
+                let d1 = d0 + dst_shard.len;
+                if s0 < d1 && d0 < s1 {
+                    return Err(ZyxError::shape_error("assign: src and dst overlap in the same buffer".into()));
+                }
+            }
+            crate::backend::copy_shards(src_shard, dst_shard, dst_bytes)?;
+            return Ok(());
         }
         // Merge dst's (movement-only) kernel ops into src's kernel, then store
         // src's value into dst's base buffer in-place. A Leaf src has no

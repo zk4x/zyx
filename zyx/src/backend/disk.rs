@@ -166,22 +166,33 @@ impl DiskMemoryPool {
     /// Windows has no mapping: falls back to positional reads.
     #[allow(clippy::needless_pass_by_ref_mut)]
     pub fn pool_to_host(&mut self, src: ChunkId, dst: &mut [u8]) -> Result<(), BackendError> {
+        self.pool_to_host_at(src, 0, dst)
+    }
+
+    /// Read a byte range starting at `offset` in a disk buffer into host memory.
+    #[allow(clippy::needless_pass_by_ref_mut)]
+    pub fn pool_to_host_at(&mut self, src: ChunkId, offset: usize, dst: &mut [u8]) -> Result<(), BackendError> {
         let buffer = &self.buffers[src];
-        debug_assert!(
-            dst.len() as Dim <= buffer.bytes,
-            "disk read of {} bytes exceeds buffer extent of {} bytes",
+        assert!(
+            offset + dst.len() <= buffer.bytes as usize,
+            "disk read of {} bytes at offset {} exceeds buffer extent of {} bytes",
             dst.len(),
+            offset,
             buffer.bytes
         );
         #[cfg(unix)]
         {
             let mapping = self.mappings.get(&buffer.path).expect("disk: read from unmapped file");
             debug_assert!(
-                buffer.offset_bytes as usize + dst.len() <= mapping.len,
+                buffer.offset_bytes as usize + offset + dst.len() <= mapping.len,
                 "disk read runs past the end of the mapped file"
             );
             unsafe {
-                core::ptr::copy_nonoverlapping(mapping.base.add(buffer.offset_bytes as usize), dst.as_mut_ptr(), dst.len());
+                core::ptr::copy_nonoverlapping(
+                    mapping.base.add(buffer.offset_bytes as usize + offset),
+                    dst.as_mut_ptr(),
+                    dst.len(),
+                );
             }
             Ok(())
         }
@@ -189,7 +200,7 @@ impl DiskMemoryPool {
         {
             let f = File::open(&buffer.path).unwrap();
             let result = (|| -> io::Result<()> {
-                let mut off = buffer.offset_bytes;
+                let mut off = buffer.offset_bytes + offset as u64;
                 let mut remaining = dst;
                 while !remaining.is_empty() {
                     let n = f.seek_read(remaining, off)?;

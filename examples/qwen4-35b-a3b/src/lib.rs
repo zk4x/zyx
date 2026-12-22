@@ -596,6 +596,87 @@ struct ExpertHost {
     gate_blocks: i64,
     up_blocks: i64,
     down_blocks: i64,
+    gate_row_bytes: i64,
+    up_row_bytes: i64,
+    down_row_bytes: i64,
+    gate_off: i64,
+    up_off: i64,
+    down_off: i64,
+    gate_bytes: i64,
+    up_bytes: i64,
+    down_bytes: i64,
+    slot_stride: i64,
+}
+
+impl ExpertHost {
+    fn new(
+        gate: Tensor,
+        up: Tensor,
+        down: Tensor,
+        gate_qdtype: QDType,
+        up_qdtype: QDType,
+        down_qdtype: QDType,
+        gate_blocks: i64,
+        up_blocks: i64,
+        down_blocks: i64,
+        gate_row_bytes: i64,
+        up_row_bytes: i64,
+        down_row_bytes: i64,
+    ) -> Self {
+        let gate_bytes = gate_blocks * gate_row_bytes;
+        let up_bytes = up_blocks * up_row_bytes;
+        let down_bytes = down_blocks * down_row_bytes;
+        let gate_off = 0;
+        let up_off = gate_bytes;
+        let down_off = gate_off + gate_bytes + up_bytes;
+        let blob = down_off + down_bytes;
+        let slot_stride = (blob + 255) / 256 * 256;
+        Self {
+            gate,
+            up,
+            down,
+            gate_qdtype,
+            up_qdtype,
+            down_qdtype,
+            gate_blocks,
+            up_blocks,
+            down_blocks,
+            gate_row_bytes,
+            up_row_bytes,
+            down_row_bytes,
+            gate_off,
+            up_off,
+            down_off,
+            gate_bytes,
+            up_bytes,
+            down_bytes,
+            slot_stride,
+        }
+    }
+
+    /// Fill `slot` in the single persistent slot allocation with expert `expert`,
+    /// copying gate/up/down straight from the mmap-backed host tensors into the
+    /// strata blob layout `[gate | up | down]`.
+    fn fill_slot(&self, slots: &Tensor, slot: usize, expert: u32) -> Result<(), ZyxError> {
+        let id = i64::from(expert);
+        let base = slot as i64 * self.slot_stride;
+        let dst_gate = slots
+            .narrow(0, base + self.gate_off, self.gate_bytes)?
+            .reshape([self.gate_blocks, self.gate_row_bytes])?;
+        let src_gate = self.gate.narrow(0, id * self.gate_blocks, self.gate_blocks)?;
+        dst_gate.assign(&src_gate)?;
+        let dst_up = slots
+            .narrow(0, base + self.up_off, self.up_bytes)?
+            .reshape([self.up_blocks, self.up_row_bytes])?;
+        let src_up = self.up.narrow(0, id * self.up_blocks, self.up_blocks)?;
+        dst_up.assign(&src_up)?;
+        let dst_down = slots
+            .narrow(0, base + self.down_off, self.down_bytes)?
+            .reshape([self.down_blocks, self.down_row_bytes])?;
+        let src_down = self.down.narrow(0, id * self.down_blocks, self.down_blocks)?;
+        dst_down.assign(&src_down)?;
+        Ok(())
+    }
 }
 
 struct Moe {
@@ -621,22 +702,35 @@ impl Moe {
         x_after_attn: &Tensor,
         w_ffn: &Tensor,
         weights: &Tensor,
-        experts: &[CachedExpert],
+        slots: &Tensor,
+        slot_ids: &[Tensor],
     ) -> Result<Tensor, ZyxError> {
         let mut routed: Option<Tensor> = None;
-        for (i, e) in experts.iter().enumerate() {
+        for (i, slot_id) in slot_ids.iter().enumerate() {
+            let base = slot_id.clone() * self.host.slot_stride;
+            let gate_blocks = slots
+                .narrow(0, base.clone() + self.host.gate_off, self.host.gate_bytes)?
+                .reshape([self.host.gate_blocks, self.host.gate_row_bytes])?;
+            let up_base = slot_id.clone() * self.host.slot_stride;
+            let up_blocks = slots
+                .narrow(0, up_base + self.host.up_off, self.host.up_bytes)?
+                .reshape([self.host.up_blocks, self.host.up_row_bytes])?;
+            let down_base = slot_id.clone() * self.host.slot_stride;
+            let down_blocks = slots
+                .narrow(0, down_base + self.host.down_off, self.host.down_bytes)?
+                .reshape([self.host.down_blocks, self.host.down_row_bytes])?;
             let gate_w = QWeight {
-                blocks: e.gate.clone(),
+                blocks: gate_blocks,
                 qdtype: self.host.gate_qdtype,
                 shape: vec![EXPERT_FF, HIDDEN],
             };
             let up_w = QWeight {
-                blocks: e.up.clone(),
+                blocks: up_blocks,
                 qdtype: self.host.up_qdtype,
                 shape: vec![EXPERT_FF, HIDDEN],
             };
             let down_w = QWeight {
-                blocks: e.down.clone(),
+                blocks: down_blocks,
                 qdtype: self.host.down_qdtype,
                 shape: vec![HIDDEN, EXPERT_FF],
             };
@@ -662,33 +756,33 @@ impl Moe {
     }
 }
 
-#[derive(Clone)]
-struct CachedExpert {
-    gate: Tensor,
-    up: Tensor,
-    down: Tensor,
-}
-
 struct ExpertCache {
     budget: usize,
     n_layers: usize,
     layer_next: Vec<usize>,
-    entries: HashMap<(usize, u32), CachedExpert>,
+    entries: HashMap<(usize, u32), usize>,
+    slots: Tensor,
     hits: u64,
     misses: u64,
 }
 
 impl ExpertCache {
-    fn new(budget: usize, n_layers: usize) -> Self {
+    fn new(budget: usize, n_layers: usize, slot_stride: i64, dev: Dev) -> Result<Self, ZyxError> {
         assert!(n_layers > 0, "ExpertCache needs at least one layer");
-        Self {
+        let total_slots = budget + EXPERT_USED;
+        let total_bytes = total_slots as i64 * slot_stride;
+        let slots = Tensor::zeros([total_bytes], DType::U8)
+            .contiguous()?
+            .to(dev)?;
+        Ok(Self {
             budget,
             n_layers,
             layer_next: vec![0; n_layers],
             entries: HashMap::new(),
+            slots,
             hits: 0,
             misses: 0,
-        }
+        })
     }
 
     /// Slots layer `layer` may admit into, matching strata's per-layer admission:
@@ -710,34 +804,27 @@ impl ExpertCache {
         layer: usize,
         expert: u32,
         host: &ExpertHost,
-        dev: Dev,
-    ) -> Result<CachedExpert, ZyxError> {
+        scratch_index: usize,
+    ) -> Result<usize, ZyxError> {
         let key = (layer, expert);
-        if let Some(entry) = self.entries.get(&key) {
+        if let Some(&slot) = self.entries.get(&key) {
             self.hits += 1;
-            return Ok(entry.clone());
+            return Ok(slot);
         }
         self.misses += 1;
-        let id = i64::from(expert);
-        let gate = host
-            .gate
-            .narrow(0, id * host.gate_blocks, host.gate_blocks)?
-            .to(dev)?;
-        let up = host
-            .up
-            .narrow(0, id * host.up_blocks, host.up_blocks)?
-            .to(dev)?;
-        let down = host
-            .down
-            .narrow(0, id * host.down_blocks, host.down_blocks)?
-            .to(dev)?;
-        let entry = CachedExpert { gate, up, down };
         let (_, hi) = self.layer_slot_range(layer);
-        if self.layer_next[layer] < hi {
+        let slot = if self.layer_next[layer] < hi {
+            let slot = self.layer_next[layer];
             self.layer_next[layer] += 1;
-            self.entries.insert(key, entry.clone());
-        }
-        Ok(entry)
+            self.entries.insert(key, slot);
+            slot
+        } else {
+            // Per-layer quota full: keep every resident expert and overwrite
+            // one of the shared miss slots in place in the same allocation.
+            self.budget + scratch_index
+        };
+        host.fill_slot(&self.slots, slot, expert)?;
+        Ok(slot)
     }
 }
 
@@ -918,8 +1005,20 @@ impl Block {
         h_ffn: &Tensor,
         w_ffn: &Tensor,
         weights: &Tensor,
-        experts: &[CachedExpert],
+        slots: &Tensor,
+        slot_ids: &[usize],
     ) -> Result<Tensor, ZyxError> {
+        let mut unique_slot_vars: Vec<(usize, Tensor)> = Vec::new();
+        let mut slot_vars: Vec<Tensor> = Vec::with_capacity(slot_ids.len());
+        for &s in slot_ids {
+            if let Some((_, v)) = unique_slot_vars.iter().find(|(u, _)| *u == s) {
+                slot_vars.push(v.clone());
+            } else {
+                let v = Tensor::variable(s as i64);
+                unique_slot_vars.push((s, v.clone()));
+                slot_vars.push(v);
+            }
+        }
         if let Some(plan) = &self.moe_plan {
             eprintln!("[qwen4] forward_moe replay start");
             let mut inputs = vec![
@@ -927,11 +1026,10 @@ impl Block {
                 h_ffn.clone(),
                 w_ffn.clone(),
                 weights.clone(),
+                slots.clone(),
             ];
-            for e in experts {
-                inputs.push(e.gate.clone());
-                inputs.push(e.up.clone());
-                inputs.push(e.down.clone());
+            for &(s, _) in &unique_slot_vars {
+                inputs.push(Tensor::variable(s as i64));
             }
             let res = plan.replay(inputs.iter())?;
             eprintln!("[qwen4] forward_moe replay done");
@@ -945,18 +1043,17 @@ impl Block {
             h_ffn.clone(),
             w_ffn.clone(),
             weights.clone(),
+            slots.clone(),
         ];
-        for e in experts {
-            inputs.push(e.gate.clone());
-            inputs.push(e.up.clone());
-            inputs.push(e.down.clone());
+        for (_, v) in &unique_slot_vars {
+            inputs.push(v.clone());
         }
-        for t in &inputs {
+        for t in &inputs[..5] {
             tape.add(t)?;
         }
         let out = self
             .moe
-            .compute(h_ffn, x_after_attn, w_ffn, weights, experts)?;
+            .compute(h_ffn, x_after_attn, w_ffn, weights, slots, &slot_vars)?;
         eprintln!("[qwen4] forward_moe compute done");
         eprintln!("[qwen4] forward_moe freeze start");
         let plan = tape.freeze(inputs.iter(), [&out])?;
@@ -1146,7 +1243,7 @@ impl Qwen4 {
         fn take_expert(
             host: &mut HashMap<String, Tensor>,
             name: &str,
-        ) -> Result<(Tensor, QDType, i64), ZyxError> {
+        ) -> Result<(Tensor, QDType, i64, i64), ZyxError> {
             let t = host.remove(name).ok_or_else(|| {
                 ZyxError::parse_error(format!("gguf is missing tensor `{name}`").into())
             })?;
@@ -1174,7 +1271,7 @@ impl Qwen4 {
                         .into(),
                 ));
             }
-            Ok((t.to(Dev::C)?, qdtype, blocks_per_expert))
+            Ok((t, qdtype, blocks_per_expert, row_bytes))
         }
 
         let emb_blocks = host
@@ -1368,11 +1465,11 @@ impl Qwen4 {
                 vec![HIDDEN, SHARED_FF],
                 dev,
             )?;
-            let (gate_exp, gate_qdtype, gate_blocks) =
+            let (gate_exp, gate_qdtype, gate_blocks, gate_row_bytes) =
                 take_expert(&mut host, &add("ffn_gate_exps.weight"))?;
-            let (up_exp, up_qdtype, up_blocks) =
+            let (up_exp, up_qdtype, up_blocks, up_row_bytes) =
                 take_expert(&mut host, &add("ffn_up_exps.weight"))?;
-            let (down_exp, down_qdtype, down_blocks) =
+            let (down_exp, down_qdtype, down_blocks, down_row_bytes) =
                 take_expert(&mut host, &add("ffn_down_exps.weight"))?;
             let moe = Moe {
                 gate_inp,
@@ -1380,17 +1477,20 @@ impl Qwen4 {
                 gate_shexp,
                 up_shexp,
                 down_shexp,
-                host: ExpertHost {
-                    gate: gate_exp,
-                    up: up_exp,
-                    down: down_exp,
+                host: ExpertHost::new(
+                    gate_exp,
+                    up_exp,
+                    down_exp,
                     gate_qdtype,
                     up_qdtype,
                     down_qdtype,
                     gate_blocks,
                     up_blocks,
                     down_blocks,
-                },
+                    gate_row_bytes,
+                    up_row_bytes,
+                    down_row_bytes,
+                ),
             };
 
             let ple = if i as usize == PLE_LAYER {
@@ -1431,6 +1531,10 @@ impl Qwen4 {
         }
 
         let n_layers = blocks.len();
+        let slot_stride = blocks[0].moe.host.slot_stride;
+        for block in &blocks {
+            assert_eq!(block.moe.host.slot_stride, slot_stride, "expert slot stride differs between layers");
+        }
         Ok(Self {
             dev,
             blocks,
@@ -1438,7 +1542,7 @@ impl Qwen4 {
             emb_blocks_per_token,
             output,
             hc_head,
-            cache: ExpertCache::new(hot_experts, n_layers),
+            cache: ExpertCache::new(hot_experts, n_layers, slot_stride, dev)?,
             max_context,
             pos: 0,
             engram,
@@ -1569,14 +1673,15 @@ impl Qwen4 {
                 .reshape([EXPERT_USED as i64])?
                 .to_vec::<i32>()?;
             eprintln!("[qwen4] block {i} router ids={ids:?}; cache get start");
-            let selected = {
+            let slot_ids = {
                 let host = &self.blocks[i].moe.host;
-                let mut experts = Vec::with_capacity(EXPERT_USED);
-                for &id in ids.iter() {
-                    experts.push(self.cache.get(i, id as u32, host, self.dev)?);
+                let mut slot_ids = Vec::with_capacity(EXPERT_USED);
+                for (scratch_index, &id) in ids.iter().enumerate() {
+                    slot_ids.push(self.cache.get(i, id as u32, host, scratch_index)?);
                 }
-                experts
+                slot_ids
             };
+            let slots = self.cache.slots.clone();
             eprintln!("[qwen4] block {i} cache done; moe start");
             let block = &mut self.blocks[i];
             x = block.forward_moe(
@@ -1584,7 +1689,8 @@ impl Qwen4 {
                 &pre.h_ffn,
                 &pre.w_ffn,
                 &pre.router_weights,
-                &selected,
+                &slots,
+                &slot_ids,
             )?;
             eprintln!("[qwen4] block {i} moe done");
         }
