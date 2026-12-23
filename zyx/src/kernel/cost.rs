@@ -302,27 +302,34 @@ impl Kernel {
                             let strides = self.get_strides(index).unwrap_or_default();
                             let stride = strides
                                 .iter()
-                                .find_map(|(oid, (_, st))| {
-                                    if oid.is_null() || *st == 0 {
+                                .filter_map(|(oid, (_, st))| {
+                                    if oid.is_null() || *st <= 0 {
                                         return None;
                                     }
-                                    if matches!(self.ops[*oid].op, Op::Range { .. }) {
-                                        Some(*st)
-                                    } else {
-                                        None
-                                    }
+                                    matches!(self.ops[*oid].op, Op::Range { kind: RangeKind::Local(_), .. }).then_some(*st)
+                                })
+                                .min()
+                                .or_else(|| {
+                                    strides
+                                        .iter()
+                                        .filter_map(|(oid, (_, st))| {
+                                            if oid.is_null() || *st <= 0 {
+                                                return None;
+                                            }
+                                            matches!(self.ops[*oid].op, Op::Range { kind: RangeKind::Group(_), .. }).then_some(*st)
+                                        })
+                                        .min()
                                 })
                                 .or_else(|| {
-                                    strides.iter().find_map(|(oid, (_, st))| {
-                                        if oid.is_null() || *st == 0 {
-                                            return None;
-                                        }
-                                        if matches!(self.ops[*oid].op, Op::Loop { .. }) {
-                                            Some(*st)
-                                        } else {
-                                            None
-                                        }
-                                    })
+                                    strides
+                                        .iter()
+                                        .filter_map(|(oid, (_, st))| {
+                                            if oid.is_null() || *st <= 0 {
+                                                return None;
+                                            }
+                                            matches!(self.ops[*oid].op, Op::Loop { .. }).then_some(*st)
+                                        })
+                                        .min()
                                 });
                             if let Some(st) = stride {
                                 glb_load_lidx_stride_weighted += st * n_bits;
@@ -339,27 +346,34 @@ impl Kernel {
                             let strides = self.get_strides(index).unwrap_or_default();
                             let stride = strides
                                 .iter()
-                                .find_map(|(oid, (_, st))| {
-                                    if oid.is_null() || *st == 0 {
+                                .filter_map(|(oid, (_, st))| {
+                                    if oid.is_null() || *st <= 0 {
                                         return None;
                                     }
-                                    if matches!(self.ops[*oid].op, Op::Range { .. }) {
-                                        Some(*st)
-                                    } else {
-                                        None
-                                    }
+                                    matches!(self.ops[*oid].op, Op::Range { kind: RangeKind::Local(_), .. }).then_some(*st)
+                                })
+                                .min()
+                                .or_else(|| {
+                                    strides
+                                        .iter()
+                                        .filter_map(|(oid, (_, st))| {
+                                            if oid.is_null() || *st <= 0 {
+                                                return None;
+                                            }
+                                            matches!(self.ops[*oid].op, Op::Range { kind: RangeKind::Group(_), .. }).then_some(*st)
+                                        })
+                                        .min()
                                 })
                                 .or_else(|| {
-                                    strides.iter().find_map(|(oid, (_, st))| {
-                                        if oid.is_null() || *st == 0 {
-                                            return None;
-                                        }
-                                        if matches!(self.ops[*oid].op, Op::Loop { .. }) {
-                                            Some(*st)
-                                        } else {
-                                            None
-                                        }
-                                    })
+                                    strides
+                                        .iter()
+                                        .filter_map(|(oid, (_, st))| {
+                                            if oid.is_null() || *st <= 0 {
+                                                return None;
+                                            }
+                                            matches!(self.ops[*oid].op, Op::Loop { .. }).then_some(*st)
+                                        })
+                                        .min()
                                 });
                             if let Some(st) = stride {
                                 loc_load_lidx_stride_weighted += st * n_bits;
@@ -392,27 +406,34 @@ impl Kernel {
                             let strides = self.get_strides(index).unwrap_or_default();
                             let stride = strides
                                 .iter()
-                                .find_map(|(oid, (_, st))| {
-                                    if oid.is_null() || *st == 0 {
+                                .filter_map(|(oid, (_, st))| {
+                                    if oid.is_null() || *st <= 0 {
                                         return None;
                                     }
-                                    if matches!(self.ops[*oid].op, Op::Range { .. }) {
-                                        Some(*st)
-                                    } else {
-                                        None
-                                    }
+                                    matches!(self.ops[*oid].op, Op::Range { kind: RangeKind::Local(_), .. }).then_some(*st)
+                                })
+                                .min()
+                                .or_else(|| {
+                                    strides
+                                        .iter()
+                                        .filter_map(|(oid, (_, st))| {
+                                            if oid.is_null() || *st <= 0 {
+                                                return None;
+                                            }
+                                            matches!(self.ops[*oid].op, Op::Range { kind: RangeKind::Group(_), .. }).then_some(*st)
+                                        })
+                                        .min()
                                 })
                                 .or_else(|| {
-                                    strides.iter().find_map(|(oid, (_, st))| {
-                                        if oid.is_null() || *st == 0 {
-                                            return None;
-                                        }
-                                        if matches!(self.ops[*oid].op, Op::Loop { .. }) {
-                                            Some(*st)
-                                        } else {
-                                            None
-                                        }
-                                    })
+                                    strides
+                                        .iter()
+                                        .filter_map(|(oid, (_, st))| {
+                                            if oid.is_null() || *st <= 0 {
+                                                return None;
+                                            }
+                                            matches!(self.ops[*oid].op, Op::Loop { .. }).then_some(*st)
+                                        })
+                                        .min()
                                 });
                             if let Some(st) = stride {
                                 glb_store_lidx_stride_weighted += st * n_bits;
@@ -429,27 +450,34 @@ impl Kernel {
                             let strides = self.get_strides(index).unwrap_or_default();
                             let stride = strides
                                 .iter()
-                                .find_map(|(oid, (_, st))| {
-                                    if oid.is_null() || *st == 0 {
+                                .filter_map(|(oid, (_, st))| {
+                                    if oid.is_null() || *st <= 0 {
                                         return None;
                                     }
-                                    if matches!(self.ops[*oid].op, Op::Range { .. }) {
-                                        Some(*st)
-                                    } else {
-                                        None
-                                    }
+                                    matches!(self.ops[*oid].op, Op::Range { kind: RangeKind::Local(_), .. }).then_some(*st)
+                                })
+                                .min()
+                                .or_else(|| {
+                                    strides
+                                        .iter()
+                                        .filter_map(|(oid, (_, st))| {
+                                            if oid.is_null() || *st <= 0 {
+                                                return None;
+                                            }
+                                            matches!(self.ops[*oid].op, Op::Range { kind: RangeKind::Group(_), .. }).then_some(*st)
+                                        })
+                                        .min()
                                 })
                                 .or_else(|| {
-                                    strides.iter().find_map(|(oid, (_, st))| {
-                                        if oid.is_null() || *st == 0 {
-                                            return None;
-                                        }
-                                        if matches!(self.ops[*oid].op, Op::Loop { .. }) {
-                                            Some(*st)
-                                        } else {
-                                            None
-                                        }
-                                    })
+                                    strides
+                                        .iter()
+                                        .filter_map(|(oid, (_, st))| {
+                                            if oid.is_null() || *st <= 0 {
+                                                return None;
+                                            }
+                                            matches!(self.ops[*oid].op, Op::Loop { .. }).then_some(*st)
+                                        })
+                                        .min()
                                 });
                             if let Some(st) = stride {
                                 loc_store_lidx_stride_weighted += st * n_bits;

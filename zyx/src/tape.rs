@@ -193,19 +193,22 @@ impl FrozenTape {
                 }
             }
         }
-        let mut effective_inputs = {
+        {
             let plan = rt.plan_cache.get(&self.cache_key).expect("frozen plan missing from cache");
-            plan.inputs.clone()
-        };
+            overrides.reserve(plan.inputs.len());
+            for (&cid, leaf) in &plan.inputs {
+                overrides.entry(cid).or_insert_with(|| leaf.clone());
+            }
+        }
         let out = {
             let plan = rt.plan_cache.get(&self.cache_key).expect("frozen plan missing from cache");
             plan.replay(&rt, &overrides)?
         };
-        effective_inputs.extend(overrides);
+        let effective_inputs = &overrides;
         let mut res = Vec::with_capacity(self.outputs.len());
         for (cid, dims, dtype) in &self.outputs {
             let buf = Arc::clone(out.get(cid).expect("frozen output missing from replay result"));
-            let dims: Vec<OpId> = dims.iter().map(|&d| rt.export_symbolic_op(&effective_inputs, d)).collect();
+            let dims: Vec<OpId> = dims.iter().map(|&d| rt.export_symbolic_op(effective_inputs, d)).collect();
             let shape = rt.shape_class_global(dims);
             let tid = rt.new_eager_tensor_from_parts(shape, *dtype, buf);
             res.push(Tensor { id: tid });

@@ -175,12 +175,14 @@ impl Kernelizer<'_> {
 
         let order = self.topo_sort_classes::<true>(self.graph_id, inputs, outputs, allowed);
 
-        let mut slots: Map<OpId, Vec<OpId>> = Map::default();
+        let mut rcs: Map<OpId, u32> = Map::default();
         for &cid in &order {
+            // Boundary inputs are loaded, not fused — their structural nodes
+            // (e.g., the matmul form of a kernel output) must not count
+            // children that live outside this region.
             if inputs.contains(&cid) {
                 continue;
             }
-            let mut data_slots: Vec<OpId> = Vec::new();
             for nid in self.graph_class_nodes(self.graph_id, cid) {
                 // Kernel nodes minted by the kernelizer are never consumed
                 // here — kernelize only processes structural nodes. The same
@@ -195,7 +197,7 @@ impl Kernelizer<'_> {
                 // (Reshape/Expand shape, Pad lp/len, Narrow start/len, Leaf
                 // shape) alike. Symbolic classes never materialize; their
                 // consumers replay them on demand and decrement inline.
-                let slots: Vec<OpId> = match self.ops[nid].op {
+                let data_slots: Vec<OpId> = match self.ops[nid].op {
                     Op::Const { .. } => vec![],
                     Op::Param { shape, .. } => {
                         if shape.is_null() {
@@ -242,26 +244,19 @@ impl Kernelizer<'_> {
                     Op::Select { cond, if_true, if_false } => vec![cond, if_true, if_false],
                     _ => todo!(),
                 };
-                data_slots.extend(slots.into_iter().filter(|c| !c.is_null()));
+                for child in data_slots {
+                    // NULL = absent (scalar shape): never a materialization
+                    // edge. Guarded once here so no op arm matches null.
+                    if child.is_null() {
+                        continue;
+                    }
+                    *rcs.entry(child).or_default() += 1;
+                }
             }
-            slots.insert(cid, data_slots);
         }
-
-        let mut rcs: Map<OpId, u32> = Map::default();
+        // User-requested outputs are consumers too — extraction needs a producer path for them.
         for &cid in outputs {
             *rcs.entry(cid).or_default() += 1;
-        }
-        let mut counted: Set<OpId> = Set::default();
-        let mut stack: Vec<OpId> = outputs.iter().copied().collect();
-        while let Some(cid) = stack.pop() {
-            if inputs.contains(&cid) || !counted.insert(cid) {
-                continue;
-            }
-            let Some(children) = slots.get(&cid) else { continue };
-            for &child in children {
-                *rcs.entry(child).or_default() += 1;
-                stack.push(child);
-            }
         }
 
         let mut visited: Map<OpId, (JitKernelId, OpId)> = Map::default();

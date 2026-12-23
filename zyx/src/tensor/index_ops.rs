@@ -112,7 +112,9 @@ impl Tensor {
         //println!("padding={padding_vec:?}");
 
         let mut result = self.pad_zeros(padding)?;
-        result = result.squeeze(squeeze_axes);
+        if !squeeze_axes.is_empty() || rank == 0 {
+            result = result.squeeze(squeeze_axes);
+        }
 
         Ok(result)
     }
@@ -205,7 +207,9 @@ impl Tensor {
         //println!("padding={padding_vec:?}");
 
         let mut result = self.pad_zeros(padding_vec)?;
-        result = result.squeeze(squeeze_axes);
+        if !squeeze_axes.is_empty() || rank == 0 {
+            result = result.squeeze(squeeze_axes);
+        }
 
         Ok(result)
     }

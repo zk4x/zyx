@@ -324,6 +324,7 @@ impl Plan {
     /// drops everything but the escaping outputs.
     pub(crate) fn replay(&self, rt: &Runtime, overrides: &Map<OpId, Leaf>) -> Result<Map<OpId, Arc<Placement>>, ZyxError> {
         let mut resolved: Map<OpId, Arc<Placement>> = Map::default();
+        resolved.reserve(self.inputs.len());
         let mut symbolic: Map<OpId, OpId> = Map::default();
         for (&cid, leaf) in &self.inputs {
             match leaf {
@@ -348,85 +349,119 @@ impl Plan {
             }
         }
         let mut vars: Map<OpId, Constant> = Map::default();
+        vars.reserve(symbolic.len());
         for (&cid, &op) in &symbolic {
             let value =
                 rt.eval_symbolic_op(op, &symbolic).unwrap_or_else(|| panic!("symbolic input {op:?} does not resolve to a value"));
             vars.insert(cid, value);
         }
-        let mut cmd_lists: Vec<&[Cmd]> = Vec::with_capacity(self.partitions.len());
-        let mut copy_ops: Vec<&CopyOp> = Vec::new();
+        let mut alias_to: Map<OpId, OpId> = Map::default();
+        let mut dims: Map<OpId, Dim> = Map::default();
         for partition in &self.partitions {
-            match partition {
-                PlanPartition::C(p) => cmd_lists.push(&p.cmds),
-                PlanPartition::Cuda(p) => cmd_lists.push(&p.cmds),
-                PlanPartition::OpenCL(p) => cmd_lists.push(&p.cmds),
-                PlanPartition::Vulkan(p) => cmd_lists.push(&p.cmds),
-                PlanPartition::TT(p) => cmd_lists.push(&p.cmds),
-                PlanPartition::Copy { ops, .. } => copy_ops.extend(ops.iter()),
-                PlanPartition::Alias { cmds, .. } => cmd_lists.push(cmds),
+            if let PlanPartition::Copy { ops, .. } = partition {
+                for op in ops {
+                    for &op_dim in op.dims.iter() {
+                        if dims.contains_key(&op_dim) {
+                            continue;
+                        }
+                        let value = rt
+                            .eval_symbolic_op(op_dim, &symbolic)
+                            .unwrap_or_else(|| panic!("dim {op_dim:?} is unbound at execution time"));
+                        let dim = value.as_dim().unwrap_or_else(|| panic!("dim {op_dim:?} is not an integer: {value:?}"));
+                        dims.insert(op_dim, dim);
+                    }
+                }
+                continue;
             }
-        }
-        let mut dim_ops: Set<OpId> = Set::default();
-        for cmds in &cmd_lists {
-            for cmd in *cmds {
+            let cmds: &[Cmd] = match partition {
+                PlanPartition::C(p) => &p.cmds,
+                PlanPartition::Cuda(p) => &p.cmds,
+                PlanPartition::OpenCL(p) => &p.cmds,
+                PlanPartition::Vulkan(p) => &p.cmds,
+                PlanPartition::TT(p) => &p.cmds,
+                PlanPartition::Alias { cmds, .. } => cmds,
+                PlanPartition::Copy { .. } => unreachable!(),
+            };
+            for cmd in cmds {
                 match cmd {
                     Cmd::Launch { outputs, .. } => {
-                        for (_, _, dims) in outputs {
-                            dim_ops.extend(dims.iter().copied());
+                        for (_, _, out_dims) in outputs {
+                            for &op in out_dims.iter() {
+                                if dims.contains_key(&op) {
+                                    continue;
+                                }
+                                let value = rt
+                                    .eval_symbolic_op(op, &symbolic)
+                                    .unwrap_or_else(|| panic!("dim {op:?} is unbound at execution time"));
+                                let dim = value.as_dim().unwrap_or_else(|| panic!("dim {op:?} is not an integer: {value:?}"));
+                                dims.insert(op, dim);
+                            }
                         }
                     }
-                    Cmd::Copy { dst_dims, .. } => dim_ops.extend(dst_dims.iter().copied()),
-                    Cmd::Alias { .. } => {}
+                    Cmd::Copy { dst_dims, .. } => {
+                        for &op in dst_dims.iter() {
+                            if dims.contains_key(&op) {
+                                continue;
+                            }
+                            let value = rt
+                                .eval_symbolic_op(op, &symbolic)
+                                .unwrap_or_else(|| panic!("dim {op:?} is unbound at execution time"));
+                            let dim = value.as_dim().unwrap_or_else(|| panic!("dim {op:?} is not an integer: {value:?}"));
+                            dims.insert(op, dim);
+                        }
+                    }
+                    Cmd::Alias { class, to } => {
+                        alias_to.insert(*class, *to);
+                    }
                 }
             }
-        }
-        for op in &copy_ops {
-            dim_ops.extend(op.dims.iter().copied());
         }
         // A launch writing into a slot aliased to an input leaf on another
         // pool cannot use the input buffer directly. Seed a device buffer from
         // the input, let the launch write it, and copy the result back into
         // the input buffer afterwards.
-        let mut alias_to: Map<OpId, OpId> = Map::default();
-        for cmds in &cmd_lists {
-            for cmd in *cmds {
-                if let Cmd::Alias { class, to } = cmd {
-                    alias_to.insert(*class, *to);
-                }
-            }
-        }
         let mut synced: Map<OpId, (OpId, Arc<Placement>, Arc<Placement>)> = Map::default();
-        let mut launch_outputs: Set<OpId> = Set::default();
-        for cmds in &cmd_lists {
-            for cmd in *cmds {
-                if let Cmd::Launch { program, outputs, .. } = cmd {
-                    let pool = program.dev.pool();
-                    for (slot, _, _) in outputs {
-                        launch_outputs.insert(*slot);
-                        let mut target = *slot;
-                        while let Some(&to) = alias_to.get(&target) {
-                            if to == target {
-                                break;
+        if !alias_to.is_empty() {
+            for partition in &self.partitions {
+                let cmds: &[Cmd] = match partition {
+                    PlanPartition::C(p) => &p.cmds,
+                    PlanPartition::Cuda(p) => &p.cmds,
+                    PlanPartition::OpenCL(p) => &p.cmds,
+                    PlanPartition::Vulkan(p) => &p.cmds,
+                    PlanPartition::TT(p) => &p.cmds,
+                    PlanPartition::Alias { cmds, .. } => cmds,
+                    PlanPartition::Copy { .. } => continue,
+                };
+                for cmd in cmds {
+                    if let Cmd::Launch { program, outputs, .. } = cmd {
+                        let pool = program.dev.pool();
+                        for (slot, _, _) in outputs {
+                            let mut target = *slot;
+                            while let Some(&to) = alias_to.get(&target) {
+                                if to == target {
+                                    break;
+                                }
+                                target = to;
                             }
-                            target = to;
+                            let Some(orig) = resolved.get(&target).cloned() else {
+                                continue;
+                            };
+                            let [shard] = &orig.shards[..] else {
+                                todo!("sync input leaf with multi-shard placement")
+                            };
+                            if shard.pool == pool {
+                                continue;
+                            }
+                            if synced.contains_key(slot) {
+                                continue;
+                            }
+                            let bytes = shard.len as Dim;
+                            let chunk = pool.allocate(bytes)?;
+                            let placed =
+                                Arc::new(Placement { shards: vec![Shard { pool, chunk, offset: 0, len: bytes as usize }] });
+                            crate::backend::copy_to_placement(&orig, &placed, bytes)?;
+                            synced.insert(*slot, (target, orig, placed));
                         }
-                        let Some(orig) = resolved.get(&target).cloned() else {
-                            continue;
-                        };
-                        let [shard] = &orig.shards[..] else {
-                            todo!("sync input leaf with multi-shard placement")
-                        };
-                        if shard.pool == pool {
-                            continue;
-                        }
-                        if synced.contains_key(slot) {
-                            continue;
-                        }
-                        let bytes = shard.len as Dim;
-                        let chunk = pool.allocate(bytes)?;
-                        let placed = Arc::new(Placement { shards: vec![Shard { pool, chunk, offset: 0, len: bytes as usize }] });
-                        crate::backend::copy_to_placement(&orig, &placed, bytes)?;
-                        synced.insert(*slot, (target, orig, placed));
                     }
                 }
             }
@@ -435,23 +470,43 @@ impl Plan {
         // input buffer to a device buffer; after the launch writes that device
         // buffer, copy it back into the input buffer.
         let mut copy_back: Map<OpId, (OpId, Arc<Placement>)> = Map::default();
-        for op in &copy_ops {
-            if !launch_outputs.contains(&op.dst) {
-                continue;
+        if self.partitions.iter().any(|p| matches!(p, PlanPartition::Copy { ops, .. } if !ops.is_empty())) {
+            let mut launch_outputs: Set<OpId> = Set::default();
+            for partition in &self.partitions {
+                let cmds: &[Cmd] = match partition {
+                    PlanPartition::C(p) => &p.cmds,
+                    PlanPartition::Cuda(p) => &p.cmds,
+                    PlanPartition::OpenCL(p) => &p.cmds,
+                    PlanPartition::Vulkan(p) => &p.cmds,
+                    PlanPartition::TT(p) => &p.cmds,
+                    PlanPartition::Alias { cmds, .. } => cmds,
+                    PlanPartition::Copy { .. } => continue,
+                };
+                for cmd in cmds {
+                    if let Cmd::Launch { outputs, .. } = cmd {
+                        for (slot, _, _) in outputs {
+                            launch_outputs.insert(*slot);
+                        }
+                    }
+                }
             }
-            let Some(orig) = resolved.get(&op.src).cloned() else {
-                continue;
-            };
-            copy_back.insert(op.dst, (op.src, orig));
+            for partition in &self.partitions {
+                let PlanPartition::Copy { ops, .. } = partition else {
+                    continue;
+                };
+                for op in ops {
+                    if !launch_outputs.contains(&op.dst) {
+                        continue;
+                    }
+                    let Some(orig) = resolved.get(&op.src).cloned() else {
+                        continue;
+                    };
+                    copy_back.insert(op.dst, (op.src, orig));
+                }
+            }
         }
         for (&slot, (_, _, placed)) in &synced {
             resolved.insert(slot, Arc::clone(placed));
-        }
-        let mut dims: Map<OpId, Dim> = Map::default();
-        for op in dim_ops {
-            let value = rt.eval_symbolic_op(op, &symbolic).unwrap_or_else(|| panic!("dim {op:?} is unbound at execution time"));
-            let dim = value.as_dim().unwrap_or_else(|| panic!("dim {op:?} is not an integer: {value:?}"));
-            dims.insert(op, dim);
         }
         for partition in &self.partitions {
             match partition {

@@ -1592,8 +1592,8 @@ impl Tensor {
             },
             _ => unreachable!(),
         };
-        let mut padding = vec![(0i64, 0i64); shape.len() - 1];
-        padding.push((pl_sz, 0i64));
+        let mut padding = vec![(0i64, 0i64); shape.len()];
+        *padding.last_mut().expect("cum_reduce of scalar") = (pl_sz, 0i64);
         x = x.pad(padding, identity)?;
         x = x.pool([shape[uaxis as usize]], [1i64], [1i64])?;
         x = match rop {

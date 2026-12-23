@@ -167,6 +167,17 @@ impl Runtime {
         if root.is_null() {
             return None;
         }
+        match &self.ops[root].op {
+            Op::Const(v) => return Some(*v),
+            Op::Param { .. } => {
+                let leaf = *leaves.get(&root)?;
+                return self.eval_symbolic_op(leaf, leaves);
+            }
+            _ => {}
+        }
+        if leaves.is_empty() {
+            return self.resolve_op_const(root);
+        }
         let order = self.symbolic_postorder(&[root]).ok()?;
         let mut values: Map<OpId, Constant> = Map::default();
         for &id in &order {
@@ -229,7 +240,36 @@ impl Runtime {
 
     /// Host value of a scalar op tree, if every leaf is a constant.
     pub(crate) fn resolve_op_const(&self, root: OpId) -> Option<Constant> {
-        self.eval_symbolic_op(root, &Map::default())
+        if root.is_null() {
+            return None;
+        }
+        match &self.ops[root].op {
+            Op::Const(v) => Some(*v),
+            Op::Cast { x, dtype } => Some(self.resolve_op_const(*x)?.cast(*dtype)),
+            Op::Bitcast { x, dtype } => Some(self.resolve_op_const(*x)?.bitcast(*dtype)),
+            Op::Unary { x, uop } => Some(self.resolve_op_const(*x)?.unary(*uop)),
+            Op::Binary { x, y, bop } => {
+                let (a, b) = (self.resolve_op_const(*x)?, self.resolve_op_const(*y)?);
+                let dt = a.dtype().least_upper_dtype(b.dtype());
+                Some(Constant::binary(a.cast(dt), b.cast(dt), *bop))
+            }
+            Op::Select { cond, if_true, if_false } => {
+                let take_true = match self.resolve_op_const(*cond)? {
+                    Constant::Bool(b) => b,
+                    Constant::U8(v) => v != 0,
+                    Constant::I32(v) => v != 0,
+                    Constant::I64(v) => i64::from_le_bytes(v) != 0,
+                    c => panic!("select condition is not bool: {c:?}"),
+                };
+                self.resolve_op_const(if take_true { *if_true } else { *if_false })
+            }
+            Op::Index { vec, idx } => match &self.ops[*vec].op {
+                Op::Stack { ops } => self.resolve_op_const(ops[*idx]),
+                _ => None,
+            },
+            Op::Stack { .. } | Op::Param { .. } => None,
+            _ => None,
+        }
     }
 
     pub(crate) fn push_const_global(&mut self, value: Constant) -> OpId {
@@ -286,17 +326,16 @@ impl Runtime {
 
     pub(crate) fn resolve_shape(&self, x: TensorId) -> Vec<Dim> {
         let dims = self.tensor_shape_exprs(x);
-        let leaves: Map<OpId, OpId> = match &self.tensors[x] {
-            TensorKind::Op { graph, .. } if self.graphs.contains_id(*graph) => self.graphs[*graph]
-                .inputs
-                .iter()
-                .filter_map(|(&cid, leaf)| match leaf {
-                    Leaf::Symbolic(op) => Some((cid, *op)),
-                    Leaf::Data(_) => None,
-                })
-                .collect(),
-            _ => Map::default(),
-        };
+        let mut leaves: Map<OpId, OpId> = Map::default();
+        if let TensorKind::Op { graph, .. } = &self.tensors[x]
+            && self.graphs.contains_id(*graph)
+        {
+            for (&cid, leaf) in &self.graphs[*graph].inputs {
+                if let Leaf::Symbolic(op) = leaf {
+                    leaves.insert(cid, *op);
+                }
+            }
+        }
         dims.into_iter()
             .map(|d| {
                 self.eval_symbolic_op(d, &leaves)
@@ -307,6 +346,14 @@ impl Runtime {
     }
 
     fn op_has_variable(&self, root: OpId) -> bool {
+        if root.is_null() {
+            return false;
+        }
+        match &self.ops[root].op {
+            Op::Const(_) => return false,
+            Op::Cast { x, .. } if matches!(self.ops[*x].op, Op::Const(_)) => return true,
+            _ => {}
+        }
         self.symbolic_postorder(&[root]).is_ok_and(|order| order.iter().any(|&id| self.is_variable_op(id)))
     }
 
@@ -319,7 +366,8 @@ impl Runtime {
                 continue;
             }
             if let Op::Reduce { x, .. } = self.ops[param].op {
-                params = vec![x];
+                params.clear();
+                params.push(x);
                 found = true;
                 break;
             }
@@ -328,7 +376,7 @@ impl Runtime {
         if !found {
             return false;
         }
-        let mut seen: Set<OpId> = Set::default();
+        seen.clear();
         while let Some(param) = params.pop() {
             if !seen.insert(param) {
                 continue;
@@ -390,27 +438,43 @@ impl Runtime {
 
     pub(crate) fn resolve_shape_without_variables(&self, x: TensorId) -> Vec<ResolvedDim> {
         let dims = self.tensor_shape_exprs(x);
-        let leaves: Map<OpId, OpId> = match &self.tensors[x] {
-            TensorKind::Op { graph, .. } if self.graphs.contains_id(*graph) => self.graphs[*graph]
-                .inputs
-                .iter()
-                .filter_map(|(&cid, leaf)| match leaf {
-                    Leaf::Symbolic(op) => Some((cid, *op)),
-                    Leaf::Data(_) => None,
-                })
-                .collect(),
-            _ => Map::default(),
-        };
+        let mut leaves: Map<OpId, OpId> = Map::default();
+        if let TensorKind::Op { graph, .. } = &self.tensors[x]
+            && self.graphs.contains_id(*graph)
+        {
+            for (&cid, leaf) in &self.graphs[*graph].inputs {
+                if let Leaf::Symbolic(op) = leaf {
+                    leaves.insert(cid, *op);
+                }
+            }
+        }
         dims.into_iter()
             .map(|d| {
-                let order = self.symbolic_postorder(&[d]).unwrap_or_else(|id| {
-                    panic!("non-symbolic op in shape expression: {:?}", self.ops[id].op)
-                });
-                let symbolic = order.iter().any(|&id| {
-                    self.op_has_variable(id)
-                        || matches!(&self.ops[id].op, Op::Param { .. }
-                            if leaves.get(&id).is_some_and(|op| self.op_has_variable(*op) || self.resolve_op_const(*op).is_none()))
-                });
+                if matches!(&self.ops[d].op, Op::Const(_)) {
+                    return ResolvedDim::Static(
+                        self.resolve_op_const(d)
+                            .and_then(|c| c.as_dim())
+                            .unwrap_or_else(|| panic!("dim class {d:?} does not resolve")),
+                    );
+                }
+                if self.is_variable_op(d) {
+                    return ResolvedDim::Symbolic(d);
+                }
+                let direct_param = matches!(&self.ops[d].op, Op::Param { .. });
+                let symbolic = if direct_param {
+                    leaves.get(&d).is_some_and(|op| self.op_has_variable(*op) || self.resolve_op_const(*op).is_none())
+                } else {
+                    let order = self
+                        .symbolic_postorder(&[d])
+                        .unwrap_or_else(|id| panic!("non-symbolic op in shape expression: {:?}", self.ops[id].op));
+                    order.iter().any(|&id| self.is_variable_op(id))
+                        || order.iter().any(|&id| {
+                            matches!(&self.ops[id].op, Op::Param { .. })
+                                && leaves
+                                    .get(&id)
+                                    .is_some_and(|op| self.op_has_variable(*op) || self.resolve_op_const(*op).is_none())
+                        })
+                };
                 if symbolic {
                     ResolvedDim::Symbolic(d)
                 } else {
@@ -428,9 +492,13 @@ impl Runtime {
     pub fn shape(&mut self, x: TensorId) -> Vec<TensorId> {
         let dims = match self.tensors[x] {
             TensorKind::Op { graph, op, .. } if self.graphs.contains_id(graph) => {
-                let inputs = self.graphs[graph].inputs.clone();
-                let dims = self.class_shape(op);
-                dims.into_iter().map(|d| self.export_symbolic_op(&inputs, d)).collect()
+                let inputs = std::mem::take(&mut self.graphs[graph].inputs);
+                let mut dims = self.class_shape(op);
+                for d in &mut dims {
+                    *d = self.export_symbolic_op(&inputs, *d);
+                }
+                self.graphs[graph].inputs = inputs;
+                dims
             }
             _ => self.tensor_shape_exprs(x),
         };
@@ -438,7 +506,23 @@ impl Runtime {
     }
 
     pub fn tensor_rank(&self, x: TensorId) -> Dim {
-        self.tensor_shape_exprs(x).len() as Dim
+        match &self.tensors[x] {
+            TensorKind::Leaf { shape, .. } => {
+                if shape.is_null() {
+                    0
+                } else {
+                    match &self.ops[*shape].op {
+                        Op::Stack { ops } => ops.len() as Dim,
+                        _ => 1,
+                    }
+                }
+            }
+            TensorKind::Symbolic { op, .. } => match &self.ops[*op].op {
+                Op::Stack { ops } => ops.len() as Dim,
+                _ => 0,
+            },
+            TensorKind::Op { op, .. } => self.class_rank(*op) as Dim,
+        }
     }
 
     // ── basic tensor queries ─────────────────────────────────────────────
@@ -608,12 +692,18 @@ impl Runtime {
     }
 
     fn eager_graph(&mut self) -> GraphId {
+        let mut live = None;
         for (gid, g) in self.graphs.iter() {
-            if g.kind == GraphKind::Eager && g.rc == 0 {
-                return gid;
+            if g.kind == GraphKind::Eager {
+                if g.rc == 0 {
+                    return gid;
+                }
+                if live.is_none() {
+                    live = Some(gid);
+                }
             }
         }
-        self.new_graph(GraphKind::Eager)
+        live.unwrap_or_else(|| self.new_graph(GraphKind::Eager))
     }
 
     fn graph_input(&mut self, gid: GraphId, leaf: Leaf, dtype: DType, shape: OpId) -> OpId {
@@ -633,12 +723,15 @@ impl Runtime {
     }
 
     fn bind_data_input(&mut self, gid: GraphId, data: Arc<Placement>, dtype: DType, shape: OpId) -> OpId {
-        let shape_dims = self.class_dims(shape);
         let existing = self.graphs[gid].inputs.iter().find_map(|(&cid, leaf)| match leaf {
-            Leaf::Data(buf)
-                if Arc::ptr_eq(buf, &data) && self.class_dtype(cid) == dtype && self.class_shape(cid) == shape_dims =>
-            {
-                Some(cid)
+            Leaf::Data(buf) if Arc::ptr_eq(buf, &data) && self.class_dtype(cid) == dtype => {
+                if matches!(&self.ops[cid].op, Op::Param { shape: s, .. } if *s == shape)
+                    || self.class_shape(cid) == self.class_dims(shape)
+                {
+                    Some(cid)
+                } else {
+                    None
+                }
             }
             _ => None,
         });
@@ -654,6 +747,45 @@ impl Runtime {
     fn import_symbolic_op(&mut self, gid: GraphId, root: OpId) -> OpId {
         if root.is_null() {
             return OpId::NULL;
+        }
+        if self.is_variable_op(root) {
+            let dtype = self.class_dtype(root);
+            if let Some((&cid, _)) = self.graphs[gid].inputs.iter().find(|(_, l)| matches!(l, Leaf::Symbolic(o) if *o == root)) {
+                return cid;
+            }
+            return self.graph_input(gid, Leaf::Symbolic(root), dtype, OpId::NULL);
+        }
+        match &self.ops[root].op {
+            Op::Const(v) => {
+                let v = *v;
+                return self.push_graph_op(gid, Op::Const(v));
+            }
+            Op::Param { dtype, .. } => {
+                let dtype = *dtype;
+                if let Some((&cid, _)) =
+                    self.graphs[gid].inputs.iter().find(|(_, l)| matches!(l, Leaf::Symbolic(o) if *o == root))
+                {
+                    return cid;
+                }
+                return self.graph_input(gid, Leaf::Symbolic(root), dtype, OpId::NULL);
+            }
+            _ => {}
+        }
+        let const_stack_len = match &self.ops[root].op {
+            Op::Stack { ops } if ops.iter().all(|&o| matches!(self.ops[o].op, Op::Const(_))) => Some(ops.len()),
+            _ => None,
+        };
+        if let Some(len) = const_stack_len {
+            let mut mapped = Vec::with_capacity(len);
+            for i in 0..len {
+                let o = match &self.ops[root].op {
+                    Op::Stack { ops } => ops[i],
+                    _ => unreachable!(),
+                };
+                let Op::Const(v) = self.ops[o].op else { unreachable!() };
+                mapped.push(self.push_graph_op(gid, Op::Const(v)));
+            }
+            return self.push_graph_op(gid, Op::Stack { ops: mapped.into_boxed_slice() });
         }
         let order = match self.symbolic_postorder(&[root]) {
             Ok(order) => order,
@@ -724,6 +856,20 @@ impl Runtime {
         if root.is_null() {
             return OpId::NULL;
         }
+        match &self.ops[root].op {
+            Op::Const(v) => {
+                let v = *v;
+                return self.push_op(Op::Const(v));
+            }
+            Op::Param { .. } => {
+                return match inputs.get(&root) {
+                    Some(Leaf::Symbolic(op)) => *op,
+                    Some(Leaf::Data(_)) => panic!("dimension param {root:?} is bound to data"),
+                    None => panic!("dimension param {root:?} has no symbolic input binding"),
+                };
+            }
+            _ => {}
+        }
         let order =
             self.symbolic_postorder(&[root]).unwrap_or_else(|id| panic!("non-symbolic op in class shape: {:?}", self.ops[id].op));
         let mut memo: Map<OpId, OpId> = Map::default();
@@ -787,25 +933,37 @@ impl Runtime {
         if src_kind == GraphKind::Tape && self.graphs[dst].kind == GraphKind::Tape {
             panic!("tensor belongs to a different tape scope");
         }
-        let src_ops = self.graphs[src].ops.clone();
-        for cid in src_ops {
+        let n = self.graphs[src].ops.len();
+        for i in 0..n {
+            let cid = self.graphs[src].ops[i];
+            // Compiled backend kernels are artifacts of the graph that
+            // compiled them: when an eager graph is merged into a tape, the
+            // tape must fuse its own kernels for the structural classes, not
+            // inherit the eager graph's already-compiled Program outputs.
+            if matches!(self.ops[cid].op, Op::Program { .. }) {
+                continue;
+            }
             if !self.graphs[dst].ops.contains(&cid) {
                 self.graphs[dst].ops.push(cid);
             }
-        }
-        let src_inputs: Vec<(OpId, Leaf)> = self.graphs[src].inputs.iter().map(|(&cid, leaf)| (cid, leaf.clone())).collect();
-        for (cid, leaf) in src_inputs {
-            self.graphs[dst].inputs.entry(cid).or_insert(leaf);
         }
         // Merging an eager graph into a tape copies its ops/inputs without
         // re-homing the eager tensors: they remain usable on their own graph,
         // while the tape sees the same globally hashconsed classes.
         if src_kind == GraphKind::Eager && self.graphs[dst].kind == GraphKind::Tape {
+            let src_inputs = std::mem::take(&mut self.graphs[src].inputs);
+            for (cid, leaf) in &src_inputs {
+                self.graphs[dst].inputs.entry(*cid).or_insert_with(|| leaf.clone());
+            }
+            self.graphs[src].inputs = src_inputs;
             return;
         }
-        let src_outputs = self.graphs[src].outputs.clone();
+        let src_inputs = std::mem::take(&mut self.graphs[src].inputs);
+        for (cid, leaf) in src_inputs {
+            self.graphs[dst].inputs.entry(cid).or_insert(leaf);
+        }
+        let src_outputs = std::mem::take(&mut self.graphs[src].outputs);
         self.graphs[dst].outputs.extend(src_outputs);
-        self.graphs[src].outputs.clear();
         let mut moved_handles = 0u32;
         for (_, kind) in self.tensors.iter_mut() {
             if let TensorKind::Op { rc, graph, .. } = kind
@@ -842,8 +1000,21 @@ impl Runtime {
         }
         if let TensorKind::Leaf { rc, data, dtype, shape } = &self.tensors[tid] {
             let (rc, data, dtype, shape) = (*rc, Arc::clone(data), *dtype, *shape);
-            let shape_cls = self.import_shape(gid, shape);
-            let cid = self.bind_data_input(gid, data, dtype, shape_cls);
+            let existing = self.graphs[gid].inputs.iter().find_map(|(&cid, leaf)| match leaf {
+                Leaf::Data(buf)
+                    if Arc::ptr_eq(buf, &data)
+                        && matches!(&self.ops[cid].op, Op::Param { dtype: d, shape: s, .. } if *d == dtype && *s == shape) =>
+                {
+                    Some(cid)
+                }
+                _ => None,
+            });
+            let cid = if let Some(cid) = existing {
+                cid
+            } else {
+                let shape_cls = self.import_shape(gid, shape);
+                self.bind_data_input(gid, data, dtype, shape_cls)
+            };
             self.tensors[tid] = TensorKind::Op { rc, graph: gid, op: cid };
             self.graphs[gid].rc += rc;
             self.graphs[gid].outputs.push(cid);
@@ -872,6 +1043,18 @@ impl Runtime {
         }
         if let TensorKind::Leaf { data, dtype, shape, .. } = &self.tensors[x] {
             let (data, dtype, shape) = (Arc::clone(data), *dtype, *shape);
+            let existing = self.graphs[gid].inputs.iter().find_map(|(&cid, leaf)| match leaf {
+                Leaf::Data(buf)
+                    if Arc::ptr_eq(buf, &data)
+                        && matches!(&self.ops[cid].op, Op::Param { dtype: d, shape: s, .. } if *d == dtype && *s == shape) =>
+                {
+                    Some(cid)
+                }
+                _ => None,
+            });
+            if let Some(cid) = existing {
+                return Ok(cid);
+            }
             let shape_cls = self.import_shape(gid, shape);
             return Ok(self.bind_data_input(gid, data, dtype, shape_cls));
         }
@@ -1073,7 +1256,13 @@ impl Runtime {
             return x;
         }
         if let TensorKind::Symbolic { op, .. } = self.tensors[x] {
-            let o = self.push_op(Op::Cast { x: op, dtype });
+            let o = match self.resolve_op_const(op) {
+                Some(c) => {
+                    let value = c.cast(dtype);
+                    self.push_op(Op::Const(value))
+                }
+                None => self.push_op(Op::Cast { x: op, dtype }),
+            };
             return self.tensors.push(TensorKind::Symbolic { rc: 1, op: o });
         }
         let (gid, a) = self.tensor_op(x).unwrap();
@@ -1417,81 +1606,57 @@ impl Runtime {
     /// Realize the given tensors, converting graph rows to buffer leaves or
     /// symbolic values. This is the single realization entry point.
     pub fn realize(&mut self, tids: &[TensorId]) -> Result<(), ZyxError> {
-        let mut by_graph: Map<GraphId, Vec<TensorId>> = Map::default();
-        for &tid in tids {
-            if !self.tensors.contains_id(tid) {
+        let mut seen_gids: Vec<GraphId> = Vec::new();
+        for &first in tids {
+            if !self.tensors.contains_id(first) {
                 continue;
             }
-            if let TensorKind::Op { graph, .. } = self.tensors[tid] {
-                self.assert_graph_alive(graph);
-                by_graph.entry(graph).or_default().push(tid);
+            let gid = match self.tensors[first] {
+                TensorKind::Op { graph, .. } => graph,
+                _ => continue,
+            };
+            self.assert_graph_alive(gid);
+            if tids.len() > 1 {
+                if seen_gids.contains(&gid) {
+                    continue;
+                }
+                seen_gids.push(gid);
             }
-        }
-        for (gid, requested) in by_graph {
             let mut output_set: BTreeSet<OpId> = BTreeSet::new();
-            let mut targets: Vec<(TensorId, OpId)> = Vec::new();
-            let mut requested_ids: Set<TensorId> = Set::default();
-            for &tid in &requested {
-                requested_ids.insert(tid);
-                let TensorKind::Op { op, .. } = self.tensors[tid] else {
+            for &tid in tids {
+                if !self.tensors.contains_id(tid) {
+                    continue;
+                }
+                let TensorKind::Op { graph, op, .. } = self.tensors[tid] else {
                     continue;
                 };
+                if graph != gid {
+                    continue;
+                }
                 if let Some(leaf) = self.graphs[gid].inputs.get(&op).cloned() {
                     self.restore_input_row(tid, gid, op, leaf);
                     continue;
                 }
                 output_set.insert(op);
-                targets.push((tid, op));
             }
             // Any live After row in this graph is a side-effecting assign
             // target and must be realized with the requested outputs.
-            let after_rows: Vec<(TensorId, OpId)> = self
-                .tensors
-                .iter()
-                .filter_map(|(tid, k)| match k {
-                    TensorKind::Op { graph, op, .. } if *graph == gid && !requested_ids.contains(&tid) && self.is_after(*op) => {
-                        Some((tid, *op))
-                    }
-                    _ => None,
-                })
-                .collect();
-            for &(tid, op) in &after_rows {
-                output_set.insert(op);
-                targets.push((tid, op));
-            }
-            if self.graphs[gid].kind == GraphKind::Eager {
-                let mut reachable: Set<OpId> = Set::default();
-                let mut stack: Vec<OpId> = output_set.iter().copied().collect();
-                while let Some(cid) = stack.pop() {
-                    if !reachable.insert(cid) {
-                        continue;
-                    }
-                    for nid in self.graph_class_nodes(gid, cid) {
-                        for p in self.ops[nid].op.parameters() {
-                            if !reachable.contains(&p) {
-                                stack.push(p);
-                            }
-                        }
-                    }
-                }
-                let live: Vec<(TensorId, OpId)> = self
-                    .tensors
+            let has_after = self.graphs[gid].ops.iter().any(|&op| self.is_after(op));
+            let after_rows: Vec<(TensorId, OpId)> = if has_after {
+                self.tensors
                     .iter()
                     .filter_map(|(tid, k)| match k {
-                        TensorKind::Op { graph, op, .. } if *graph == gid && reachable.contains(op) => Some((tid, *op)),
+                        TensorKind::Op { graph, op, .. } if *graph == gid && !tids.contains(&tid) && self.is_after(*op) => {
+                            Some((tid, *op))
+                        }
                         _ => None,
                     })
-                    .collect();
-                for (tid, op) in live {
-                    if let Some(leaf) = self.graphs[gid].inputs.get(&op).cloned() {
-                        self.restore_input_row(tid, gid, op, leaf);
-                        continue;
-                    }
-                    output_set.insert(op);
-                    if !requested_ids.contains(&tid) {
-                        targets.push((tid, op));
-                    }
-                }
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            for &(_, op) in &after_rows {
+                output_set.insert(op);
             }
             if output_set.is_empty() {
                 self.maybe_finish_eager(gid);
@@ -1506,19 +1671,23 @@ impl Runtime {
                 let plan = self.plan_cache.get(&key).expect("plan just inserted");
                 plan.replay(self, &Map::default())?
             };
-            let graph_inputs = self.graphs[gid].inputs.clone();
-            for (tid, op) in targets {
+            let graph_inputs = std::mem::take(&mut self.graphs[gid].inputs);
+            for &tid in tids.iter().chain(after_rows.iter().map(|(tid, _)| tid)) {
                 if !self.tensors.contains_id(tid) {
                     continue;
                 }
-                let Some(buf) = out.get(&op) else { continue };
-                let rc = match self.tensors[tid] {
-                    TensorKind::Op { rc, .. } => rc,
-                    _ => continue,
+                let TensorKind::Op { graph, op, rc } = self.tensors[tid] else {
+                    continue;
                 };
+                if graph != gid {
+                    continue;
+                }
+                let Some(buf) = out.get(&op) else { continue };
                 let dtype = self.class_dtype(op);
-                let dims = self.class_shape(op);
-                let dims: Vec<OpId> = dims.into_iter().map(|d| self.export_symbolic_op(&graph_inputs, d)).collect();
+                let mut dims = self.class_shape(op);
+                for d in &mut dims {
+                    *d = self.export_symbolic_op(&graph_inputs, *d);
+                }
                 let shape = self.shape_class_global(dims);
                 self.tensors[tid] = TensorKind::Leaf { rc, data: Arc::clone(buf), dtype, shape };
                 if let Some(pos) = self.graphs[gid].outputs.iter().position(|&o| o == op) {
@@ -1527,6 +1696,9 @@ impl Runtime {
                 for _ in 0..rc {
                     self.graph_rc_dec(gid);
                 }
+            }
+            if self.graphs.contains_id(gid) && self.graphs[gid].rc > 0 {
+                self.graphs[gid].inputs = graph_inputs;
             }
             self.maybe_finish_eager(gid);
         }
@@ -1544,9 +1716,12 @@ impl Runtime {
         match leaf {
             Leaf::Data(data) => {
                 let dtype = self.class_dtype(op);
-                let inputs = self.graphs[gid].inputs.clone();
-                let dims = self.class_shape(op);
-                let dims: Vec<OpId> = dims.into_iter().map(|d| self.export_symbolic_op(&inputs, d)).collect();
+                let inputs = std::mem::take(&mut self.graphs[gid].inputs);
+                let mut dims = self.class_shape(op);
+                for d in &mut dims {
+                    *d = self.export_symbolic_op(&inputs, *d);
+                }
+                self.graphs[gid].inputs = inputs;
                 let shape = self.shape_class_global(dims);
                 self.tensors[tid] = TensorKind::Leaf { rc, data, dtype, shape };
             }
@@ -1574,23 +1749,27 @@ impl Runtime {
         if !self.graphs.contains_id(gid) {
             return;
         }
-        let inputs = self.graphs[gid].inputs.clone();
-        let tids: Vec<(TensorId, OpId, Leaf)> = self
+        let tids: Vec<TensorId> = self
             .tensors
             .iter()
             .filter_map(|(tid, k)| match k {
-                TensorKind::Op { graph, op, .. } if *graph == gid => {
-                    let mut base = *op;
-                    while let Op::After { x, .. } = &self.ops[base].op {
-                        base = *x;
-                    }
-                    inputs.get(&base).map(|leaf| (tid, base, leaf.clone()))
-                }
+                TensorKind::Op { graph, .. } if *graph == gid => Some(tid),
                 _ => None,
             })
             .collect();
-        for (tid, op, leaf) in tids {
-            self.restore_input_row(tid, gid, op, leaf);
+        for tid in tids {
+            let op = match self.tensors[tid] {
+                TensorKind::Op { graph, op, .. } if graph == gid => op,
+                _ => continue,
+            };
+            let mut base = op;
+            while let Op::After { x, .. } = &self.ops[base].op {
+                base = *x;
+            }
+            let Some(leaf) = self.graphs[gid].inputs.get(&base).cloned() else {
+                continue;
+            };
+            self.restore_input_row(tid, gid, base, leaf);
         }
         if !self.graphs.contains_id(gid) {
             return;
@@ -1642,8 +1821,7 @@ impl Runtime {
                 Leaf::Symbolic(op) => op.hash(&mut h),
             }
         }
-        let relevant: Set<OpId> = graph.ops.iter().chain(outputs.iter()).copied().collect();
-        for cid in relevant {
+        for &cid in graph.ops.iter().chain(outputs.iter().filter(|o| !graph.ops.contains(*o))) {
             cid.hash(&mut h);
             for nid in self.class_nodes(cid) {
                 if matches!(self.ops[nid].op, Op::Program { .. }) {
@@ -1745,6 +1923,9 @@ impl Runtime {
             let ek = &mut kz.jit_kernels[kid];
             ek.kernel.dedup_params(&mut ek.loads, &keys);
         }
+        let kernel_count = kids.len() as u64;
+        let device_ids = Dev::all();
+        let mut progress_bar = crate::progress::ProgressBar::new(kernel_count * device_ids.len() as u64);
         for kid in kids {
             let ek = kz.jit_kernels[kid].clone();
             let class_of = ek.stores.first().or_else(|| ek.outputs.first()).copied().unwrap_or(OpId::NULL);
@@ -1786,7 +1967,7 @@ impl Runtime {
             }
             let required_caps = ek.kernel.required_capabilities();
             let mut tuned = false;
-            for dev_id in Dev::all() {
+            for &dev_id in &device_ids {
                 let Ok(info) = dev_id.info() else { continue };
                 if !required_caps.iter().all(|(dt, caps)| info.supports_dtype(*dt).contains(*caps)) {
                     continue;
@@ -1794,6 +1975,7 @@ impl Runtime {
                 let mut kernel = ek.kernel.clone();
                 kernel.dev = dev_id;
                 kernel.dev_info = Some(info);
+                progress_bar.inc(1, &format!("autotune {} on dev={dev_id:?}", kernel.name()));
                 let pool_id = dev_id.pool();
                 let bytes_alloc = |dtype: DType, len: Dim, cid: OpId| -> Dim {
                     if pool_id.is_tt_layout() {

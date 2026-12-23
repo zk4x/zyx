@@ -42,8 +42,7 @@
 - Never start the model, the example or `llama_bench` to answer an
   inspection question: they spend minutes before the first kernel. The
   bench is only for the final end-to-end acceptance run.
-- Never answer "how long" with an estimate, and never wait on a slow run
-  while a direct harness exists. Produce the output first, then report.
+- Never wait on a slow run while a direct harness exists. Produce the output first, then report.
 - An inspection test added for the user is reported with its file and
   name; ask whether it stays.
 

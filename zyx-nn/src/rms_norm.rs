@@ -25,6 +25,7 @@ impl RMSNorm {
         let x = x.into();
         let dtype = x.dtype();
         let x_normed = &x * ((&x * &x).mean_keepdim([-1])? + Tensor::from(self.eps).cast(dtype)).rsqrt();
-        Ok(x_normed * &self.weight)
+        let x_normed = x_normed * &self.weight;
+        x_normed.contiguous()
     }
 }

@@ -589,6 +589,7 @@ impl Tensor {
     #[allow(clippy::missing_panics_doc, reason = "all panics are checked ahead")]
     pub fn rand(shape: impl IntoIterator<Item = impl Into<Tensor>>, dtype: DType) -> Result<Tensor, ZyxError> {
         let tensors = Self::cast_to_shape(shape);
+        #[cfg(debug_assertions)]
         {
             let rt = RT.lock();
             for t in &tensors {
@@ -715,6 +716,7 @@ impl Tensor {
     pub fn randn(shape: impl IntoIterator<Item = impl Into<Tensor>>, dtype: DType) -> Result<Tensor, ZyxError> {
         // https://en.wikipedia.org/wiki/Box%E2%80%93Muller_transform
         let dims = Self::cast_to_shape(shape);
+        #[cfg(debug_assertions)]
         {
             let rt = RT.lock();
             for t in &dims {
@@ -817,6 +819,7 @@ impl Tensor {
         range: impl core::ops::RangeBounds<T> + Clone,
     ) -> Result<Tensor, ZyxError> {
         let dims = Self::cast_to_shape(shape);
+        #[cfg(debug_assertions)]
         {
             let rt = RT.lock();
             for t in &dims {
@@ -926,6 +929,7 @@ impl Tensor {
     #[must_use]
     pub fn zeros(shape: impl IntoIterator<Item = impl Into<Tensor>>, dtype: DType) -> Tensor {
         let dims = Self::cast_to_shape(shape);
+        #[cfg(debug_assertions)]
         {
             let rt = RT.lock();
             for t in &dims {
@@ -974,6 +978,7 @@ impl Tensor {
     #[must_use]
     pub fn ones(shape: impl IntoIterator<Item = impl Into<Tensor>>, dtype: DType) -> Tensor {
         let dims = Self::cast_to_shape(shape);
+        #[cfg(debug_assertions)]
         {
             let rt = RT.lock();
             for t in &dims {
@@ -1026,6 +1031,7 @@ impl Tensor {
     #[allow(clippy::missing_panics_doc)]
     pub fn full(shape: impl IntoIterator<Item = impl Into<Tensor>>, value: impl Scalar) -> Tensor {
         let dims = Self::cast_to_shape(shape);
+        #[cfg(debug_assertions)]
         {
             let rt = RT.lock();
             for t in &dims {
@@ -1345,28 +1351,30 @@ impl Tensor {
     pub fn expand<D: Into<Tensor>>(&self, shape: impl IntoIterator<Item = D>) -> Result<Tensor, ZyxError> {
         let mut tensors = Self::cast_to_shape(shape);
         // Shape/dim tensors must be IDX_T (i64) after normalization.
-        let resolved: Vec<Option<i64>> = {
+        let mut invalid = false;
+        let mut infer_indices = Vec::new();
+        {
             let rt = RT.lock();
-            for t in &tensors {
+            for (i, t) in tensors.iter().enumerate() {
                 debug_assert_eq!(rt.dtype(t.id), DType::I64, "expand dim tensor must have dtype IDX_T (i64)");
+                // Resolve -1 (keep dim) user-side: runtime knows nothing of sentinels.
+                // Torch semantics: -1 leaves the aligned dimension unchanged; the
+                // target shape may add leading dimensions (target rank >= input rank).
+                let v = rt.resolve_symbolic(t.id).and_then(|c| match c.cast(DType::I64) {
+                    crate::dtype::Constant::I64(b) => Some(i64::from_le_bytes(b)),
+                    _ => None,
+                });
+                match v {
+                    Some(-1) => infer_indices.push(i),
+                    Some(v) if v < -1 => invalid = true,
+                    _ => {}
+                }
             }
-            // Resolve -1 (keep dim) user-side: runtime knows nothing of sentinels.
-            // Torch semantics: -1 leaves the aligned dimension unchanged; the
-            // target shape may add leading dimensions (target rank >= input rank).
-            tensors
-                .iter()
-                .map(|t| {
-                    rt.resolve_symbolic(t.id).and_then(|c| match c.cast(DType::I64) {
-                        crate::dtype::Constant::I64(b) => Some(i64::from_le_bytes(b)),
-                        _ => None,
-                    })
-                })
-                .collect()
-        };
-        if resolved.iter().any(|&d| d.is_some_and(|v| v < -1)) {
+        }
+        if invalid {
             return Err(ZyxError::shape_error("Expanded dimensions must be >= -1.".into()));
         }
-        if resolved.contains(&Some(-1)) {
+        if !infer_indices.is_empty() {
             let own_dims = self.shape();
             let prepend = tensors.len() as i64 - own_dims.len() as i64;
             if prepend < 0 {
@@ -1374,14 +1382,12 @@ impl Tensor {
                     format!("Can't expand a tensor of rank {} into a tensor of rank {}", own_dims.len(), tensors.len()).into(),
                 ));
             }
-            for (i, &r) in resolved.iter().enumerate() {
-                if r == Some(-1) {
-                    let axis = i as i64 - prepend;
-                    if axis < 0 {
-                        return Err(ZyxError::shape_error("The size -1 is invalid for an added dimension in expand.".into()));
-                    }
-                    tensors[i] = own_dims[axis as usize].clone();
+            for i in infer_indices {
+                let axis = i as i64 - prepend;
+                if axis < 0 {
+                    return Err(ZyxError::shape_error("The size -1 is invalid for an added dimension in expand.".into()));
                 }
+                tensors[i] = own_dims[axis as usize].clone();
             }
         }
         let shape = Tensor::stack(&tensors)?;
@@ -1504,15 +1510,18 @@ impl Tensor {
     fn pad_axis(&self, axis: UAxis, l: impl Into<Tensor>, r: impl Into<Tensor>) -> Result<Tensor, ZyxError> {
         let l = l.into();
         let r = r.into();
-        let shape = self.shape();
-        let orig = &shape[axis as usize];
-        let l_it: Dim = l.clone().item();
-        let r_it: Dim = r.clone().item();
+        let shape = self.resolve_shape();
+        let orig = shape[axis as usize];
+        let l_it: Dim = l.item();
+        let r_it: Dim = r.item();
         let removed = (if l_it < 0i64 { -l_it } else { 0 }) + (if r_it < 0 { -r_it } else { 0 });
-        if orig.item::<Dim>() + l_it + r_it < 0 || removed >= orig.item() {
+        if orig + l_it + r_it < 0 || removed >= orig {
             return Err(ZyxError::shape_error(format!("Invalid padding left={l}, right={r} on dimension size {orig}").into()));
         }
-        let len = Tensor::from(orig + l.clone() + r);
+        if l_it == 0 && r_it == 0 {
+            return Ok(self.clone());
+        }
+        let len = Tensor::from(orig + l_it + r_it);
         self.pad_zeros_axis(axis, l, len)
     }
 
@@ -1617,7 +1626,7 @@ impl Tensor {
         let padding: Vec<(Tensor, Tensor)> = padding.into_iter().map(|(l, r)| (l.into(), r.into())).collect();
         // The padded shape and the validity check are concrete, so the amounts
         // are resolved here; the padding tensors are passed on as they came in.
-        let dims: Vec<(Dim, Dim)> = padding.iter().map(|(l, r)| (l.clone().item(), r.clone().item())).collect();
+        let dims: Vec<(Dim, Dim)> = padding.iter().map(|(l, r)| (l.item(), r.item())).collect();
         let mut sh = self.resolve_shape();
         if value.dtype() != dtype {
             return Err(ZyxError::dtype_error(
@@ -1627,7 +1636,7 @@ impl Tensor {
         if !dims.len() <= sh.len() && dims.iter().zip(sh.iter().rev()).all(|(&(lp, rp), &d)| if lp < 0 { Dim::try_from(-lp).unwrap() <= d } else { true } && if rp < 0 { Dim::try_from(-rp).unwrap() <= d } else { true }) {
             return Err(ZyxError::shape_error(format!("Cannot pad tensor with shape {sh:?} with padding {dims:?}").into()));
         }
-        let t0 = self.pad_zeros(padding.clone())?;
+        let t0 = self.pad_zeros(padding.iter().map(|(l, r)| (l.clone(), r.clone())))?;
         // 0/1 validity mask: bool (select requires a bool cond; the old
         // arithmetic where_ accepted any dtype by casting).
         let ones = Tensor::ones(sh.clone(), DType::Bool);
@@ -1662,34 +1671,41 @@ impl Tensor {
     pub fn reshape<D: Into<Tensor>>(&self, shape: impl IntoIterator<Item = D>) -> Result<Tensor, ZyxError> {
         let mut tensors = Self::cast_to_shape(shape);
         // Shape/dim tensors must be IDX_T (i64) after normalization.
-        let resolved: Vec<Option<i64>> = {
+        let mut infer_idx = None;
+        let mut infer_count = 0usize;
+        let mut has_negative = false;
+        let mut has_zero = false;
+        {
             let rt = RT.lock();
-            for t in &tensors {
+            for (i, t) in tensors.iter().enumerate() {
                 debug_assert_eq!(rt.dtype(t.id), DType::I64, "reshape dim tensor must have dtype IDX_T (i64)");
+                // Resolve -1 (infer) user-side: runtime knows nothing of sentinels.
+                let v = rt.resolve_symbolic(t.id).and_then(|c| match c.cast(DType::I64) {
+                    crate::dtype::Constant::I64(b) => Some(i64::from_le_bytes(b)),
+                    _ => None,
+                });
+                match v {
+                    Some(-1) => {
+                        infer_idx = Some(i);
+                        infer_count += 1;
+                    }
+                    Some(v) if v < -1 => has_negative = true,
+                    Some(0) => has_zero = true,
+                    _ => {}
+                }
             }
-            // Resolve -1 (infer) user-side: runtime knows nothing of sentinels.
-            tensors
-                .iter()
-                .map(|t| {
-                    rt.resolve_symbolic(t.id).and_then(|c| match c.cast(DType::I64) {
-                        crate::dtype::Constant::I64(b) => Some(i64::from_le_bytes(b)),
-                        _ => None,
-                    })
-                })
-                .collect()
-        };
-        let infer_count = resolved.iter().filter(|&&d| d == Some(-1)).count();
+        }
         if infer_count > 1 {
             return Err(ZyxError::shape_error("Can only infer one dimension (-1).".into()));
         }
-        if resolved.iter().any(|&d| d.is_some_and(|v| v < -1)) {
+        if has_negative {
             return Err(ZyxError::shape_error("Reshape dimensions must be >= -1.".into()));
         }
         // 0 is reserved as the internal inferred-dim marker; users infer with -1.
-        if resolved.contains(&Some(0)) {
+        if has_zero {
             return Err(ZyxError::shape_error("Reshape dimensions must be nonzero; use -1 to infer a dimension.".into()));
         }
-        if infer_count == 1 {
+        if let Some(infer) = infer_idx {
             // Symbolic inference: build `numel / product(others)` as a dim-op
             // expression over the input's dim tensors, so no concrete value is
             // ever needed at construction time (a symbolic seq dim stays
@@ -1706,36 +1722,23 @@ impl Tensor {
                 });
             }
             let numel = numel.expect("reshape: own_dims is non-empty");
-            let mut divisor: Option<Tensor> = None;
-            for (t, r) in tensors.iter().zip(&resolved) {
-                if *r != Some(-1) {
-                    divisor = Some(match divisor {
-                        None => t.clone(),
-                        Some(acc) => &acc * t,
-                    });
-                }
-            }
             // `reshape([-1])` has no other dims: inferred is just numel.
-            let mut divisor_opt: Option<Tensor> = None;
-            for (t, r) in tensors.iter().zip(&resolved) {
-                if *r != Some(-1) {
+            let mut divisor: Option<Tensor> = None;
+            for (i, t) in tensors.iter().enumerate() {
+                if i != infer {
                     // Dim arithmetic is IDX_T; normalize user-provided int widths.
                     let term = t.clone().cast(DType::I64);
-                    divisor_opt = Some(match divisor_opt {
+                    divisor = Some(match divisor {
                         None => term,
                         Some(acc) => &acc * &term,
                     });
                 }
             }
-            let inferred = match divisor_opt {
+            let inferred = match divisor {
                 Some(divisor) => &numel / &divisor,
-                None => numel.clone(),
+                None => numel,
             };
-            for (t, r) in tensors.iter_mut().zip(&resolved) {
-                if *r == Some(-1) {
-                    *t = inferred.clone();
-                }
-            }
+            tensors[infer] = inferred;
         }
         let shape = Tensor::stack(&tensors)?;
         let id = RT.lock().reshape(self.id, shape.id)?;
@@ -1793,8 +1796,13 @@ impl Tensor {
                 format!("Cannot transpose dimensions {dim0} and {dim1}, {dim1} is greater than rank {rank}").into(),
             ));
         }
+        let a = into_axis(dim0, rank as UAxis)?;
+        let b = into_axis(dim1, rank as UAxis)?;
+        if a == b {
+            return Ok(self.clone());
+        }
         let mut axes: Vec<Axis> = (0..Axis::try_from(rank).unwrap()).collect();
-        axes.swap(into_axis(dim0, rank as UAxis)? as usize, into_axis(dim1, rank as UAxis)? as usize);
+        axes.swap(a as usize, b as usize);
         self.permute(axes)
     }
 
@@ -3188,16 +3196,22 @@ impl Tensor {
         if tensors.is_empty() {
             return Err(ZyxError::shape_error("stack: empty".into()));
         }
-        let first_shape = tensors[0].resolve_shape();
-        for t in tensors {
-            if t.resolve_shape() != first_shape {
+        if tensors.len() == 1 {
+            let id = RT.lock().stack(std::slice::from_ref(&tensors[0].id))?;
+            return Ok(Tensor { id });
+        }
+        let ids: Vec<TensorId> = tensors.iter().map(|x| x.id).collect();
+        let mut rt = RT.lock();
+        let first_shape = rt.resolve_shape(ids[0]);
+        for &id in &ids {
+            let shape = rt.resolve_shape(id);
+            if shape != first_shape {
                 return Err(ZyxError::shape_error(
-                    format!("stack: all shapes must match, got {first_shape:?} and {:?}", t.resolve_shape()).into(),
+                    format!("stack: all shapes must match, got {first_shape:?} and {shape:?}").into(),
                 ));
             }
         }
-        let ids: Vec<TensorId> = tensors.iter().map(|x| x.id).collect();
-        let id = RT.lock().stack(&ids)?;
+        let id = rt.stack(&ids)?;
         Ok(Tensor { id })
     }
 
@@ -3834,15 +3848,28 @@ impl Tensor {
         if repeats.len() < rank {
             return Err(ZyxError::shape_error("Repeats must be greater or equal to rank of the tensor.".into()));
         }
-        let base_shape: Vec<Dim> = repeat_n(1, repeats.len() - rank).chain(shape.iter().copied()).collect();
-        let new_shape: Vec<Dim> = repeat_n(1i64, repeats.len() - rank).chain(shape).flat_map(|d| [1i64, d]).collect();
-        let expand_shape: Vec<Dim> =
-            repeats.iter().copied().zip(base_shape.iter().copied()).flat_map(Into::<[Dim; 2]>::into).collect();
-        let final_shape: Vec<Dim> = repeats.iter().copied().zip(base_shape.iter().copied()).map(|(r, d)| r * d).collect();
-        //println!("base_shape {base_shape:?} {new_shape:?} {expand_shape:?} {final_shape:?}");
-        let mut x = self.reshape(new_shape).unwrap();
-        x = x.expand(expand_shape).unwrap();
-        x = x.reshape(final_shape).unwrap();
+        let leading = repeats.len() - rank;
+        let mut x = self
+            .reshape(repeat_n(1i64, leading).chain(shape.iter().copied()).flat_map(|d| [1i64, d]))
+            .unwrap();
+        x = x
+            .expand(
+                repeats
+                    .iter()
+                    .copied()
+                    .zip(repeat_n(1, leading).chain(shape.iter().copied()))
+                    .flat_map(Into::<[Dim; 2]>::into),
+            )
+            .unwrap();
+        x = x
+            .reshape(
+                repeats
+                    .iter()
+                    .copied()
+                    .zip(repeat_n(1, leading).chain(shape.iter().copied()))
+                    .map(|(r, d)| r * d),
+            )
+            .unwrap();
         Ok(x)
     }
 
@@ -4180,9 +4207,9 @@ impl Tensor {
         // We can later add option for backend to disable these implicit conversions.
         let x_dtype = x.dtype();
         let y_dtype = y.dtype();
-        let x_shape = x.resolve_shape();
-        let y_shape = y.resolve_shape();
         if x_dtype != y_dtype {
+            let x_shape = x.resolve_shape();
+            let y_shape = y.resolve_shape();
             // Only a rank-0 tensor (shape []) is a scalar; it is cast to the other
             // operand's dtype rather than upcasting the tensor. A shape-[1] tensor
             // is a normal 1-D tensor and participates in implicit autocast.
@@ -4243,6 +4270,9 @@ impl Tensor {
     fn broadcast_shape(x: &Tensor, y: &Tensor) -> Result<(Vec<Tensor>, bool, bool), ZyxError> {
         let x_shape = x.resolve_shape();
         let y_shape = y.resolve_shape();
+        if x_shape == y_shape {
+            return Ok((Vec::new(), false, false));
+        }
         for (&x, &y) in x_shape.iter().rev().zip(y_shape.iter().rev()) {
             if x != y && x != 1 && y != 1 {
                 return Err(ZyxError::shape_error(

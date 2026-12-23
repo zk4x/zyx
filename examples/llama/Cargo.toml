@@ -8,8 +8,6 @@ license = "LGPL-3.0-only"
 zyx = { path = "../../zyx" }
 zyx-nn = { path = "../../zyx-nn" }
 zyx-derive = { path = "../../zyx-derive" }
-zyx-optim = { path = "../../zyx-optim" }
 tokenizers = "*"
 clap = { version = "*", features = ["derive"] }
 rand = "*"
-half = "*"

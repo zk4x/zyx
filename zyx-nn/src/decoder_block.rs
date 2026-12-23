@@ -169,7 +169,7 @@ impl DecoderBlock {
 
         let n_rep = (self.num_heads / self.n_kv_heads) as usize; // num_heads / n_kv_heads
         let k = repeat_kv(k, n_rep)?; // [b_size, num_heads, cache_len, head_dim]
-        let v = repeat_kv(v, n_rep)?; // [b_size, num_heads, cache_len, head_dim]
+        let v = repeat_kv(v, n_rep)?.contiguous()?; // [b_size, num_heads, cache_len, head_dim]
 
         let scale = Tensor::from(1.0f32 / (self.head_dim as f32).sqrt()).cast(DType::F32); // scalar
 
@@ -186,7 +186,8 @@ impl DecoderBlock {
             let mask = Tensor::full([seq_len_i, start + seq_len_i], f32::NEG_INFINITY).triu(start + 1)?.cast(attn.dtype()); // [seq_len, cache_len]
             attn + mask // [b_size, num_heads, seq_len, cache_len]
         };
-        let out = attn.softmax([-1])?.cast(v.dtype()).matmul(&v)?.cast(DType::F32).transpose(1, 2)?; // [b_size, seq_len, num_heads, head_dim]
+        let probs = attn.softmax([-1])?.cast(v.dtype()).contiguous()?;
+        let out = probs.matmul(&v)?.cast(DType::F32).transpose(1, 2)?; // [b_size, seq_len, num_heads, head_dim]
         let d = self.num_heads * self.head_dim; // num_heads * head_dim
         let out = out.reshape([b_size, seq_len, d.into()])?; // [b_size, seq_len, num_heads * head_dim]
         let xs = self.attn_output.forward(out)? + residual; // [b_size, seq_len, n_embd]

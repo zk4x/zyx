@@ -7,7 +7,12 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::{
-    DType, Map, Set, backend::{Dev, Placement, Pool, Shard}, dtype::Constant, kernel::{Op, OpId}, runtime::Runtime, shape::Dim,
+    DType, Map, Set,
+    backend::{Dev, Placement, Pool, Shard},
+    dtype::Constant,
+    kernel::{Op, OpId},
+    runtime::Runtime,
+    shape::Dim,
 };
 
 mod autograd;
@@ -451,7 +456,110 @@ impl Runtime {
     }
 
     pub(crate) fn class_rank(&self, class: OpId) -> usize {
-        self.class_shape(class).len()
+        if class.is_null() {
+            return 0;
+        }
+        match &self.ops[class].op {
+            Op::Const(_) => 0,
+            Op::Select { cond, if_true, if_false } => {
+                let st = self.class_rank(*if_true);
+                if st != 0 {
+                    st
+                } else {
+                    let sf = self.class_rank(*if_false);
+                    if sf != 0 { sf } else { self.class_rank(*cond) }
+                }
+            }
+            Op::Stack { ops } => {
+                for &e in ops.iter() {
+                    let r = self.class_rank(e);
+                    if r != 0 {
+                        if self.ops_hash.contains_key(&Op::Const(Constant::idx(ops.len() as i64))) {
+                            return 1 + r;
+                        }
+                        return 0;
+                    }
+                }
+                0
+            }
+            Op::Index { vec, idx } => match &self.ops[*vec].op {
+                Op::Stack { ops } => self.class_rank(ops[*idx]),
+                Op::Kernel(inner) => {
+                    let shape = inner.outputs[*idx].1;
+                    if shape.is_null() {
+                        0
+                    } else {
+                        match &self.ops[shape].op {
+                            Op::Stack { ops } => ops.len(),
+                            _ => 1,
+                        }
+                    }
+                }
+                n => panic!("Index vec must be a Stack or Custom class, got {n:?}"),
+            },
+            Op::Param { shape, .. } | Op::Expand { shape, .. } | Op::Reshape { shape, .. } => {
+                if shape.is_null() {
+                    0
+                } else {
+                    match &self.ops[*shape].op {
+                        Op::Stack { ops } => ops.len(),
+                        _ => 1,
+                    }
+                }
+            }
+            Op::Permute { x, .. } => self.class_rank(*x),
+            Op::Pad { x, .. } | Op::Narrow { x, .. } => self.class_rank(*x),
+            Op::Flip { x, .. }
+            | Op::Cast { x, .. }
+            | Op::Bitcast { x, .. }
+            | Op::Unary { x, .. }
+            | Op::After { x, .. }
+            | Op::ToDevice { x, .. }
+            | Op::Contiguous { x }
+            | Op::Detach { x } => self.class_rank(*x),
+            Op::Binary { x, y, .. } => {
+                let sx = self.class_rank(*x);
+                if sx != 0 { sx } else { self.class_rank(*y) }
+            }
+            Op::Reduce { x, .. } => {
+                let r = self.class_rank(*x);
+                debug_assert!(r > 0, "Reduce of scalar");
+                r - 1
+            }
+            Op::Store { dst, .. } => self.class_rank(*dst),
+            Op::Program { outputs, .. } => {
+                let Op::Stack { ref ops } = self.ops[*outputs].op else {
+                    unreachable!("shape: kernel outputs must be a Stack class")
+                };
+                self.class_rank(ops[0])
+            }
+            Op::Kernel(inner) => {
+                let (_, shape, _) =
+                    inner.outputs.iter().find(|(c, _, _)| *c == class).expect("Custom node queried outside its output classes");
+                if shape.is_null() {
+                    0
+                } else {
+                    match &self.ops[*shape].op {
+                        Op::Stack { ops } => ops.len(),
+                        _ => 1,
+                    }
+                }
+            }
+            Op::Source(_)
+            | Op::GPU(_)
+            | Op::Spirv(_)
+            | Op::PTX(_)
+            | Op::Storage { .. }
+            | Op::Load { .. }
+            | Op::Copy { .. }
+            | Op::Range { .. }
+            | Op::Loop { .. }
+            | Op::EndLoop
+            | Op::Barrier
+            | Op::Wmma { .. }
+            | Op::TT { .. }
+            | Op::Unroll { .. } => unreachable!("shape: kernel-internal op never appears in graph classes"),
+        }
     }
 
     pub(crate) fn class_shape(&self, class: OpId) -> Vec<OpId> {
@@ -461,15 +569,16 @@ impl Runtime {
         match &self.ops[class].op {
             Op::Const(_) => Vec::new(),
             Op::Select { cond, if_true, if_false } => {
-                let st = self.class_shape(*if_true);
-                if !st.is_empty() {
-                    return st;
+                if self.class_rank(*if_true) != 0 {
+                    return self.class_shape(*if_true);
                 }
-                let sf = self.class_shape(*if_false);
-                if !sf.is_empty() { sf } else { self.class_shape(*cond) }
+                if self.class_rank(*if_false) != 0 {
+                    return self.class_shape(*if_false);
+                }
+                self.class_shape(*cond)
             }
             Op::Stack { ops } => {
-                if let Some(&e) = ops.iter().find(|&&e| !self.class_shape(e).is_empty())
+                if let Some(&e) = ops.iter().find(|&&e| self.class_rank(e) != 0)
                     && let Some(&nid) = self.ops_hash.get(&Op::Const(Constant::idx(ops.len() as i64)))
                 {
                     let mut s = self.class_shape(e);
@@ -508,8 +617,11 @@ impl Runtime {
             | Op::Contiguous { x } => self.class_shape(*x),
             Op::Detach { x } => self.class_shape(*x),
             Op::Binary { x, y, .. } => {
-                let sx = self.class_shape(*x);
-                if !sx.is_empty() { sx } else { self.class_shape(*y) }
+                if self.class_rank(*x) != 0 {
+                    self.class_shape(*x)
+                } else {
+                    self.class_shape(*y)
+                }
             }
             Op::Reduce { x, reduce_axis, .. } => {
                 let mut s = self.class_shape(*x);
