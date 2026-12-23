@@ -12,13 +12,15 @@
 // (`LD_LIBRARY_PATH`, the default directories), exactly as CUDA's driver is:
 // build/copy `libskamandros.so` somewhere on it and zyx finds it.
 
-use super::{ChunkId, Cmd, CmdQueue, Dev, DeviceInfo, DeviceProgramId, LaunchArg, Placement, PlanDim, Pool, Shard};
+use super::{ChunkId, Cmd, CmdQueue, Dev, DeviceInfo, DeviceProgramId, LaunchArg, Placement, Pool, Shard};
 use crate::{
     DType, Map, Set, ZyxError,
     backend::DTypeCapability,
     dtype::Constant,
     error::{BackendError, ErrorStatus},
+    graph::Leaf,
     kernel::{Kernel, Op, OpId},
+    runtime::Runtime,
     shape::Dim,
     slab::Slab,
 };
@@ -658,6 +660,7 @@ impl TTPartition {
         dev: &mut TTDevice,
         resolved: &mut Map<OpId, Arc<Placement>>,
         vars: &Map<OpId, Constant>,
+        resolved_dims: &Map<OpId, Dim>,
     ) -> Result<(), BackendError> {
         let my_pool = dev.memory_pool;
         debug_assert_eq!(my_pool, Pool::TT(self.dev), "TT partition replayed on the wrong device");
@@ -670,7 +673,7 @@ impl TTPartition {
                             continue;
                         }
                         let el = Dim::from(dtype.bit_size() / 8);
-                        let bytes = dims.iter().map(|d| d.eval(vars)).fold(el, |a, b| a * b);
+                        let bytes = dims.iter().map(|d| resolved_dims[d]).fold(el, |a, b| a * b);
                         debug_assert!(bytes >= 0, "TT replay allocated negative bytes");
                         let chunk = my_pool.allocate(bytes)?;
                         resolved.insert(
@@ -722,7 +725,13 @@ impl Dev {
     /// sources stage through host temps and swizzle to face order (zero-filled
     /// halo); TT sources are already tile layout and copy physical bytes
     /// unchanged. `shape` is the logical shape.
-    pub(crate) fn tilize_transfer(&self, src: &Arc<Placement>, shape: &[Dim], dtype: DType) -> Result<Arc<Placement>, ZyxError> {
+    pub(crate) fn tilize_transfer(
+        &self,
+        rt: &mut Runtime,
+        src: &Arc<Placement>,
+        shape: &[Dim],
+        dtype: DType,
+    ) -> Result<Arc<Placement>, ZyxError> {
         let Dev::TT(_) = self else {
             panic!("tilize_transfer: not a TT device: {self:?}");
         };
@@ -758,14 +767,14 @@ impl Dev {
                 dst: OpId::from(1),
                 dst_pool: self.pool(),
                 dst_dtype: dtype,
-                dst_dims: phys_dims.iter().map(|&d| PlanDim::Const(d)).collect(),
+                dst_dims: phys_dims.iter().map(|&d| rt.push_const_global(Constant::idx(d))).collect(),
             });
             let mut boundary = Map::default();
-            boundary.insert(OpId::from(0), Arc::clone(src));
+            boundary.insert(OpId::from(0), Leaf::Data(Arc::clone(src)));
             let mut outputs = Set::default();
             outputs.insert(OpId::from(1));
             let plan = queue.schedule(&outputs);
-            let out = plan.replay(boundary, &Map::default())?;
+            let out = plan.replay(rt, &boundary)?;
             return Ok(Arc::clone(&out[&OpId::from(1)]));
         }
         // Logical bytes to a host temp through the existing copy path.
@@ -776,14 +785,14 @@ impl Dev {
             dst: OpId::from(1),
             dst_pool: Pool::Host,
             dst_dtype: dtype,
-            dst_dims: shape.iter().map(|&d| PlanDim::Const(d)).collect(),
+            dst_dims: shape.iter().map(|&d| rt.push_const_global(Constant::idx(d))).collect(),
         });
         let mut boundary = Map::default();
-        boundary.insert(OpId::from(0), Arc::clone(src));
+        boundary.insert(OpId::from(0), Leaf::Data(Arc::clone(src)));
         let mut outputs = Set::default();
         outputs.insert(OpId::from(1));
         let plan = queue.schedule(&outputs);
-        let out = plan.replay(boundary, &Map::default())?;
+        let out = plan.replay(rt, &boundary)?;
         let staged = Arc::clone(&out[&OpId::from(1)]);
         let [staged_shard] = &staged.shards[..] else {
             unreachable!("tilize_transfer: staged placement changed shape");
@@ -814,14 +823,14 @@ impl Dev {
             dst: OpId::from(1),
             dst_pool: self.pool(),
             dst_dtype: dtype,
-            dst_dims: phys_dims.iter().map(|&d| PlanDim::Const(d)).collect(),
+            dst_dims: phys_dims.iter().map(|&d| rt.push_const_global(Constant::idx(d))).collect(),
         });
         let mut boundary = Map::default();
-        boundary.insert(OpId::from(0), staged);
+        boundary.insert(OpId::from(0), Leaf::Data(staged));
         let mut outputs = Set::default();
         outputs.insert(OpId::from(1));
         let plan = queue.schedule(&outputs);
-        let out = plan.replay(boundary, &Map::default())?;
+        let out = plan.replay(rt, &boundary)?;
         Ok(Arc::clone(&out[&OpId::from(1)]))
     }
 
@@ -831,6 +840,7 @@ impl Dev {
     /// and moves logical bytes. `shape` is the logical shape.
     pub(crate) fn untilize_transfer(
         &self,
+        rt: &mut Runtime,
         src: &Arc<Placement>,
         shape: &[Dim],
         dtype: DType,
@@ -870,14 +880,14 @@ impl Dev {
                 dst: OpId::from(1),
                 dst_pool,
                 dst_dtype: dtype,
-                dst_dims: phys_dims.iter().map(|&d| PlanDim::Const(d)).collect(),
+                dst_dims: phys_dims.iter().map(|&d| rt.push_const_global(Constant::idx(d))).collect(),
             });
             let mut boundary = Map::default();
-            boundary.insert(OpId::from(0), Arc::clone(src));
+            boundary.insert(OpId::from(0), Leaf::Data(Arc::clone(src)));
             let mut outputs = Set::default();
             outputs.insert(OpId::from(1));
             let plan = queue.schedule(&outputs);
-            let out = plan.replay(boundary, &Map::default())?;
+            let out = plan.replay(rt, &boundary)?;
             return Ok(Arc::clone(&out[&OpId::from(1)]));
         }
         // Physical bytes to a host temp (the replay TT-source override counts
@@ -888,14 +898,14 @@ impl Dev {
             dst: OpId::from(1),
             dst_pool: Pool::Host,
             dst_dtype: dtype,
-            dst_dims: phys_dims.iter().map(|&d| PlanDim::Const(d)).collect(),
+            dst_dims: phys_dims.iter().map(|&d| rt.push_const_global(Constant::idx(d))).collect(),
         });
         let mut boundary = Map::default();
-        boundary.insert(OpId::from(0), Arc::clone(src));
+        boundary.insert(OpId::from(0), Leaf::Data(Arc::clone(src)));
         let mut outputs = Set::default();
         outputs.insert(OpId::from(1));
         let plan = queue.schedule(&outputs);
-        let out = plan.replay(boundary, &Map::default())?;
+        let out = plan.replay(rt, &boundary)?;
         let staged = Arc::clone(&out[&OpId::from(1)]);
         let [staged_shard] = &staged.shards[..] else {
             unreachable!("untilize_transfer: staged placement changed shape");
@@ -927,14 +937,14 @@ impl Dev {
             dst: OpId::from(1),
             dst_pool,
             dst_dtype: dtype,
-            dst_dims: shape.iter().map(|&d| PlanDim::Const(d)).collect(),
+            dst_dims: shape.iter().map(|&d| rt.push_const_global(Constant::idx(d))).collect(),
         });
         let mut boundary = Map::default();
-        boundary.insert(OpId::from(0), staged);
+        boundary.insert(OpId::from(0), Leaf::Data(staged));
         let mut outputs = Set::default();
         outputs.insert(OpId::from(1));
         let plan = queue.schedule(&outputs);
-        let out = plan.replay(boundary, &Map::default())?;
+        let out = plan.replay(rt, &boundary)?;
         Ok(Arc::clone(&out[&OpId::from(1)]))
     }
 }

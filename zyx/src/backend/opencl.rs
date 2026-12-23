@@ -10,8 +10,7 @@
 #![allow(clippy::unused_self)]
 
 use super::{
-    AllocPlan, ChunkId, Cmd, DTypeCapability, DeviceInfo, DeviceProgramId, GwsDim, LaunchArg, ParamKind, Placement, PlanDim,
-    Pool, Shard,
+    AllocPlan, ChunkId, Cmd, DTypeCapability, DeviceInfo, DeviceProgramId, GwsDim, LaunchArg, ParamKind, Placement, Pool, Shard,
 };
 use crate::{
     DType,
@@ -171,6 +170,7 @@ enum Command {
         allocs: Vec<Vec<AllocPlan>>,
         bound: Vec<(OpId, ChunkId, usize)>,
         vars: Vec<(OpId, Constant)>,
+        dims: Vec<(OpId, Dim)>,
         deaths: Vec<Vec<OpId>>,
         reply: ReplayReply,
     },
@@ -811,7 +811,7 @@ pub(super) fn ensure_pool_table(config: &OpenCLConfig, debug_dev: bool) -> Resul
                                 let program_id = programs.push(OpenCLProgram { program, kernel, lws, gws, params });
                                 let _ = reply.send(Ok(program_id));
                             }
-                            Command::Replay { cmds, queues: assign, waits, allocs, bound, vars, deaths, reply } => {
+                            Command::Replay { cmds, queues: assign, waits, allocs, bound, vars, dims, deaths, reply } => {
                                 // One roundtrip per partition replay.
                                 // Opening fence: the previous replay's
                                 // launches are async — drain every queue
@@ -852,6 +852,7 @@ pub(super) fn ensure_pool_table(config: &OpenCLConfig, debug_dev: bool) -> Resul
                                 // order in, stable addresses out.
                                 let result = (|| -> Result<Vec<(OpId, ChunkId, usize)>, BackendError> {
                                     let vars_map: Map<OpId, Constant> = vars.into_iter().collect();
+                                    let dims_map: Map<OpId, Dim> = dims.into_iter().collect();
                                     let mut slot_chunk: Map<OpId, (ChunkId, usize)> =
                                         bound.into_iter().map(|(s, c, o)| (s, (c, o))).collect();
                                     // Fresh defs' region lengths (offset is 0
@@ -883,8 +884,7 @@ pub(super) fn ensure_pool_table(config: &OpenCLConfig, debug_dev: bool) -> Resul
                                                         Some(region) => region,
                                                         None => {
                                                             let el = Dim::from(dtype.bit_size() / 8);
-                                                            let bytes =
-                                                                dims.iter().map(|d| d.eval(&vars_map)).fold(el, |a, b| a * b);
+                                                            let bytes = dims.iter().map(|d| dims_map[d]).fold(el, |a, b| a * b);
                                                             if bytes < 0 {
                                                                 return Err(BackendError {
                                                                     status: ErrorStatus::MemoryAllocation,
@@ -1473,7 +1473,7 @@ impl OpenCLDevice {
         };
         let mut writer: Map<OpId, (usize, usize)> = Map::default();
         let mut readers: Map<OpId, Vec<(usize, usize)>> = Map::default();
-        let mut spec: Map<OpId, (DType, Vec<PlanDim>)> = Map::default();
+        let mut spec: Map<OpId, (DType, Vec<OpId>)> = Map::default();
         let mut paired: Set<OpId> = Set::default();
         let mut round_robin = 0usize;
         let mut assign: Vec<usize> = Vec::with_capacity(cmds.len());
@@ -1666,6 +1666,7 @@ impl OpenCLPartition {
         dev: &mut OpenCLDevice,
         resolved: &mut Map<OpId, Arc<Placement>>,
         vars: &Map<OpId, Constant>,
+        dims: &Map<OpId, Dim>,
     ) -> Result<(), BackendError> {
         let my_pool = dev.memory_pool;
         // Bound slots addressed to this pool; caller-side defs stay
@@ -1677,6 +1678,7 @@ impl OpenCLPartition {
             }
         }
         let vars_vec: Vec<(OpId, Constant)> = vars.iter().map(|(s, c)| (*s, *c)).collect();
+        let dims_vec: Vec<(OpId, Dim)> = dims.iter().map(|(s, d)| (*s, *d)).collect();
         let dead = |_| BackendError { status: ErrorStatus::KernelLaunch, context: "opencl worker thread died".into() };
         let dead_rx = |_: std::sync::mpsc::RecvError| BackendError {
             status: ErrorStatus::KernelLaunch,
@@ -1691,6 +1693,7 @@ impl OpenCLPartition {
                 allocs: self.allocs.clone(),
                 bound,
                 vars: vars_vec,
+                dims: dims_vec,
                 deaths: self.deaths.clone(),
                 reply,
             })

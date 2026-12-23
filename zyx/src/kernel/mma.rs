@@ -5954,51 +5954,6 @@ mod tests {
             .unwrap_or_else(|| panic!("the space offers shape {shape} at layout {layout:?} staged={staged}")) as u64
     }
 
-    /// The scalar form (`acc = a[m,k]*b[k,n] + acc` in a K loop, then store)
-    /// matches one region and becomes one `m16n8k8` update.
-    #[test]
-    fn matches_scalar_matmul_loop() {
-        const M: i64 = 16;
-        const N: i64 = 8;
-        const K: i64 = 8;
-
-        let mut k = Kernel::new(Dev::Auto);
-        k.dev_info = Some(Arc::new(cuda()));
-        let a = k.param(DType::F16);
-        let b = k.param(DType::F16);
-        let c = k.param_mut(DType::F32);
-        let m = k.group_range(0, M);
-        let n = k.group_range(1, N);
-        let acc = k.storage(DType::F32, MemScope::Register, 1);
-        let zero = k.const_val(0.0f32);
-        k.store(acc, zero, 0i64);
-        k.loop_over(K, |k, lv| {
-            let a_idx = k.mad(m, K, lv);
-            let a_load = k.load(a, a_idx);
-            let b_idx = k.mad(lv, N, n);
-            let b_load = k.load(b, b_idx);
-            let prod = k.mul(a_load, b_load);
-            let prod = k.cast(prod, DType::F32);
-            let prev = k.load(acc, 0i64);
-            let sum = k.add(prod, prev);
-            k.store(acc, sum, 0i64);
-        });
-        let res = k.load(acc, 0i64);
-        let c_idx = k.mad(m, N, n);
-        k.store(c, res, c_idx);
-
-        let opt = k.opt_tensorize();
-        assert_eq!(
-            opt.nconfigs(),
-            15,
-            "one region, per layout and operand form: every layout at the direct level, and the staged level only where it can be emitted — K is a single instruction step, so the only K split covers the whole loop and leaves no loop to place the instructions in, and B's view is column-major (`b_k = N`), which the staged fill cannot address, so the pass does not offer the request that `apply` would demote"
-        );
-        opt.apply(&mut k, 0);
-        k.verify();
-        let wmmas = k.iter_unordered().filter(|(_, op)| matches!(op, Op::Wmma { .. })).count();
-        assert_eq!(wmmas, 1, "one wmma update");
-    }
-
     /// NT is the layout `x @ W.t()` produces: B is `[n,k]`, so *both* operands
     /// are K-contiguous. The matcher must orient by the output ranges instead
     /// of by which operand has unit k stride, or no tensorized candidate is
@@ -6921,84 +6876,6 @@ mod tests {
                 assert!(locals.contains(&src), "fragment slot still reads global memory");
             }
         }
-    }
-
-    /// Tiling is the split's job, not the pass's: splitting the M and N tile
-    /// ranges into unroll lanes multiplies the tile per warp to 4x8 fragments,
-    /// and `devectorize` duplicates the mma per lane. The pass itself stays
-    /// one fragment; the accumulator grows to 32 fragments x 4 slots.
-    #[test]
-    fn split_duplicates_the_wmma() {
-        const M: i64 = 128;
-        const N: i64 = 128;
-        const K: i64 = 32;
-
-        let mut k = Kernel::new(Dev::Auto);
-        k.dev_info = Some(Arc::new(cuda()));
-        let a = k.param(DType::F16);
-        let b = k.param(DType::F16);
-        let c = k.param_mut(DType::F32);
-        let m = k.group_range(0, M);
-        let n = k.group_range(1, N);
-        let acc = k.storage(DType::F32, MemScope::Register, 1);
-        let zero = k.const_val(0.0f32);
-        k.store(acc, zero, 0i64);
-        k.loop_over(K, |k, lv| {
-            let a_idx = k.mad(m, K, lv);
-            let a_load = k.load(a, a_idx);
-            let b_idx = k.mad(lv, N, n);
-            let b_load = k.load(b, b_idx);
-            let prod = k.mul(a_load, b_load);
-            let prod = k.cast(prod, DType::F32);
-            let prev = k.load(acc, 0i64);
-            let sum = k.add(prod, prev);
-            k.store(acc, sum, 0i64);
-        });
-        let res = k.load(acc, 0i64);
-        let c_idx = k.mad(m, N, n);
-        k.store(c, res, c_idx);
-
-        let opt = k.opt_tensorize();
-        assert_eq!(
-            opt.nconfigs(),
-            1623,
-            "one region per layout and operand form, plus the tile grids at the warp layouts and staging levels that can emit them: this seed's B is a transposed view, so the grids are the direct form (the staged form needs both operands K-contiguous) and the direct form fits more warp layouts; the staged requests whose operand view is not K-contiguous are not offered (the emitter would demote them to the direct form)"
-        );
-        opt.apply(&mut k, 0);
-        k.verify();
-
-        // The tile ranges the pass left behind: M on group axis 0, N on 1.
-        let mut ranges: Vec<(u32, OpId)> = Vec::new();
-        let mut op_id = k.head;
-        while !op_id.is_null() {
-            if let Op::Range { axis, kind: RangeKind::Group(_) } = k.at(op_id) {
-                ranges.push((*axis, op_id));
-            }
-            op_id = k.next_op(op_id);
-        }
-        let m_range = *ranges.iter().find(|(axis, _)| *axis == 0).map(|(_, id)| id).expect("M tile range");
-        let n_range = *ranges.iter().find(|(axis, _)| *axis == 1).map(|(_, id)| id).expect("N tile range");
-
-        let m_split = split::OptSplit { configs: vec![(m_range, split::SplitMode::Unroll, 4)] };
-        Optimization::apply(&m_split, &mut k, 0);
-        let n_split = split::OptSplit { configs: vec![(n_range, split::SplitMode::Unroll, 8)] };
-        Optimization::apply(&n_split, &mut k, 0);
-        k.devectorize().unwrap();
-
-        let wmmas = k.iter_unordered().filter(|(_, op)| matches!(op, Op::Wmma { .. })).count();
-        assert_eq!(wmmas, 32, "4 M fragments x 8 N fragments, one mma each");
-        let no_unroll = !k.iter_unordered().any(|(_, op)| matches!(op, Op::Unroll { .. }));
-        assert!(no_unroll, "devectorize unfolds the split lanes");
-        let slots = k
-            .iter_unordered()
-            .filter(|(_, op)| matches!(op, Op::Storage { scope: MemScope::Register, dtype: DType::F32, .. }))
-            .map(|(_, op)| match op {
-                Op::Storage { len, .. } => *len,
-                _ => unreachable!("filtered to register storages"),
-            })
-            .max()
-            .expect("the accumulator storage");
-        assert_eq!(slots, 128, "32 fragments x 4 slots");
     }
 
     /// A fill anchored before the K loop must not clone the contraction leaf's

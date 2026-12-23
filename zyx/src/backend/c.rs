@@ -103,6 +103,7 @@ impl CPartition {
         dev: &mut CDevice,
         resolved: &mut Map<OpId, Arc<Placement>>,
         vars: &Map<OpId, Constant>,
+        resolved_dims: &Map<OpId, Dim>,
     ) -> Result<(), BackendError> {
         let host = super::host::pool();
         let dying: Set<OpId> = self.deaths.iter().flatten().copied().collect();
@@ -118,7 +119,7 @@ impl CPartition {
                             if resolved.contains_key(slot) || local.contains_key(slot) {
                                 continue;
                             }
-                            let bytes = dims.iter().map(|d| d.eval(vars)).fold(dtype.bit_size() as i64 / 8, |a, b| a * b);
+                            let bytes = dims.iter().map(|d| resolved_dims[d]).fold(dtype.bit_size() as i64 / 8, |a, b| a * b);
                             debug_assert!(bytes >= 0, "C replay allocated negative bytes");
                             let chunk = pool.allocate(bytes)?;
                             if dying.contains(slot) {
@@ -362,21 +363,20 @@ impl CDevice {
             flags.finish() as u32
         };
 
-        let cache_dir = if crate::cache_disabled() {
-            None
-        } else {
-            std::env::var_os("XDG_CONFIG_HOME")
-                .and_then(|p| {
-                    let p = PathBuf::from(p);
-                    if p.is_absolute() { Some(p) } else { None }
-                })
-                .or_else(|| std::env::home_dir().map(|h| h.join(".config")))
-                .map(|p| p.join("zyx/cache/c"))
-        };
+        let cache_dir = std::env::var_os("XDG_CONFIG_HOME")
+            .and_then(|p| {
+                let p = PathBuf::from(p);
+                if p.is_absolute() { Some(p) } else { None }
+            })
+            .or_else(|| std::env::home_dir().map(|h| h.join(".config")))
+            .map(|p| p.join("zyx/cache/c"));
 
         // Skip the disk cache when debug_asm is set so the generated source is
         // always printed below.
-        if !debug_asm && let Some(ref cache_dir) = cache_dir {
+        if !crate::cache_refresh()
+            && !debug_asm
+            && let Some(ref cache_dir) = cache_dir
+        {
             let cached_so = cache_dir.join(format!("{hash:016x}-{flags_tag:08x}.so"));
             if cached_so.is_file()
                 && let Ok(lib) = unsafe { Library::new(&cached_so) }

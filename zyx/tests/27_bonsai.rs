@@ -9,7 +9,7 @@
 //! values against a scalar reference, so a wrong fusion fails as loudly as a
 //! wrong lowering. The point of the file is the lowering: run it with
 //! `ZYX_DEBUG=2` (egraph) for the kernel list, or with
-//! `ZYX_DEBUG=1 ZYX_NO_CACHE=1` to make the autotune search print the winning
+//! `ZYX_DEBUG=1 ZYX_REFRESH_CACHE=1` to make the autotune search print the winning
 //! kernel's measured time and bandwidth.
 //!
 //! Decode shape: `seq = 1` at the last cache position (`POS = 4095`), so the

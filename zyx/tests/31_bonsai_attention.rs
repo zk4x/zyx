@@ -12,7 +12,7 @@
 //! with the causal mask.
 //!
 //! ```text
-//! ZYX_DEV=cuda ZYX_NO_CACHE=1 cargo test --test 31_bonsai_attention -- --nocapture
+//! ZYX_DEV=cuda ZYX_REFRESH_CACHE=1 cargo test --test 31_bonsai_attention -- --nocapture
 //! ```
 //!
 //! `ZYX_DEBUG=8` prints the winning IR of each kernel, `ZYX_DEBUG=256` the

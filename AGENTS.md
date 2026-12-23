@@ -281,14 +281,15 @@ suite after every edit; never make a commit wait for the push gate.
 | before a commit | the zyx Rust test suite on the GPU: `cd zyx && AGENT=1 ZYX_DEV=cuda cargo test --lib --tests`. Other crates and the non-Rust checks are not part of a commit. |
 | before a push | `./run_ci.sh` (repo root): zyx suite, zyx-nn/zyx-optim/zyx-derive tests, doctests, private-item rustdoc, `cargo fmt --check`, examples check + run, zyx-py (when torch/pytest/maturin exist), book examples. |
 
-- Pin the device with `ZYX_DEV` only. NEVER set `XDG_CONFIG_HOME`: the
+- NEVER set `XDG_CONFIG_HOME`: the
   default config dir is the warm kernel cache (compiled kernels live in
   `$XDG_CONFIG_HOME/zyx/cache/`), and a fresh dir makes every run recompile
   every kernel — several times slower for no signal.
-- `ZYX_NO_CACHE=1` disables every on-disk cache (autotune winners and the C
-  backend objects) for that run. Use it when a run must search again;
-  NEVER delete cache files by hand (`~/.config/zyx/cache/...`) — a warm
-  cache is the default and clearing it only slows the next run down.
+- `ZYX_REFRESH_CACHE=1` skips every on-disk cache read and overwrites the
+  entries with fresh results (autotune winners and the C backend objects)
+  for that run. Use it when a run must search again; NEVER delete cache
+  files by hand (`~/.config/zyx/cache/...`) — a warm cache is the default
+  and clearing it only slows the next run down.
 - `08_graph`-style failures when no `ZYX_DEV` is pinned are autotune/device
   selection, not necessarily the change under test; re-run pinned first.
 - A pre-existing red suite is reported, not folded into the current change.

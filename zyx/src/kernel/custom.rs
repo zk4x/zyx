@@ -19,18 +19,17 @@
 use std::ops::{Range, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive};
 use std::sync::Arc;
 
-use crate::backend::{Cmd, CmdQueue, DeviceInfo, GwsDim, LaunchArg, Placement, PlanDim, ProgramId, Shard};
+use crate::backend::{Cmd, CmdQueue, DeviceInfo, GwsDim, LaunchArg, Placement, ProgramId, Shard};
 use crate::dtype::Constant;
 use crate::error::BackendError;
-use crate::graph::OpNode;
+use crate::graph::{Leaf, OpNode};
 use crate::kernel::{
     BOp, GPUOp, IDX_T, Kernel, LdMatrixDims, LdMatrixNum, LdMatrixTrans, LdMatrixType, MMADType, MMADims, MMALayout, MemScope,
     Op, OpId, PTXOp, ParamKind, RangeKind, SourceBlock, UOp, ops::TileDim,
 };
-use crate::runtime::{Runtime, TensorData};
+use crate::runtime::{Runtime, TensorKind};
 use crate::shape::UAxis;
 use crate::slab::Slab;
-use crate::symbolic::{Expr, ExprId};
 use crate::tensor::TensorId;
 use crate::types::TinyVec;
 use crate::{DType, Tensor, ZyxError, bf16, f16, shape::Dim};
@@ -1393,30 +1392,18 @@ impl Runtime {
         // Routing mirrors `Runtime::stack`: the graph path runs iff any
         // operand is a graph tensor of the current tape; otherwise the
         // kernel launches eagerly.
-        let any_graph = inputs.iter().any(|&input| self.is_graph(input));
+        let any_graph = inputs.iter().any(|&input| matches!(self.tensors[input], TensorKind::Op { .. }));
         if any_graph {
             let graph_id = inputs
                 .iter()
-                .find(|&&input| self.is_graph(input))
-                .map(|&input| match self.tensors[input] {
-                    TensorData::Graph { graph_id, .. }
-                    | TensorData::GraphLeaf { graph_id, .. }
-                    | TensorData::Promoted { graph_id, .. } => graph_id,
-                    TensorData::Eager { .. }
-                    | TensorData::Leaf { .. }
-                    | TensorData::PendingLeaf { .. }
-                    | TensorData::Symbolic { .. } => {
-                        unreachable!("forward: non-graph input {input} passed graph routing: {:?}", self.tensors[input])
-                    }
+                .find_map(|&input| match self.tensors[input] {
+                    TensorKind::Op { graph, .. } => Some(graph),
+                    _ => None,
                 })
                 .unwrap();
+
             self.assert_graph_alive(graph_id);
 
-            // Materialized eager inputs must live in the program's memory
-            // pool (they are read as buffers at launch). Unmaterialized eager
-            // kernels have no device yet; cross-device placement for them and
-            // for graph inputs is resolved at compile time by
-            // `Graph::add_memory_ops`.
             let prog_pool = program.dev.pool();
             for &input in inputs {
                 if self.is_graph(input) {
@@ -1435,29 +1422,10 @@ impl Runtime {
                 }
             }
 
-            // Promote eager inputs into the graph and resolve every input to
-            // a class (mirrors `Runtime::binary` / `stack`'s graph arm).
+            // Resolve every input to a class in the target graph.
             let mut input_classes = Vec::with_capacity(inputs.len());
             for &input in inputs {
-                let is_pure_const = match self.tensors[input] {
-                    TensorData::Symbolic { expr, .. } => matches!(self.exprs[expr], Expr::Constant { .. }),
-                    _ => false,
-                };
-                if !self.is_graph(input) && !is_pure_const {
-                    self.promote_to_graph(input, graph_id)?;
-                }
-                input_classes.push(match self.tensors[input] {
-                    TensorData::Graph { class_id, .. }
-                    | TensorData::GraphLeaf { class_id, .. }
-                    | TensorData::Promoted { class_id, .. } => class_id,
-                    TensorData::Symbolic { expr, .. } => match self.exprs[expr].clone() {
-                        Expr::Constant { value } => self.push_const(graph_id, value),
-                        ref e => todo!("forward: promote symbolic scalar tid {input} ({e:?}) into a graph"),
-                    },
-                    TensorData::Eager { .. } | TensorData::Leaf { .. } | TensorData::PendingLeaf { .. } => {
-                        todo!("forward: promote symbolic scalar tid {input} ({:?}) into a graph", self.tensors[input])
-                    }
-                });
+                input_classes.push(self.operand_class(graph_id, input)?);
             }
 
             // Per output: the shape expression. `Runtime::stack` routes by
@@ -1466,75 +1434,38 @@ impl Runtime {
             // and stack in the egraph. The kernel-node shape CLASS comes from
             // the same call: a graph stack tensor already IS classes; a slab
             // expression replays into the graph.
-            let mut shape_classes = Vec::with_capacity(shapes.len());
-            let mut shape_ids = Vec::with_capacity(shapes.len());
+            let mut shape_classes: Vec<OpId> = Vec::with_capacity(shapes.len());
             for shape in shapes.iter() {
                 if shape.is_empty() {
                     shape_classes.push(OpId::NULL);
-                    shape_ids.push(ExprId::SCALAR);
                     continue;
                 }
                 let sid = self.stack(shape)?;
-                let shape_class = match self.tensors[sid] {
-                    TensorData::Graph { class_id, .. } | TensorData::GraphLeaf { class_id, .. } => class_id,
-                    TensorData::Symbolic { .. } => self.replay_symbolic_into_graph(graph_id, sid),
-                    TensorData::Eager { .. }
-                    | TensorData::Leaf { .. }
-                    | TensorData::PendingLeaf { .. }
-                    | TensorData::Promoted { .. } => {
-                        todo!("forward: output shape dim tid {sid} is neither slab nor graph ({:?})", self.tensors[sid])
-                    }
-                };
-                // The slab shape lives in the append-only expr slab: store
-                // the ExprId, release the transient stack handle.
-                let shape_expr = match self.tensors[sid] {
-                    TensorData::Graph { shape_id, .. } | TensorData::GraphLeaf { shape_id, .. } => shape_id,
-                    TensorData::Symbolic { expr, .. } => expr,
-                    TensorData::Eager { .. }
-                    | TensorData::Leaf { .. }
-                    | TensorData::PendingLeaf { .. }
-                    | TensorData::Promoted { .. } => {
-                        todo!("forward: output shape dim tid {sid} is neither slab nor graph ({:?})", self.tensors[sid])
-                    }
-                };
-                if !matches!(self.tensors[sid], TensorData::Graph { .. } | TensorData::GraphLeaf { .. }) {
+                let dims = self.tensor_shape_exprs(sid);
+                let sc = self.shape_class_global(dims);
+                if matches!(self.tensors[sid], TensorKind::Symbolic { .. }) {
                     self.release(sid);
                 }
-                shape_classes.push(shape_class);
-                shape_ids.push(shape_expr);
+                shape_classes.push(sc);
             }
 
-            // One `Custom` node (the kernel) plus one `Node::Index` per
-            // output: the kernel node is self-headed, and each output class is
-            // headed by its Index accessor (`vec` = the kernel node, `idx` =
-            // output position) — the graph mirror of egglog's
-            // one-constructor-row + accessor-primitive shape. The outputs
-            // descriptor is patched to the Index classes after they exist;
-            // hashcons is bypassed for the Custom node because it references
-            // classes that only exist once it does.
             let node = Op::Kernel(Box::new(super::ops::CustomKernel {
                 inputs: input_classes.into(),
                 outputs: Box::new([]),
                 program_id: program,
                 time: 10,
             }));
-            let nid = self.graphs[graph_id].ops.push(OpNode { op: node, class_of: OpId::NULL, next_in_class: OpId::NULL });
-            self.graphs[graph_id].ops[nid].class_of = nid;
+            let nid = self.ops.push(OpNode { op: node, class_of: OpId::NULL, next_in_class: OpId::NULL });
+            self.ops[nid].class_of = nid;
+            self.graphs[graph_id].ops.push(nid);
 
             let mut out_cids = Vec::with_capacity(shapes.len());
             for (i, _) in shape_classes.iter().enumerate() {
                 let idx_node = Op::Index { vec: nid, idx: i };
-                let idx_id = self.graphs[graph_id].ops.push(OpNode {
-                    op: idx_node.clone(),
-                    class_of: OpId::NULL,
-                    next_in_class: OpId::NULL,
-                });
-                self.graphs[graph_id].ops[idx_id].class_of = idx_id;
-                self.graphs[graph_id].hashcons.insert(idx_node, idx_id);
+                let idx_id = self.push_graph_op(graph_id, idx_node);
                 out_cids.push(idx_id);
             }
 
-            // Patch the Custom node's outputs descriptor to the Index classes.
             let outputs: Vec<(OpId, OpId, DType)> = out_cids
                 .iter()
                 .copied()
@@ -1542,18 +1473,14 @@ impl Runtime {
                 .zip(output_dtypes.iter().copied())
                 .map(|((cid, shape), dtype)| (cid, shape, dtype))
                 .collect();
-            match &mut self.graphs[graph_id].ops[nid].op {
-                Op::Kernel(inner) => {
-                    inner.outputs = outputs.into();
-                }
-                n => unreachable!("patching outputs of non-Custom node {n:?}"),
+            if let Op::Kernel(inner) = &mut self.ops[nid].op {
+                inner.outputs = outputs.into();
             }
 
-            // Output tensors: lazy graph tensors backed by the output classes.
             let mut tensors = Vec::with_capacity(out_cids.len());
-            for ((cid, shape_id), dtype) in out_cids.into_iter().zip(shape_ids).zip(output_dtypes.iter().copied()) {
-                self.graphs[graph_id].ref_count += 1;
-                let id = self.tensors.push(TensorData::Graph { class_id: cid, graph_id, shape_id, dtype, rc: 1 });
+            for (cid, dtype) in out_cids.into_iter().zip(output_dtypes.iter().copied()) {
+                self.graphs[graph_id].rc += 1;
+                let id = self.tensors.push(TensorKind::Op { rc: 1, graph: graph_id, op: cid });
                 tensors.push(id);
             }
             return Ok(tensors);
@@ -1565,25 +1492,27 @@ impl Runtime {
         // read their slots, exprs fold; every variable is resolvable.
         // Scalar inputs (Constant/Variable tensors and const expressions)
         // resolve to a `Constant` here and are passed as `LaunchArg::Variable`
-        // (mirroring the graph path's `class_vars` binding in plan.rs) — they
-        // are kernel params, never buffers.
+        // — they are kernel params, never buffers.
         // NOTE: all async — allocate is pool bump, launch is stream enqueue, sync is deferred to to_vec/item.
         let device_id = program.dev;
         let pool_id = device_id.pool();
         // One-off launch queue: one slot per kernel param in positional
         // order (inputs, then outputs — the order the old eager `args`
-        // vec used). Buffers ride in the boundary map, scalars in `vars`;
-        // replay allocates the outputs from their (all-`Const`) specs.
+        // vec used). Buffers and scalar expressions ride in the Plan input
+        // map; replay allocates outputs from their dimension OpIds.
         let mut args: Vec<OpId> = Vec::with_capacity(inputs.len() + output_dtypes.len());
-        let mut boundary = Map::default();
-        let mut vars = Map::default();
+        let mut inputs_map: Map<OpId, Leaf> = Map::default();
         for (i, &input) in inputs.iter().enumerate() {
             let slot = OpId::from(i);
-            if let Some(value) = self.resolve_symbolic(input) {
-                vars.insert(slot, value);
+            if self.resolve_symbolic(input).is_some() {
+                let op = match &self.tensors[input] {
+                    TensorKind::Symbolic { op, .. } => *op,
+                    _ => unreachable!(),
+                };
+                inputs_map.insert(slot, Leaf::Symbolic(op));
             } else {
                 if self.leaf_buffer(input).is_none() {
-                    self.add_store(input)?;
+                    self.realize(&[input])?;
                 }
                 let buffer = self.leaf_buffer(input).unwrap();
                 let [Shard { pool: found, .. }] = &buffer.shards[..] else {
@@ -1596,7 +1525,7 @@ impl Runtime {
                             .into(),
                     }));
                 }
-                boundary.insert(slot, Arc::clone(&buffer));
+                inputs_map.insert(slot, Leaf::Data(Arc::clone(&buffer)));
             }
             args.push(slot);
         }
@@ -1609,19 +1538,19 @@ impl Runtime {
                 continue;
             }
             let sid = self.stack(shape)?;
-            let shape_expr = match self.tensors[sid] {
-                TensorData::Symbolic { expr, .. } => expr,
-                ref t => panic!("forward: shape tid {sid} is not symbolic: {t:?}"),
-            };
-            dims.push(self.resolve_symbolic_dims(shape_expr));
-            self.release(sid);
+            let shape_op = self.shape_class_global(self.tensor_shape_exprs(sid));
+            dims.push(self.resolve_symbolic_dims(shape_op));
+            if matches!(self.tensors[sid], TensorKind::Symbolic { .. }) {
+                self.release(sid);
+            }
         }
         let shapes = dims;
 
         let mut outputs = Vec::with_capacity(shapes.len());
         for (j, (dtype, shape)) in output_dtypes.iter().zip(shapes.iter()).enumerate() {
             let slot = OpId::from(inputs.len() + j);
-            outputs.push((slot, *dtype, shape.iter().map(|&d| PlanDim::Const(d)).collect::<Vec<_>>()));
+            let dims: Vec<OpId> = shape.iter().map(|&d| self.push_op(Op::Const(Constant::idx(d)))).collect();
+            outputs.push((slot, *dtype, dims));
             args.push(slot);
         }
 
@@ -1632,26 +1561,29 @@ impl Runtime {
         let out = if let Some((flop, read, write)) = perf {
             // Dev-debug path: allocate the outputs here (the queue would
             // do it on the normal path) and launch directly.
-            let empty_vars = Map::default();
-            for (slot, dtype, dims) in &outputs {
-                let bytes = dims.iter().map(|d| d.eval(&empty_vars)).product::<Dim>() * Dim::from(dtype.bit_size() / 8);
+            let mut boundary = Map::default();
+            for (j, (slot, dtype, _dims)) in outputs.iter().enumerate() {
+                let bytes = shapes[j].iter().product::<Dim>() * Dim::from(dtype.bit_size() / 8);
                 let buf = pool_id.allocate(bytes)?;
-                boundary.insert(
-                    *slot,
-                    Arc::new(Placement { shards: vec![Shard { pool: pool_id, chunk: buf, offset: 0, len: bytes as usize }] }),
-                );
+                let placed =
+                    Arc::new(Placement { shards: vec![Shard { pool: pool_id, chunk: buf, offset: 0, len: bytes as usize }] });
+                inputs_map.insert(*slot, Leaf::Data(Arc::clone(&placed)));
+                boundary.insert(*slot, placed);
             }
             let mut launch_args: Vec<LaunchArg> = Vec::with_capacity(args.len());
             for &slot in &args {
-                if let Some(buf) = boundary.get(&slot) {
-                    let [shard] = &buf.shards[..] else {
-                        todo!("multi-shard slot in custom launch")
-                    };
-                    launch_args.push(LaunchArg::Buffer { chunk: shard.chunk, offset: shard.offset, len: shard.len });
-                } else if let Some(&value) = vars.get(&slot) {
-                    launch_args.push(LaunchArg::Variable(value));
-                } else {
-                    panic!("forward: launch slot {slot:?} is neither placed nor bound");
+                match inputs_map.get(&slot) {
+                    Some(Leaf::Data(buf)) => {
+                        let [shard] = &buf.shards[..] else {
+                            todo!("multi-shard slot in custom launch")
+                        };
+                        launch_args.push(LaunchArg::Buffer { chunk: shard.chunk, offset: shard.offset, len: shard.len });
+                    }
+                    Some(Leaf::Symbolic(op)) => {
+                        let value = self.resolve_op_const(*op).expect("custom kernel scalar input does not resolve");
+                        launch_args.push(LaunchArg::Variable(value));
+                    }
+                    None => panic!("forward: launch slot {slot:?} is neither placed nor bound"),
                 }
             }
             let nanos = device_id.launch_timed(program.program_id, &launch_args)?;
@@ -1669,7 +1601,7 @@ impl Runtime {
             for (program, lane) in plan.lanes() {
                 self.viz.record_lane(program, lane);
             }
-            plan.replay(boundary, &vars)?
+            plan.replay(self, &inputs_map)?
         };
         /*eprintln!(
             "[forward async] launch enqueue {}us total {}us (async, no sync)",
@@ -1684,22 +1616,9 @@ impl Runtime {
         let mut tensors = Vec::new();
         for (j, (dtype, shape)) in output_dtypes.iter().copied().zip(shapes).enumerate() {
             let buffer_id = out[&OpId::from(inputs.len() + j)].clone();
-            // Build the slab-side shape expression (constant dims) for the
-            // new tensor before pushing it.
-            let dim_tids: Vec<TensorId> =
-                shape.iter().map(|&d| self.new_constant_tensor(crate::dtype::Constant::idx(d))).collect();
-            let shape_id = if dim_tids.is_empty() {
-                ExprId::SCALAR
-            } else {
-                let stacked = self.stack(&dim_tids).expect("custom kernel output: failed to build shape stack");
-                let expr = match self.tensors[stacked] {
-                    TensorData::Symbolic { expr, .. } => expr,
-                    ref t => panic!("custom kernel output: shape tid {stacked} is not symbolic: {t:?}"),
-                };
-                self.release(stacked);
-                expr
-            };
-            let id = self.tensors.push(TensorData::Leaf { shape_id, dtype, buffer: buffer_id, rc: 1 });
+            let dim_ops: Vec<OpId> = shape.iter().map(|&d| self.push_op(Op::Const(Constant::idx(d)))).collect();
+            let shape_id = self.shape_class_global(dim_ops);
+            let id = self.tensors.push(TensorKind::Leaf { rc: 1, data: buffer_id, dtype, shape: shape_id });
             tensors.push(id);
         }
 

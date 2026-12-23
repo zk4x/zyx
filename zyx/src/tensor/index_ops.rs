@@ -352,7 +352,13 @@ impl Tensor {
         let dims: Vec<(Dim, Dim)> = index_shape
             .iter()
             .enumerate()
-            .map(|(d, &i)| if d == dim { (Dim::from(0), dim_size) } else { (Dim::from(0), i) })
+            .map(|(d, &i)| {
+                if d == dim {
+                    (Dim::from(0), dim_size)
+                } else {
+                    (Dim::from(0), i)
+                }
+            })
             .collect();
         let x = self.shrink(dims)?.unsqueeze(-1)?.transpose(-1, dim as i32)?;
         let one_hot = indices.unsqueeze(-1)?.one_hot_along_dim(dim_size, -1)?;

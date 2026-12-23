@@ -34,7 +34,7 @@
 //! downloaded model. The kernels are the point, not the numbers: the numeric
 //! agreement with ONNX Runtime lives in `examples/onnx-resnet`. The tail of
 //! this file is the fused kernel measured at 322.6 ms in
-//! `ZYX_NO_CACHE=1 ZYX_DEBUG=1` on `Cuda(0)` (`examples/onnx-resnet`), which
+//! `ZYX_REFRESH_CACHE=1 ZYX_DEBUG=1` on `Cuda(0)` (`examples/onnx-resnet`), which
 //! is the one that motivated this harness.
 
 use zyx::{DType, Dev, Tape, Tensor, ZyxError};

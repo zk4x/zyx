@@ -26,6 +26,8 @@
 
 // Because I don't want to write struct and inner enum for MemoryPool and Device
 
+use crate::graph::Leaf;
+use crate::runtime::Runtime;
 use crate::{Map, Set, hashers::FHasher};
 use crate::{
     dtype::{Constant, DType},
@@ -85,42 +87,6 @@ impl Drop for Placement {
     }
 }
 
-/// One dim of an allocation spec: an expression tree over compile-time
-/// constants and leaf-class values (variables bound between plan runs).
-/// Computation stays symbolic so a plan compiled once serves any variable
-/// values; evaluation happens at execution time inside `replay`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PlanDim {
-    Const(Dim),
-    Leaf(OpId),
-    Binary { x: Box<PlanDim>, y: Box<PlanDim>, bop: BOp },
-    Cast { x: Box<PlanDim>, dtype: DType },
-}
-
-impl PlanDim {
-    /// Evaluate the dim expression against the leaf classes' scalar values.
-    /// Fails loudly on an unbound leaf — a missing value is a bug, never a
-    /// default.
-    pub(crate) fn eval(&self, class_vars: &Map<OpId, Constant>) -> Dim {
-        match self {
-            PlanDim::Const(c) => *c,
-            PlanDim::Leaf(cid) => class_vars
-                .get(cid)
-                .and_then(|c| c.as_dim())
-                .unwrap_or_else(|| panic!("dynamic dim class {cid:?} is unbound at execution time")),
-            PlanDim::Binary { x, y, bop } => {
-                Constant::binary(Constant::idx(x.eval(class_vars)), Constant::idx(y.eval(class_vars)), *bop)
-                    .as_integer()
-                    .unwrap_or_else(|| panic!("dim binary op {bop:?} did not produce an integer"))
-            }
-            PlanDim::Cast { x, dtype } => Constant::idx(x.eval(class_vars))
-                .cast(*dtype)
-                .as_integer()
-                .unwrap_or_else(|| panic!("dim cast to {dtype:?} did not produce an integer")),
-        }
-    }
-}
-
 /// Scheduler commands. Args and outputs are queue-local [`OpId`] slots;
 /// the per-replay boundary table maps input slots to [`Placement`]s.
 #[derive(Debug, Clone)]
@@ -133,7 +99,7 @@ pub enum Cmd {
     Launch {
         program: ProgramId,
         args: Vec<OpId>,
-        outputs: Vec<(OpId, DType, Vec<PlanDim>)>,
+        outputs: Vec<(OpId, DType, Vec<OpId>)>,
     },
     /// Copy from `src` value to `dst` value. `dst_pool` names the
     /// destination pool: same-pool fresh `dst`s are assigned there; a
@@ -148,7 +114,7 @@ pub enum Cmd {
         dst: OpId,
         dst_pool: Pool,
         dst_dtype: DType,
-        dst_dims: Vec<PlanDim>,
+        dst_dims: Vec<OpId>,
     },
     /// Bind slot `class` to the placement of slot `to`: an in-place assign
     /// output aliases its base buffer. Zero-cost — replay resolves both
@@ -263,7 +229,7 @@ impl CmdQueue {
             run.append(&mut pending);
         }
         Self::flush_run(&mut partitions, &mut run_dev, &mut run, n, outputs, &suffix);
-        Plan { partitions }
+        Plan { partitions, inputs: Map::default() }
     }
 
     /// Finalize the current run (`run[..]` = cmds[start..end]) into a device
@@ -316,6 +282,7 @@ impl CmdQueue {
 
 pub struct Plan {
     partitions: Vec<PlanPartition>,
+    pub(crate) inputs: Map<OpId, Leaf>,
 }
 
 impl Plan {
@@ -348,25 +315,150 @@ impl Plan {
         }
         out
     }
-    /// Replay the plan against the boundary table and symbolic values:
+    /// Replay the plan against the boundary table and symbolic overrides:
     /// one shared slot map threads through every partition in order
     /// (allocated once, never rehashed on the hot path); each partition
     /// allocates its unbound defs, executes, and drains its dead slots.
     /// Eager replays immediately; ping-pong replays repeatedly. Returns
     /// the placements — intermediaries drain by `Drop` once the caller
     /// drops everything but the escaping outputs.
-    pub fn replay(
-        &self,
-        boundary: Map<OpId, Arc<Placement>>,
-        vars: &Map<OpId, Constant>,
-    ) -> Result<Map<OpId, Arc<Placement>>, ZyxError> {
-        let mut resolved = boundary;
+    pub(crate) fn replay(&self, rt: &Runtime, overrides: &Map<OpId, Leaf>) -> Result<Map<OpId, Arc<Placement>>, ZyxError> {
+        let mut resolved: Map<OpId, Arc<Placement>> = Map::default();
+        let mut symbolic: Map<OpId, OpId> = Map::default();
+        for (&cid, leaf) in &self.inputs {
+            match leaf {
+                Leaf::Symbolic(op) => {
+                    symbolic.insert(cid, *op);
+                }
+                Leaf::Data(buf) => {
+                    resolved.insert(cid, Arc::clone(buf));
+                }
+            }
+        }
+        for (&cid, leaf) in overrides {
+            match leaf {
+                Leaf::Symbolic(op) => {
+                    resolved.remove(&cid);
+                    symbolic.insert(cid, *op);
+                }
+                Leaf::Data(buf) => {
+                    symbolic.remove(&cid);
+                    resolved.insert(cid, Arc::clone(buf));
+                }
+            }
+        }
+        let mut vars: Map<OpId, Constant> = Map::default();
+        for (&cid, &op) in &symbolic {
+            let value =
+                rt.eval_symbolic_op(op, &symbolic).unwrap_or_else(|| panic!("symbolic input {op:?} does not resolve to a value"));
+            vars.insert(cid, value);
+        }
+        let mut cmd_lists: Vec<&[Cmd]> = Vec::with_capacity(self.partitions.len());
+        let mut copy_ops: Vec<&CopyOp> = Vec::new();
+        for partition in &self.partitions {
+            match partition {
+                PlanPartition::C(p) => cmd_lists.push(&p.cmds),
+                PlanPartition::Cuda(p) => cmd_lists.push(&p.cmds),
+                PlanPartition::OpenCL(p) => cmd_lists.push(&p.cmds),
+                PlanPartition::Vulkan(p) => cmd_lists.push(&p.cmds),
+                PlanPartition::TT(p) => cmd_lists.push(&p.cmds),
+                PlanPartition::Copy { ops, .. } => copy_ops.extend(ops.iter()),
+                PlanPartition::Alias { cmds, .. } => cmd_lists.push(cmds),
+            }
+        }
+        let mut dim_ops: Set<OpId> = Set::default();
+        for cmds in &cmd_lists {
+            for cmd in *cmds {
+                match cmd {
+                    Cmd::Launch { outputs, .. } => {
+                        for (_, _, dims) in outputs {
+                            dim_ops.extend(dims.iter().copied());
+                        }
+                    }
+                    Cmd::Copy { dst_dims, .. } => dim_ops.extend(dst_dims.iter().copied()),
+                    Cmd::Alias { .. } => {}
+                }
+            }
+        }
+        for op in &copy_ops {
+            dim_ops.extend(op.dims.iter().copied());
+        }
+        // A launch writing into a slot aliased to an input leaf on another
+        // pool cannot use the input buffer directly. Seed a device buffer from
+        // the input, let the launch write it, and copy the result back into
+        // the input buffer afterwards.
+        let mut alias_to: Map<OpId, OpId> = Map::default();
+        for cmds in &cmd_lists {
+            for cmd in *cmds {
+                if let Cmd::Alias { class, to } = cmd {
+                    alias_to.insert(*class, *to);
+                }
+            }
+        }
+        let mut synced: Map<OpId, (OpId, Arc<Placement>, Arc<Placement>)> = Map::default();
+        let mut launch_outputs: Set<OpId> = Set::default();
+        for cmds in &cmd_lists {
+            for cmd in *cmds {
+                if let Cmd::Launch { program, outputs, .. } = cmd {
+                    let pool = program.dev.pool();
+                    for (slot, _, _) in outputs {
+                        launch_outputs.insert(*slot);
+                        let mut target = *slot;
+                        while let Some(&to) = alias_to.get(&target) {
+                            if to == target {
+                                break;
+                            }
+                            target = to;
+                        }
+                        let Some(orig) = resolved.get(&target).cloned() else {
+                            continue;
+                        };
+                        let [shard] = &orig.shards[..] else {
+                            todo!("sync input leaf with multi-shard placement")
+                        };
+                        if shard.pool == pool {
+                            continue;
+                        }
+                        if synced.contains_key(slot) {
+                            continue;
+                        }
+                        let bytes = shard.len as Dim;
+                        let chunk = pool.allocate(bytes)?;
+                        let placed = Arc::new(Placement { shards: vec![Shard { pool, chunk, offset: 0, len: bytes as usize }] });
+                        crate::backend::copy_to_placement(&orig, &placed, bytes)?;
+                        synced.insert(*slot, (target, orig, placed));
+                    }
+                }
+            }
+        }
+        // A cross-pool alias is seeded by a pre-launch `Cmd::Copy` from the
+        // input buffer to a device buffer; after the launch writes that device
+        // buffer, copy it back into the input buffer.
+        let mut copy_back: Map<OpId, (OpId, Arc<Placement>)> = Map::default();
+        for op in &copy_ops {
+            if !launch_outputs.contains(&op.dst) {
+                continue;
+            }
+            let Some(orig) = resolved.get(&op.src).cloned() else {
+                continue;
+            };
+            copy_back.insert(op.dst, (op.src, orig));
+        }
+        for (&slot, (_, _, placed)) in &synced {
+            resolved.insert(slot, Arc::clone(placed));
+        }
+        let mut dims: Map<OpId, Dim> = Map::default();
+        for op in dim_ops {
+            let value = rt.eval_symbolic_op(op, &symbolic).unwrap_or_else(|| panic!("dim {op:?} is unbound at execution time"));
+            let dim = value.as_dim().unwrap_or_else(|| panic!("dim {op:?} is not an integer: {value:?}"));
+            dims.insert(op, dim);
+        }
         for partition in &self.partitions {
             match partition {
                 PlanPartition::C(cpu) => {
                     let device = c::device()?;
                     let mut dev = dlock(Dev::C, device);
-                    cpu.replay(&mut dev, &mut resolved, vars)?;
+                    cpu.replay(&mut dev, &mut resolved, &vars, &dims)?;
                 }
                 PlanPartition::Alias { cmds, deaths } => {
                     // Deviceless: only alias binds plus death drops. No
@@ -375,9 +467,15 @@ impl Plan {
                     for (idx, cmd) in cmds.iter().enumerate() {
                         match cmd {
                             Cmd::Alias { class, to } => {
-                                let placed =
-                                    resolved.get(to).unwrap_or_else(|| panic!("alias replay: target {to:?} is unplaced")).clone();
-                                resolved.insert(*class, placed);
+                                if let Some((_, _, placed)) = synced.get(class) {
+                                    resolved.insert(*class, Arc::clone(placed));
+                                } else {
+                                    let placed = resolved
+                                        .get(to)
+                                        .unwrap_or_else(|| panic!("alias replay: target {to:?} is unplaced"))
+                                        .clone();
+                                    resolved.insert(*class, placed);
+                                }
                             }
                             Cmd::Launch { .. } => {
                                 unreachable!("alias-only partition holds a launch")
@@ -394,23 +492,23 @@ impl Plan {
                 PlanPartition::Cuda(cuda_part) => {
                     let device = cuda::device(cuda_part.dev)?;
                     let mut dev = dlock(Dev::Cuda(cuda_part.dev), device);
-                    cuda_part.replay(&mut dev, &mut resolved, vars)?;
+                    cuda_part.replay(&mut dev, &mut resolved, &vars, &dims)?;
                 }
                 PlanPartition::OpenCL(ocl_part) => {
                     let device = opencl::device(ocl_part.dev)?;
                     let mut dev = dlock(Dev::OpenCL(ocl_part.dev), device);
-                    ocl_part.replay(&mut dev, &mut resolved, vars)?;
+                    ocl_part.replay(&mut dev, &mut resolved, &vars, &dims)?;
                 }
                 PlanPartition::Vulkan(vk_part) => {
                     let device = vulkan::device(vk_part.dev)?;
                     let mut dev = dlock(Dev::Vulkan(vk_part.dev), device);
-                    vk_part.replay(&mut dev, &mut resolved, vars)?;
+                    vk_part.replay(&mut dev, &mut resolved, &vars, &dims)?;
                 }
 
                 PlanPartition::TT(tt_part) => {
                     let device = tenstorrent::device(tt_part.dev)?;
                     let mut dev = dlock(Dev::TT(tt_part.dev), device);
-                    tt_part.replay(&mut dev, &mut resolved, vars)?;
+                    tt_part.replay(&mut dev, &mut resolved, &vars, &dims)?;
                 }
                 PlanPartition::Copy { dst, ops } => {
                     for op in ops {
@@ -420,7 +518,7 @@ impl Plan {
                         let src_placed =
                             resolved.get(&op.src).unwrap_or_else(|| panic!("replay: copy src {:?} is unplaced", op.src)).clone();
                         let el = Dim::from(op.dtype.bit_size() / 8);
-                        let bytes = op.dims.iter().map(|d| d.eval(vars)).fold(el, |a, b| a * b);
+                        let bytes = op.dims.iter().map(|d| dims[d]).fold(el, |a, b| a * b);
                         debug_assert!(bytes >= 0, "replay copied negative bytes");
                         // TT sources move physical bytes (whole tiles);
                         // logical dims undercount, so take the shard lens.
@@ -481,6 +579,23 @@ impl Plan {
                 }
             }
         }
+        for (&slot, (target, orig, _)) in &synced {
+            let placed =
+                resolved.get(&slot).unwrap_or_else(|| panic!("synced input slot {slot:?} was released before copy-back")).clone();
+            let bytes = orig.shards[0].len as Dim;
+            crate::backend::copy_to_placement(&placed, orig, bytes)?;
+            resolved.insert(*target, Arc::clone(orig));
+            resolved.insert(slot, Arc::clone(orig));
+        }
+        for (&dst, (src, orig)) in &copy_back {
+            let Some(placed) = resolved.get(&dst).cloned() else {
+                continue;
+            };
+            let bytes = orig.shards[0].len as Dim;
+            crate::backend::copy_to_placement(&placed, orig, bytes)?;
+            resolved.insert(*src, Arc::clone(orig));
+            resolved.insert(dst, Arc::clone(orig));
+        }
         Ok(resolved)
     }
 }
@@ -493,7 +608,7 @@ pub(crate) struct CopyOp {
     src: OpId,
     dst: OpId,
     dtype: DType,
-    dims: Vec<PlanDim>,
+    dims: Vec<OpId>,
     free_src: bool,
 }
 
@@ -787,26 +902,33 @@ impl Dev {
 
     /// Host-staged logical -> physical tile layout transfer. Dispatches to
     /// whichever TT-family backend owns this device.
-    pub(crate) fn tilize(&self, src: &Arc<Placement>, shape: &[Dim], dtype: DType) -> Result<Arc<Placement>, ZyxError> {
+    pub(crate) fn tilize(
+        &self,
+        rt: &mut Runtime,
+        src: &Arc<Placement>,
+        shape: &[Dim],
+        dtype: DType,
+    ) -> Result<Arc<Placement>, ZyxError> {
         if let Dev::TT(_) = *self {
-            return self.tilize_transfer(src, shape, dtype);
+            return self.tilize_transfer(rt, src, shape, dtype);
         }
-        let _ = (src, shape, dtype);
+        let _ = (rt, src, shape, dtype);
         panic!("tilize: not a TT-layout device: {self:?}");
     }
 
     /// Host-staged physical tile -> logical layout transfer.
     pub(crate) fn untilize(
         &self,
+        rt: &mut Runtime,
         src: &Arc<Placement>,
         shape: &[Dim],
         dtype: DType,
         dst_pool: Pool,
     ) -> Result<Arc<Placement>, ZyxError> {
         if let Dev::TT(_) = *self {
-            return self.untilize_transfer(src, shape, dtype, dst_pool);
+            return self.untilize_transfer(rt, src, shape, dtype, dst_pool);
         }
-        let _ = (src, shape, dtype, dst_pool);
+        let _ = (rt, src, shape, dtype, dst_pool);
         panic!("untilize: not a TT-layout device: {self:?}");
     }
 

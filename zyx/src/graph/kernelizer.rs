@@ -1,15 +1,79 @@
 // Copyright (C) 2025 zk4x
 // SPDX-License-Identifier: LGPL-3.0-only WITH Classpath-exception-2.0
 use std::collections::BTreeSet;
+use std::ops::{Deref, DerefMut};
 
 use crate::{
     Map, Set,
-    graph::{Graph, JitKernelData, JitKernelId, OpId},
-    kernel::{Dev, IDX_T, Kernel, Op, ParamKind},
-    slab::Slab,
+    graph::{GraphId, Leaf},
+    kernel::{Dev, IDX_T, Kernel, Op, OpId, ParamKind},
+    runtime::{Runtime, TensorKind},
+    shape::Dim,
+    slab::{Slab, SlabId},
 };
 
-impl Graph {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct JitKernelId(pub u32);
+
+impl From<usize> for JitKernelId {
+    fn from(v: usize) -> Self {
+        Self(v as u32)
+    }
+}
+impl From<JitKernelId> for usize {
+    fn from(v: JitKernelId) -> usize {
+        v.0 as usize
+    }
+}
+impl SlabId for JitKernelId {
+    const ZERO: Self = Self(0);
+    const NULL: Self = Self(u32::MAX);
+    fn inc(&mut self) {
+        self.0 += 1;
+    }
+}
+
+/// One kernel produced by the kernelizer: its kernel IR plus the graph
+/// classes it loads, outputs and stores.
+#[derive(Debug, Clone)]
+pub struct JitKernelData {
+    pub(crate) kernel: Kernel,
+    pub(crate) outputs: Vec<OpId>,
+    pub(crate) loads: Vec<OpId>,
+    pub(crate) stores: Vec<OpId>,
+}
+
+/// Per-compile scratch state of the kernelizer.
+///
+/// Holds the JIT kernels under construction and the graph being compiled.
+/// `Deref`/`DerefMut` expose the runtime's global op arena and queries, so the
+/// kernelizer reads the shared e-graph while owning only its scratch slab.
+pub(crate) struct Kernelizer<'a> {
+    pub(crate) rt: &'a mut Runtime,
+    pub(crate) graph_id: GraphId,
+    pub(crate) jit_kernels: Slab<JitKernelId, JitKernelData>,
+}
+
+impl<'a> Kernelizer<'a> {
+    pub(crate) fn new(rt: &'a mut Runtime, graph_id: GraphId) -> Self {
+        Self { rt, graph_id, jit_kernels: Slab::new() }
+    }
+}
+
+impl Deref for Kernelizer<'_> {
+    type Target = Runtime;
+    fn deref(&self) -> &Runtime {
+        self.rt
+    }
+}
+
+impl DerefMut for Kernelizer<'_> {
+    fn deref_mut(&mut self) -> &mut Runtime {
+        self.rt
+    }
+}
+
+impl Kernelizer<'_> {
     /// Fuses remaining non-Kernel nodes into kernels so every output has an all-Kernel path to leaves.
     ///
     /// The zyx graph is very granular — a single matmul produces dozens of structural nodes (Expand,
@@ -109,18 +173,15 @@ impl Graph {
             }
         }
 
-        let order = self.topo_sort_classes::<true>(inputs, outputs, allowed);
+        let order = self.topo_sort_classes::<true>(self.graph_id, inputs, outputs, allowed);
 
-        let mut rcs: Map<OpId, u32> = Map::default();
-
+        let mut slots: Map<OpId, Vec<OpId>> = Map::default();
         for &cid in &order {
-            // Boundary inputs are loaded, not fused — their structural nodes
-            // (e.g. the matmul form of an AOT kernel output) must not count
-            // children that live outside this region.
             if inputs.contains(&cid) {
                 continue;
             }
-            for nid in self.class_nodes(cid) {
+            let mut data_slots: Vec<OpId> = Vec::new();
+            for nid in self.graph_class_nodes(self.graph_id, cid) {
                 // Kernel nodes minted by the kernelizer are never consumed
                 // here — kernelize only processes structural nodes. The same
                 // holds for user custom kernels (`Node::Custom` and its
@@ -134,7 +195,7 @@ impl Graph {
                 // (Reshape/Expand shape, Pad lp/len, Narrow start/len, Leaf
                 // shape) alike. Symbolic classes never materialize; their
                 // consumers replay them on demand and decrement inline.
-                let data_slots: Vec<OpId> = match self.ops[nid].op {
+                let slots: Vec<OpId> = match self.ops[nid].op {
                     Op::Const { .. } => vec![],
                     Op::Param { shape, .. } => {
                         if shape.is_null() {
@@ -181,19 +242,26 @@ impl Graph {
                     Op::Select { cond, if_true, if_false } => vec![cond, if_true, if_false],
                     _ => todo!(),
                 };
-                for child in data_slots {
-                    // NULL = absent (scalar shape): never a materialization
-                    // edge. Guarded once here so no op arm matches null.
-                    if child.is_null() {
-                        continue;
-                    }
-                    *rcs.entry(child).or_default() += 1;
-                }
+                data_slots.extend(slots.into_iter().filter(|c| !c.is_null()));
             }
+            slots.insert(cid, data_slots);
         }
-        // User-requested outputs are consumers too — extraction needs a producer path for them.
+
+        let mut rcs: Map<OpId, u32> = Map::default();
         for &cid in outputs {
             *rcs.entry(cid).or_default() += 1;
+        }
+        let mut counted: Set<OpId> = Set::default();
+        let mut stack: Vec<OpId> = outputs.iter().copied().collect();
+        while let Some(cid) = stack.pop() {
+            if inputs.contains(&cid) || !counted.insert(cid) {
+                continue;
+            }
+            let Some(children) = slots.get(&cid) else { continue };
+            for &child in children {
+                *rcs.entry(child).or_default() += 1;
+                stack.push(child);
+            }
         }
 
         let mut visited: Map<OpId, (JitKernelId, OpId)> = Map::default();
@@ -204,7 +272,7 @@ impl Graph {
             // A class with no data consumers is never kernelized: either pure
             // scaffolding (shape metadata, replayed into consumers by value)
             // or a variable leaf (a scalar bound per exec from the tensors
-            // slab via class_vars — never materialized, no buffer, no load
+            // slab via Plan input bindings — never materialized, no buffer, no load
             // kernel). A class with rcs is materialized even if it also
             // appears inside shape descriptors — consts hashcons by value, so
             // one class can serve both roles; its shape uses replay
@@ -286,16 +354,28 @@ impl Graph {
                             let s0 = {
                                 let (&first, _) =
                                     ops.iter().zip(sym.iter()).find(|(_, s)| !**s).expect("stack: no materialized element");
-                                self.shape(first)
+                                self.class_shape(first)
                             };
                             if cfg!(debug_assertions) {
+                                let folded = |shape: &[OpId]| -> Vec<Dim> {
+                                    shape
+                                        .iter()
+                                        .map(|&d| {
+                                            self.resolve_symbolic_class(self.graph_id, d)
+                                                .and_then(|c| c.as_dim())
+                                                .expect("stack input shape dim does not fold")
+                                        })
+                                        .collect()
+                                };
+                                let s0_folded = folded(&s0);
                                 for (&e, &s) in ops.iter().zip(sym.iter()) {
                                     if !s {
+                                        let se = self.class_shape(e);
                                         debug_assert_eq!(
-                                            self.shape(e),
-                                            s0,
-                                            "Stack inputs must have identical shapes: {s0:?} vs {:?}",
-                                            self.shape(e)
+                                            folded(&se),
+                                            s0_folded,
+                                            "Stack inputs must have identical shapes: {s0:?} ({s0_folded:?}) vs {se:?} ({:?})",
+                                            folded(&se)
                                         );
                                     }
                                 }
@@ -742,7 +822,7 @@ impl Graph {
                             let n_after_dst: usize = order
                                 .iter()
                                 .map(|&c| {
-                                    self.class_nodes(c)
+                                    self.graph_class_nodes(self.graph_id, c)
                                         .filter(|&nid| matches!(&self.ops[nid].op, Op::After { x, .. } if *x == dst))
                                         .count()
                                 })
@@ -1025,8 +1105,8 @@ impl Graph {
                         // Dtypes are fully static: every dim of the result
                         // must be integer-typed.
                         if cfg!(debug_assertions) {
-                            for dim in self.shape(cid) {
-                                let dt = self.dtype(dim);
+                            for dim in self.class_shape(cid) {
+                                let dt = self.class_dtype(dim);
                                 debug_assert!(dt.is_int(), "Expand {cid:?} has non-integer dim dtype {dt:?}");
                             }
                         }
@@ -1098,8 +1178,8 @@ impl Graph {
                         // Dtypes are fully static: every dim of the result
                         // must be integer-typed.
                         if cfg!(debug_assertions) {
-                            for dim in self.shape(cid) {
-                                let dt = self.dtype(dim);
+                            for dim in self.class_shape(cid) {
+                                let dt = self.class_dtype(dim);
                                 debug_assert!(dt.is_int(), "Reshape {cid:?} has non-integer dim dtype {dt:?}");
                             }
                         }
@@ -1249,7 +1329,7 @@ impl Graph {
                         // a same-dtype Cast (value identity) becomes the stored
                         // class's own op, so `cid` gets a distinct op and its own
                         // backing buffer instead of aliasing x's load op.
-                        let dtype = self.dtype(cid);
+                        let dtype = self.class_dtype(cid);
                         let cast_op = self.jit_kernels[kid].kernel.cast(op_id, dtype);
                         let rc = rcs.get(&cid).copied().unwrap_or_else(|| panic!("contiguous: class {cid:?} has no rc entry"));
                         self.jit_kernels[kid].outputs.extend(std::iter::repeat_n(cid, rc as usize));
@@ -1432,7 +1512,9 @@ impl Graph {
             // into storage and hand off to a fresh load kernel, so downstream
             // ops (e.g. relu) start from the stored class instead of fusing
             // into this kernel.
-            if !inputs.contains(&cid) && self.class_nodes(cid).any(|nid| matches!(&self.ops[nid].op, Op::Program { .. })) {
+            if !inputs.contains(&cid)
+                && self.graph_class_nodes(self.graph_id, cid).any(|nid| matches!(&self.ops[nid].op, Op::Program { .. }))
+            {
                 let (kid, op_id) = visited[&cid];
                 let _ = self.add_store(cid, kid, op_id, &mut visited, &rcs);
             }
@@ -1459,7 +1541,10 @@ impl Graph {
                 // fresh-buffer store. AOT kernel classes are already materialized
                 // into storage by the backend kernel — storing the load kernel
                 // again would produce a self-copying kernel.
-                if !self.class_nodes(cid).any(|nid| matches!(&self.ops[nid].op, Op::After { .. } | Op::Program { .. })) {
+                if !self
+                    .graph_class_nodes(self.graph_id, cid)
+                    .any(|nid| matches!(&self.ops[nid].op, Op::After { .. } | Op::Program { .. }))
+                {
                     (kid, _) = self.add_store(cid, kid, op_id, &mut visited, &rcs);
                 }
                 *rcs.get_mut(&cid).unwrap() -= 1;
@@ -1519,7 +1604,7 @@ impl Graph {
         if cfg!(debug_assertions) {
             for (c, &r) in rcs.iter() {
                 if r != 0 {
-                    eprintln!("leaked rc: class={c:?} rc={r} inputs={inputs:?}");
+                    eprintln!("leaked rc: class={c:?} rc={r} op={:?}", self.ops[*c].op);
                 }
             }
             if rcs.values().any(|&r| r != 0) {
@@ -1597,7 +1682,7 @@ impl Graph {
         }
         panic!();*/
 
-        self.verify();
+        self.verify(self.graph_id);
     }
 
     /// Creates a fresh **load kernel** for class `cid` that re-exposes its stored value to
@@ -1624,9 +1709,9 @@ impl Graph {
         // the buffer param below, so param order == loads order and the
         // positional args law holds. No constant folding, no anonymous
         // variables, no fallbacks.
-        let dims = self.shape(cid);
+        let dims = self.class_shape(cid);
         let shape = self.replay_symbolic_into_kernel(kid, &dims);
-        let dtype = self.dtype(cid);
+        let dtype = self.class_dtype(cid);
         let op_id =
             self.jit_kernels[kid].kernel.push_back(Op::Param { dtype, kind: ParamKind::Global, shape, id: cid.0 + 1, bounds: 0 });
         let data = &mut self.jit_kernels[kid];
@@ -1671,7 +1756,7 @@ impl Graph {
         }
 
         if !self.jit_kernels[kid].loads.contains(&cid) {
-            let dtype = self.dtype(cid);
+            let dtype = self.class_dtype(cid);
             let kernel = &mut self.jit_kernels[kid].kernel;
             let shape = kernel.stack_shape_dims(op_id);
             let dst = kernel.push_back(Op::Param { dtype, kind: ParamKind::GlobalMut, shape, id: cid.0 + 1, bounds: 0 });
@@ -1775,7 +1860,7 @@ impl Graph {
                 "DOS child={child:?} kid={kid:?} n_out={} force_store={force_store} preced_red={} node={:?}",
                 self.jit_kernels[kid].outputs.len(),
                 self.jit_kernels[kid].kernel.is_preceded_by_reduce(op_id),
-                self.ops[self.class_nodes(child).last().unwrap()].op
+                self.ops[self.graph_class_nodes(self.graph_id, child).last().unwrap()].op
             );
         }
         if self.jit_kernels[kid].outputs.len() > 1 || force_store {
@@ -1847,7 +1932,7 @@ impl Graph {
     ///
     /// Must run before the kernel-output pool grouping in `compile_graph`.
     pub fn lower_custom_kernels(&mut self) {
-        let node_ids: Vec<OpId> = self.ops.ids().collect();
+        let node_ids: Vec<OpId> = self.graphs[self.graph_id].ops.clone();
         for nid in node_ids {
             if let Op::Kernel(ref inner) = self.ops[nid].op {
                 let class_of = inner.outputs[0].0;
@@ -1859,7 +1944,8 @@ impl Graph {
                 // heading it), mirroring backend kernel twins whose
                 // `class_of` is the output class — downstream discovery of
                 // the twin's inputs walks `class_nodes(output_class)`.
-                self.mint_node(Op::Program { inputs, outputs, info }, class_of);
+                let gid = self.graph_id;
+                self.mint_node(gid, Op::Program { inputs, outputs, info }, class_of);
             };
         }
     }
@@ -1876,24 +1962,30 @@ impl Graph {
     /// kernelized independently, so the gaps between AOT kernels get filled
     /// while each AOT kernel keeps its own subgraph.
     pub fn fill_gaps(&mut self, active_outputs: &Set<OpId>, outputs: &BTreeSet<OpId>) {
-        let mut producer_boundaries: Set<OpId> = self.leaf_classes.iter().copied().collect();
+        let mut producer_boundaries: Set<OpId> = self.graphs[self.graph_id].inputs.keys().copied().collect();
         producer_boundaries.extend(active_outputs.iter().copied());
 
-        // Classes consumed by active AOT kernels — region outputs that must be
-        // stored so the backend kernel can read them.
+        // Classes consumed by active AOT kernels or memory transfers — region
+        // outputs that must be stored so the backend kernel/copy can read them.
         let mut kernel_inputs: Set<OpId> = Set::default();
         for &cid in active_outputs {
-            for nid in self.class_nodes(cid) {
-                if let Op::Program { inputs: kin, .. } = &self.ops[nid].op {
-                    let Op::Stack { ref ops } = self.ops[*kin].op else {
-                        unreachable!()
-                    };
-                    kernel_inputs.extend(ops.iter().copied());
+            for nid in self.graph_class_nodes(self.graph_id, cid) {
+                match &self.ops[nid].op {
+                    Op::Program { inputs: kin, .. } => {
+                        let Op::Stack { ref ops } = self.ops[*kin].op else {
+                            unreachable!()
+                        };
+                        kernel_inputs.extend(ops.iter().copied());
+                    }
+                    Op::ToDevice { x, .. } => {
+                        kernel_inputs.insert(*x);
+                    }
+                    _ => {}
                 }
             }
         }
 
-        let order = self.topo_sort_classes::<true>(&producer_boundaries, outputs, None);
+        let order = self.topo_sort_classes::<true>(self.graph_id, &producer_boundaries, outputs, None);
 
         // Union-find the structural classes into connected regions.
         let structural: Vec<OpId> = order.iter().copied().filter(|&c| !producer_boundaries.contains(&c)).collect();
@@ -1907,7 +1999,7 @@ impl Graph {
             i
         }
         for (i, &cid) in structural.iter().enumerate() {
-            for nid in self.class_nodes(cid) {
+            for nid in self.graph_class_nodes(self.graph_id, cid) {
                 for p in self.ops[nid].op.parameters() {
                     if let Some(&j) = idx.get(&p) {
                         let (a, b) = (find(&mut parent, i), find(&mut parent, j));
@@ -1928,7 +2020,7 @@ impl Graph {
         // dimension is a result of a kernel now and loaded into a new one").
         let mut cross_region_outputs: Map<usize, BTreeSet<OpId>> = Map::default();
         for (i, &cid) in structural.iter().enumerate() {
-            for nid in self.class_nodes(cid) {
+            for nid in self.graph_class_nodes(self.graph_id, cid) {
                 for p in self.ops[nid].op.parameters() {
                     if producer_boundaries.contains(&p) {
                         continue;
@@ -1947,7 +2039,7 @@ impl Graph {
 
             let mut region_inputs: Set<OpId> = Set::default();
             for &cid in &region {
-                for nid in self.class_nodes(cid) {
+                for nid in self.graph_class_nodes(self.graph_id, cid) {
                     for p in self.ops[nid].op.parameters() {
                         if producer_boundaries.contains(&p) {
                             region_inputs.insert(p);
@@ -1971,6 +2063,95 @@ impl Graph {
             }
             let region_allowed: Set<OpId> = region.union(&region_inputs).copied().collect();
             self.kernelize(&region_inputs, &region_outputs, Some(&region_allowed));
+        }
+    }
+}
+
+impl Kernelizer<'_> {
+    /// Push a class into the global arena and register it in the compiled graph.
+    pub(super) fn push_op(&mut self, op: Op) -> OpId {
+        self.rt.push_graph_op(self.graph_id, op)
+    }
+
+    pub(super) fn replay_symbolic_into_kernel(&mut self, kid: JitKernelId, dims: &[OpId]) -> OpId {
+        let order = match self.symbolic_postorder(dims) {
+            Ok(order) => order,
+            Err(id) => panic!(
+                "shape expression contains non-symbolic node {:?}; shapes are purely symbolic and must never be computed by kernels",
+                self.ops[id].op
+            ),
+        };
+        let mut class_map: Map<OpId, OpId> = Map::default();
+        for c in order {
+            let node = self.ops[c].op.clone();
+            let op_id = match node {
+                Op::Const(value) => self.jit_kernels[kid].kernel.push_back(Op::Const(value)),
+                Op::Param { dtype, shape, id: cons_id, .. } => {
+                    debug_assert!(shape.is_null(), "dim-variable leaf must be scalar, got shape {:?}", shape);
+                    debug_assert!(dtype == IDX_T, "dim-variable leaf must be {:?}-typed, got {:?}", IDX_T, dtype);
+                    let op_id = self.jit_kernels[kid].kernel.variable(IDX_T);
+                    if let Op::Param { id, .. } = &mut self.jit_kernels[kid].kernel.ops[op_id].op {
+                        *id = cons_id + 1;
+                    }
+                    self.jit_kernels[kid].kernel.set_param_bounds(op_id, (0, crate::shape::Dim::MAX));
+                    self.jit_kernels[kid].loads.push(c);
+                    op_id
+                }
+                Op::Cast { x, dtype } => {
+                    let a = class_map[&x];
+                    self.jit_kernels[kid].kernel.cast(a, dtype)
+                }
+                Op::Bitcast { x, dtype } => {
+                    let a = class_map[&x];
+                    self.jit_kernels[kid].kernel.bitcast(a, dtype)
+                }
+                Op::Unary { x, uop } => {
+                    let a = class_map[&x];
+                    self.jit_kernels[kid].kernel.unary(a, uop)
+                }
+                Op::Binary { x, y, bop } => {
+                    let (a, b) = (class_map[&x], class_map[&y]);
+                    self.jit_kernels[kid].kernel.binary(a, b, bop)
+                }
+                Op::Select { cond, if_true, if_false } => {
+                    let (c, t, f) = (class_map[&cond], class_map[&if_true], class_map[&if_false]);
+                    self.jit_kernels[kid].kernel.select(c, t, f)
+                }
+                Op::Stack { ops } => {
+                    let elts: Vec<OpId> = ops.iter().map(|o| class_map[o]).collect();
+                    self.jit_kernels[kid].kernel.stack(&elts)
+                }
+                Op::Index { vec, idx } => match &self.ops[vec].op {
+                    Op::Stack { ops } => {
+                        let selected = ops[idx];
+                        let mapped = class_map[&selected];
+                        class_map.insert(c, mapped);
+                        continue;
+                    }
+                    _ => unreachable!("symbolic Index vector must be a Stack"),
+                },
+                n => unreachable!("symbolic_postorder rejected non-symbolic data {n:?}"),
+            };
+            class_map.insert(c, op_id);
+        }
+        let dim_ops: Vec<OpId> = dims.iter().filter(|id| !id.is_null()).map(|id| class_map[id]).collect();
+        match dim_ops.len() {
+            0 => OpId::NULL,
+            1 => dim_ops[0],
+            _ => self.jit_kernels[kid].kernel.stack(&dim_ops),
+        }
+    }
+
+    pub(super) fn replay_shape_into_kernel(&mut self, kid: JitKernelId, shape: OpId) -> OpId {
+        if shape.is_null() {
+            return OpId::NULL;
+        }
+        match &self.ops[shape].op {
+            Op::Stack { ops } => {
+                let ops: Vec<OpId> = ops.to_vec();
+                self.replay_symbolic_into_kernel(kid, &ops)
+            }
+            _ => self.replay_symbolic_into_kernel(kid, &[shape]),
         }
     }
 }

@@ -50,7 +50,7 @@ wins on the fixed placeholder).
 | `ZYX_BENCH_TAG` | Tag for the benchmark rows (`untagged` by default) |
 | `ZYX_TT_IR` | Dump the Tenstorrent IR before/after `tt_tile`, `tt_reindex`, `tt_dataflow_select` |
 | `ZYX_KERN_TRACE` | Kernelizer split/store tracing on stderr |
-| `ZYX_NO_CACHE` | Disable every on-disk cache (autotune winners, C backend objects) |
+| `ZYX_REFRESH_CACHE` | Skip on-disk cache reads and overwrite entries with fresh results (autotune winners, C backend objects) |
 | `AGENT=1` | Colorless debug output (also auto-detected when stdout is not a terminal) |
 
 The Tenstorrent path is reached through `libskamandros.so`, found on the

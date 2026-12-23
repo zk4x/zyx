@@ -878,7 +878,7 @@ fn bench_mm1() -> Result<(), ZyxError> {
 }
 
 /// Inspection harness for the staged-swizzle value bug: run with
-/// `ZYX_NO_CACHE=1 ZYX_SEQ=5:<cfg>` to force one plan, and prints where the
+/// `ZYX_REFRESH_CACHE=1 ZYX_SEQ=5:<cfg>` to force one plan, and prints where the
 /// wrong elements live (warp band, tile, fragment row/column) instead of
 /// panicking on the first one.
 #[allow(unused)]

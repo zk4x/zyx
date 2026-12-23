@@ -29,9 +29,7 @@ use crate::{
     slab::Slab,
 };
 
-use super::{
-    AllocPlan, ChunkId, Cmd, DTypeCapability, DeviceInfo, DeviceProgramId, GwsDim, LaunchArg, Placement, PlanDim, Pool, Shard,
-};
+use super::{AllocPlan, ChunkId, Cmd, DTypeCapability, DeviceInfo, DeviceProgramId, GwsDim, LaunchArg, Placement, Pool, Shard};
 
 /// One initialized Vulkan memory pool per ordinal (process-wide table).
 type PoolTable = Vec<Mutex<VulkanMemoryPool>>;
@@ -466,6 +464,7 @@ enum VulkanCommand {
         allocs: Vec<Vec<AllocPlan>>,
         bound: Vec<(OpId, ChunkId, usize, usize)>,
         vars: Vec<(OpId, Constant)>,
+        dims: Vec<(OpId, Dim)>,
         deaths: Vec<Vec<OpId>>,
         reply: ReplayReply,
     },
@@ -580,9 +579,7 @@ impl VulkanMemoryPool {
     }
     pub(super) fn pool_to_host_at(&mut self, src: ChunkId, src_offset: usize, dst: &mut [u8]) -> Result<(), BackendError> {
         let (reply, rx) = channel();
-        self.tx
-            .send(VulkanCommand::PoolToHost { src, src_offset, dst: dst.as_mut_ptr(), bytes: dst.len(), reply })
-            .unwrap();
+        self.tx.send(VulkanCommand::PoolToHost { src, src_offset, dst: dst.as_mut_ptr(), bytes: dst.len(), reply }).unwrap();
         rx.recv().unwrap()
     }
 }
@@ -711,7 +708,13 @@ impl VulkanDevice {
         }
         let (reply, reply_rx) = channel();
         self.tx
-            .send(VulkanCommand::Copy { src_ptr: stage_ptr, bytes: n, dst_buf: dst_shard.chunk, dst_offset: dst_shard.offset, reply })
+            .send(VulkanCommand::Copy {
+                src_ptr: stage_ptr,
+                bytes: n,
+                dst_buf: dst_shard.chunk,
+                dst_offset: dst_shard.offset,
+                reply,
+            })
             .map_err(dead)?;
         let out = reply_rx.recv().map_err(dead_rx)?;
         // Staging is caller-owned: release it through the held guard
@@ -767,7 +770,7 @@ impl VulkanDevice {
             }
             slot
         };
-        let mut spec: Map<OpId, (DType, Vec<PlanDim>)> = Map::default();
+        let mut spec: Map<OpId, (DType, Vec<OpId>)> = Map::default();
         let mut paired: Set<OpId> = Set::default();
         let mut allocs: Vec<Vec<AllocPlan>> = Vec::with_capacity(cmds.len());
         for (idx, cmd) in cmds.iter().enumerate() {
@@ -820,6 +823,7 @@ impl VulkanPartition {
         dev: &mut VulkanDevice,
         resolved: &mut Map<OpId, Arc<Placement>>,
         vars: &Map<OpId, Constant>,
+        dims: &Map<OpId, Dim>,
     ) -> Result<(), BackendError> {
         // Bound slots addressed to this pool; caller-side defs stay
         // unbound for the worker's per-command allocator.
@@ -831,6 +835,7 @@ impl VulkanPartition {
             }
         }
         let vars_vec: Vec<(OpId, Constant)> = vars.iter().map(|(s, c)| (*s, *c)).collect();
+        let dims_vec: Vec<(OpId, Dim)> = dims.iter().map(|(s, d)| (*s, *d)).collect();
         let dead = |_| BackendError { status: ErrorStatus::KernelLaunch, context: "vulkan worker thread died".into() };
         let dead_rx = |_: std::sync::mpsc::RecvError| BackendError {
             status: ErrorStatus::KernelLaunch,
@@ -843,6 +848,7 @@ impl VulkanPartition {
                 allocs: self.allocs.clone(),
                 bound,
                 vars: vars_vec,
+                dims: dims_vec,
                 deaths: self.deaths.clone(),
                 reply,
             })
@@ -2433,7 +2439,7 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                             let nanos = start.elapsed().as_nanos() as u64;
                             let _ = reply.send(result.map(|()| nanos));
                         }
-                        VulkanCommand::Replay { cmds, allocs, bound, vars, deaths, reply } => {
+                        VulkanCommand::Replay { cmds, allocs, bound, vars, dims, deaths, reply } => {
                             // One roundtrip per partition replay. Opening:
                             // flush the pending window, then drain every
                             // in-flight batch — the previous replay's
@@ -2493,6 +2499,7 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                             // here and parks them aside at death.
                             let result = (|| -> Result<Vec<(OpId, ChunkId, usize)>, BackendError> {
                                 let vars_map: Map<OpId, Constant> = vars.into_iter().collect();
+                                let dims_map: Map<OpId, Dim> = dims.into_iter().collect();
                                 let mut slot_chunk: Map<OpId, (ChunkId, usize, usize)> =
                                     bound.into_iter().map(|(s, c, o, l)| (s, (c, o, l))).collect();
                                 // Fresh defs' region lengths (offset is 0
@@ -2527,7 +2534,7 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                                                     Some(region) => region,
                                                     None => {
                                                         let el = Dim::from(dtype.bit_size() / 8);
-                                                        let bytes = dims.iter().map(|d| d.eval(&vars_map)).fold(el, |a, b| a * b);
+                                                        let bytes = dims.iter().map(|d| dims_map[d]).fold(el, |a, b| a * b);
                                                         if bytes < 0 {
                                                             return Err(BackendError {
                                                                 status: ErrorStatus::MemoryAllocation,

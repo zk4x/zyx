@@ -11,7 +11,7 @@ use crate::backend::DTypeCapability;
 use crate::dtype::{Constant, DType};
 use crate::error::ZyxError;
 use crate::kernel::{BOp, IDX_T, UOp};
-use crate::runtime::{ResolvedDim, TensorData};
+use crate::runtime::{ResolvedDim, TensorKind};
 use crate::scalar::{Float, Scalar};
 use crate::scalar::{bf16, f8e4m3, f8e5m2, f16};
 use crate::shape::{Dim, UAxis, into_axes, into_axis};
@@ -605,7 +605,7 @@ impl Tensor {
             let n: Dim = match &shape {
                 Some(s) => {
                     let expr = match rt.tensors[s.id] {
-                        TensorData::Symbolic { expr, .. } => expr,
+                        TensorKind::Symbolic { op, .. } => op,
                         ref t => panic!("rand: shape tid {} is not symbolic: {t:?}", s.id),
                     };
                     rt.resolve_symbolic_dims(expr).into_iter().product()
@@ -826,7 +826,7 @@ impl Tensor {
         let shape = Tensor::stack(&dims)?;
         let mut rt = RT.lock();
         let shape_expr = match rt.tensors[shape.id] {
-            TensorData::Symbolic { expr, .. } => expr,
+            TensorKind::Symbolic { op, .. } => op,
             ref t => panic!("randint: shape tid {} is not symbolic: {t:?}", shape.id),
         };
         let n: Dim = rt.resolve_symbolic_dims(shape_expr).into_iter().product();
@@ -859,7 +859,7 @@ impl Tensor {
                 .as_ref()
                 .map(|s| {
                     let expr = match rt.tensors[s.id] {
-                        TensorData::Symbolic { expr, .. } => expr,
+                        TensorKind::Symbolic { op, .. } => op,
                         ref t => panic!("kaiming_uniform: shape tid {} is not symbolic: {t:?}", s.id),
                     };
                     rt.resolve_symbolic_dims(expr)
@@ -901,7 +901,7 @@ impl Tensor {
                 .as_ref()
                 .map(|s| {
                     let expr = match rt.tensors[s.id] {
-                        TensorData::Symbolic { expr, .. } => expr,
+                        TensorKind::Symbolic { op, .. } => op,
                         ref t => panic!("glorot_uniform: shape tid {} is not symbolic: {t:?}", s.id),
                     };
                     rt.resolve_symbolic_dims(expr)

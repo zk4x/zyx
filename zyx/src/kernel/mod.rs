@@ -1717,7 +1717,10 @@ impl Kernel {
             // A scalar dim *expression* (over consts, params or loads)
             // computes its own single dim length.
             Op::Unary { .. } | Op::Binary { .. } | Op::Load { .. } => return vec![id],
-            Op::Cast { x, .. } => return self.shape_descriptor(x),
+            Op::Cast { x, dtype } if self.dtype(x) == dtype => return self.shape_descriptor(x),
+            // A cast that changes the dtype is a scalar dim expression in its
+            // own right; looking through it would lose the conversion.
+            Op::Cast { .. } => return vec![id],
             Op::Param { shape, dtype, .. } => (shape, dtype),
             ref op => todo!("shape_ids: invalid shape descriptor {op:?}"),
         };

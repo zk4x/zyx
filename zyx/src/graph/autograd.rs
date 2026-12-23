@@ -3,9 +3,9 @@
 use crate::{
     DType, Map, Set,
     dtype::Constant,
-    graph::{Graph, GraphId, Op, OpId},
-    kernel::{BOp, UOp},
-    runtime::{Runtime, TensorData},
+    graph::GraphId,
+    kernel::{BOp, Op, OpId, UOp},
+    runtime::{Runtime, TensorKind},
     shape::{Dim, UAxis},
     tensor::TensorId,
     types::TinyVec,
@@ -15,30 +15,19 @@ use std::collections::BTreeSet;
 impl Runtime {
     pub(crate) fn gradient(&mut self, target: TensorId, sources: Set<TensorId>, graph_id: GraphId) -> Map<TensorId, TensorId> {
         let target_class = match self.tensors[target] {
-            TensorData::Graph { class_id, .. }
-            | TensorData::GraphLeaf { class_id, .. }
-            | TensorData::Promoted { class_id, .. } => class_id,
-            TensorData::Eager { .. } | TensorData::Leaf { .. } | TensorData::PendingLeaf { .. } | TensorData::Symbolic { .. } => {
-                panic!("gradient on non-graph tensor")
-            }
+            TensorKind::Op { op, graph, .. } if graph == graph_id => op,
+            _ => panic!("gradient on non-graph tensor"),
         };
         let source_classes: Set<OpId> = sources
             .iter()
             .map(|tid| match self.tensors[*tid] {
-                TensorData::Graph { class_id, .. }
-                | TensorData::GraphLeaf { class_id, .. }
-                | TensorData::Promoted { class_id, .. } => class_id,
-                TensorData::Eager { .. }
-                | TensorData::Leaf { .. }
-                | TensorData::PendingLeaf { .. }
-                | TensorData::Symbolic { .. } => {
-                    panic!("one of the sources is non-graph tensor: {tid}")
-                }
+                TensorKind::Op { op, graph, .. } if graph == graph_id => op,
+                _ => panic!("one of the sources is non-graph tensor: {tid}"),
             })
             .collect();
 
         let output_set: BTreeSet<OpId> = [target_class].into();
-        let topo = self.graphs[graph_id].build_topo(&output_set, &source_classes);
+        let topo = self.build_topo(&output_set, &source_classes);
 
         let mut grads: Map<OpId, OpId> = Map::default();
 
@@ -46,14 +35,14 @@ impl Runtime {
         // const — a const class has no producer path, so it cannot be realized
         // as a tape output on its own. (Rank-0 targets keep the bare const;
         // the kernelizer stores consts like any other value.)
-        let target_dtype = self.graphs[graph_id].dtype(target_class);
-        let one_cid = self.push_const(graph_id, Constant::new(1u8).cast(target_dtype));
-        let target_dims = self.graphs[graph_id].shape(target_class);
+        let target_dtype = self.class_dtype(target_class);
+        let one_cid = self.push_const_global(Constant::new(1u8).cast(target_dtype));
+        let target_dims = self.class_shape(target_class);
         let ones = if target_dims.is_empty() {
             one_cid
         } else {
-            let shape_class = self.shape_class(graph_id, target_dims);
-            self.push_op(graph_id, Op::Expand { x: one_cid, shape: shape_class })
+            let shape_class = self.shape_class_global(target_dims);
+            self.push_graph_op(graph_id, Op::Expand { x: one_cid, shape: shape_class })
         };
         grads.insert(target_class, ones);
 
@@ -63,19 +52,19 @@ impl Runtime {
             };
 
             let nid = cid;
-            if matches!(&self.graphs[graph_id].ops[nid].op, Op::Param { .. } | Op::Const { .. } | Op::Program { .. }) {
+            if matches!(&self.ops[nid].op, Op::Param { .. } | Op::Const { .. } | Op::Program { .. }) {
                 continue;
             }
 
-            match self.graphs[graph_id].ops[nid].op {
+            match self.ops[nid].op {
                 Op::Unary { x, uop } => match uop {
                     UOp::Neg => {
-                        let g = self.push_op(graph_id, Op::Unary { x: grad, uop: UOp::Neg });
+                        let g = self.push_graph_op(graph_id, Op::Unary { x: grad, uop: UOp::Neg });
                         accum_grad(self, graph_id, &mut grads, x, g);
                     }
                     UOp::Reciprocal => {
                         let z_sq = self.push_binary_node(graph_id, cid, cid, BOp::Mul);
-                        let neg_z_sq = self.push_op(graph_id, Op::Unary { x: z_sq, uop: UOp::Neg });
+                        let neg_z_sq = self.push_graph_op(graph_id, Op::Unary { x: z_sq, uop: UOp::Neg });
                         let g = self.push_binary_node(graph_id, grad, neg_z_sq, BOp::Mul);
                         accum_grad(self, graph_id, &mut grads, x, g);
                     }
@@ -83,33 +72,27 @@ impl Runtime {
                         // `ln(2)` at the gradient's own precision: an F64
                         // spelling in an F32 graph promotes the multiply to
                         // F64, and Vulkan cannot store that into an F32 buffer.
-                        let x_dtype = self.graphs[graph_id].dtype(x);
-                        let ln2_cid = self.push_const(
-                            graph_id,
-                            match x_dtype {
-                                DType::F64 => Constant::new(std::f64::consts::LN_2),
-                                _ => Constant::new(std::f32::consts::LN_2),
-                            },
-                        );
+                        let x_dtype = self.class_dtype(x);
+                        let ln2_cid = self.push_const_global(match x_dtype {
+                            DType::F64 => Constant::new(std::f64::consts::LN_2),
+                            _ => Constant::new(std::f32::consts::LN_2),
+                        });
                         let z_ln2 = self.push_binary_node(graph_id, cid, ln2_cid, BOp::Mul);
                         let g = self.push_binary_node(graph_id, grad, z_ln2, BOp::Mul);
                         accum_grad(self, graph_id, &mut grads, x, g);
                     }
                     UOp::Log2 => {
-                        let x_dtype = self.graphs[graph_id].dtype(x);
-                        let ln2_cid = self.push_const(
-                            graph_id,
-                            match x_dtype {
-                                DType::F64 => Constant::new(std::f64::consts::LN_2),
-                                _ => Constant::new(std::f32::consts::LN_2),
-                            },
-                        );
+                        let x_dtype = self.class_dtype(x);
+                        let ln2_cid = self.push_const_global(match x_dtype {
+                            DType::F64 => Constant::new(std::f64::consts::LN_2),
+                            _ => Constant::new(std::f32::consts::LN_2),
+                        });
                         let x_ln2 = self.push_binary_node(graph_id, x, ln2_cid, BOp::Mul);
                         let g = self.push_binary_node(graph_id, grad, x_ln2, BOp::Div);
                         accum_grad(self, graph_id, &mut grads, x, g);
                     }
                     UOp::Sqrt => {
-                        let two_cid = self.push_const(graph_id, Constant::new(2));
+                        let two_cid = self.push_const_global(Constant::new(2));
                         let z2 = self.push_binary_node(graph_id, cid, two_cid, BOp::Mul);
                         let g = self.push_binary_node(graph_id, grad, z2, BOp::Div);
                         accum_grad(self, graph_id, &mut grads, x, g);
@@ -118,27 +101,27 @@ impl Runtime {
                         // dz/dx = -z^3/2 where z = rsqrt(x).
                         let z2 = self.push_binary_node(graph_id, cid, cid, BOp::Mul);
                         let z3 = self.push_binary_node(graph_id, z2, cid, BOp::Mul);
-                        let two_cid = self.push_const(graph_id, Constant::new(2));
+                        let two_cid = self.push_const_global(Constant::new(2));
                         let z3_2 = self.push_binary_node(graph_id, z3, two_cid, BOp::Div);
-                        let neg = self.push_op(graph_id, Op::Unary { x: z3_2, uop: UOp::Neg });
+                        let neg = self.push_graph_op(graph_id, Op::Unary { x: z3_2, uop: UOp::Neg });
                         let g = self.push_binary_node(graph_id, grad, neg, BOp::Mul);
                         accum_grad(self, graph_id, &mut grads, x, g);
                     }
                     UOp::Sin => {
-                        let cos_x = self.push_op(graph_id, Op::Unary { x, uop: UOp::Cos });
+                        let cos_x = self.push_graph_op(graph_id, Op::Unary { x, uop: UOp::Cos });
                         let g = self.push_binary_node(graph_id, grad, cos_x, BOp::Mul);
                         accum_grad(self, graph_id, &mut grads, x, g);
                     }
                     UOp::Cos => {
-                        let sin_x = self.push_op(graph_id, Op::Unary { x, uop: UOp::Sin });
-                        let neg_sin = self.push_op(graph_id, Op::Unary { x: sin_x, uop: UOp::Neg });
+                        let sin_x = self.push_graph_op(graph_id, Op::Unary { x, uop: UOp::Sin });
+                        let neg_sin = self.push_graph_op(graph_id, Op::Unary { x: sin_x, uop: UOp::Neg });
                         let g = self.push_binary_node(graph_id, grad, neg_sin, BOp::Mul);
                         accum_grad(self, graph_id, &mut grads, x, g);
                     }
                     UOp::Abs => {
-                        let zero = self.push_const(graph_id, Constant::new(0u8));
-                        let one = self.push_const(graph_id, Constant::new(1u8));
-                        let neg_one = self.push_const(graph_id, Constant::new(-1i8));
+                        let zero = self.push_const_global(Constant::new(0u8));
+                        let one = self.push_const_global(Constant::new(1u8));
+                        let neg_one = self.push_const_global(Constant::new(-1i8));
                         let is_pos = self.push_binary_node(graph_id, x, zero, BOp::Cmpgt);
                         let is_neg = self.push_binary_node(graph_id, x, zero, BOp::Cmplt);
                         let sign_pos = self.push_binary_node(graph_id, is_pos, one, BOp::Mul);
@@ -156,7 +139,7 @@ impl Runtime {
                     }
                     BOp::Sub => {
                         accum_grad(self, graph_id, &mut grads, x, grad);
-                        let neg_grad = self.push_op(graph_id, Op::Unary { x: grad, uop: UOp::Neg });
+                        let neg_grad = self.push_graph_op(graph_id, Op::Unary { x: grad, uop: UOp::Neg });
                         accum_grad(self, graph_id, &mut grads, y, neg_grad);
                     }
                     BOp::Mul => {
@@ -168,7 +151,7 @@ impl Runtime {
                     BOp::Div => {
                         let gx = self.push_binary_node(graph_id, grad, y, BOp::Div);
                         accum_grad(self, graph_id, &mut grads, x, gx);
-                        let neg_grad = self.push_op(graph_id, Op::Unary { x: grad, uop: UOp::Neg });
+                        let neg_grad = self.push_graph_op(graph_id, Op::Unary { x: grad, uop: UOp::Neg });
                         let x_mul = self.push_binary_node(graph_id, neg_grad, x, BOp::Mul);
                         let y_sq = self.push_binary_node(graph_id, y, y, BOp::Mul);
                         let gy = self.push_binary_node(graph_id, x_mul, y_sq, BOp::Div);
@@ -187,52 +170,51 @@ impl Runtime {
                         // ln2 spelling here passes the f32 AND f64 gradient
                         // tests as-is, and every select arm stays dtype-exact
                         // so `verify` holds.
-                        let one = self.push_const(graph_id, Constant::new(1u8));
+                        let one = self.push_const_global(Constant::new(1u8));
                         let y_1 = self.push_binary_node(graph_id, y, one, BOp::Sub);
                         let x_pow_ym1 = self.push_binary_node(graph_id, x, y_1, BOp::Pow);
                         let y_mul = self.push_binary_node(graph_id, y, x_pow_ym1, BOp::Mul);
-                        let y_dtype = self.graphs[graph_id].dtype(y);
-                        let y_zero = self.push_const(graph_id, y_dtype.zero_constant());
+                        let y_dtype = self.class_dtype(y);
+                        let y_zero = self.push_const_global(y_dtype.zero_constant());
                         let y_is_zero = self.push_binary_node(graph_id, y, y_zero, BOp::Eq);
-                        let gx_numer = self.push_op(graph_id, Op::Select { cond: y_is_zero, if_true: y, if_false: y_mul });
+                        let gx_numer = self.push_graph_op(graph_id, Op::Select { cond: y_is_zero, if_true: y, if_false: y_mul });
                         let gx = self.push_binary_node(graph_id, grad, gx_numer, BOp::Mul);
                         accum_grad(self, graph_id, &mut grads, x, gx);
-                        let x_dtype = self.graphs[graph_id].dtype(x);
-                        let x_zero = self.push_const(graph_id, x_dtype.zero_constant());
+                        let x_dtype = self.class_dtype(x);
+                        let x_zero = self.push_const_global(x_dtype.zero_constant());
                         let x_is_zero = self.push_binary_node(graph_id, x, x_zero, BOp::Eq);
-                        let log2_x = self.push_op(graph_id, Op::Unary { x, uop: UOp::Log2 });
+                        let log2_x = self.push_graph_op(graph_id, Op::Unary { x, uop: UOp::Log2 });
                         // `ln(2)` at the gradient's own precision: an F32
                         // spelling in an F64 graph misses `grad_pow_*`'s
                         // 1e-12 tolerance by the constant's own rounding.
-                        let ln2_cid = self.push_const(
-                            graph_id,
-                            match y_dtype {
-                                DType::F64 => Constant::new(std::f64::consts::LN_2),
-                                _ => Constant::new(std::f32::consts::LN_2),
-                            },
-                        );
+                        let ln2_cid = self.push_const_global(match y_dtype {
+                            DType::F64 => Constant::new(std::f64::consts::LN_2),
+                            _ => Constant::new(std::f32::consts::LN_2),
+                        });
                         let z_log2 = self.push_binary_node(graph_id, cid, log2_x, BOp::Mul);
                         let z_lnx = self.push_binary_node(graph_id, z_log2, ln2_cid, BOp::Mul);
                         let y_is_neg = self.push_binary_node(graph_id, y, y_zero, BOp::Cmplt);
-                        let neg_inf = self.push_const(graph_id, Constant::new(f32::NEG_INFINITY));
+                        let neg_inf = self.push_const_global(Constant::new(f32::NEG_INFINITY));
                         // `Select` arms must be dtype-exact (no promotion), and
                         // the constant above is F32 while `y_zero` carries the
                         // gradient's dtype, so widen it once here.
                         let neg_inf = if y_dtype == DType::F32 {
                             neg_inf
                         } else {
-                            self.push_op(graph_id, Op::Cast { x: neg_inf, dtype: y_dtype })
+                            self.push_graph_op(graph_id, Op::Cast { x: neg_inf, dtype: y_dtype })
                         };
-                        let inner = self.push_op(graph_id, Op::Select { cond: y_is_neg, if_true: neg_inf, if_false: y_zero });
-                        let gy_numer = self.push_op(graph_id, Op::Select { cond: x_is_zero, if_true: inner, if_false: z_lnx });
+                        let inner =
+                            self.push_graph_op(graph_id, Op::Select { cond: y_is_neg, if_true: neg_inf, if_false: y_zero });
+                        let gy_numer =
+                            self.push_graph_op(graph_id, Op::Select { cond: x_is_zero, if_true: inner, if_false: z_lnx });
                         let gy = self.push_binary_node(graph_id, grad, gy_numer, BOp::Mul);
                         accum_grad(self, graph_id, &mut grads, y, gy);
                     }
                     BOp::Mod => {
                         accum_grad(self, graph_id, &mut grads, x, grad);
                         let x_div_y = self.push_binary_node(graph_id, x, y, BOp::Div);
-                        let floored = self.push_op(graph_id, Op::Unary { x: x_div_y, uop: UOp::Floor });
-                        let neg_floor = self.push_op(graph_id, Op::Unary { x: floored, uop: UOp::Neg });
+                        let floored = self.push_graph_op(graph_id, Op::Unary { x: x_div_y, uop: UOp::Floor });
+                        let neg_floor = self.push_graph_op(graph_id, Op::Unary { x: floored, uop: UOp::Neg });
                         let gy = self.push_binary_node(graph_id, neg_floor, grad, BOp::Mul);
                         accum_grad(self, graph_id, &mut grads, y, gy);
                     }
@@ -241,19 +223,19 @@ impl Runtime {
                         // gx = where(x>y, grad, where(x==y, grad/2, 0))
                         // (`grad/2` is bitwise-identical to tinygrad's
                         // `grad*0.5` and needs no dtype-specific const.)
-                        let g_dtype = self.graphs[graph_id].dtype(grad);
-                        let zero = self.push_const(graph_id, Constant::new(0u8).cast(g_dtype));
-                        let one = self.push_const(graph_id, Constant::new(1u8).cast(g_dtype));
+                        let g_dtype = self.class_dtype(grad);
+                        let zero = self.push_const_global(Constant::new(0u8).cast(g_dtype));
+                        let one = self.push_const_global(Constant::new(1u8).cast(g_dtype));
                         let two = self.push_binary_node(graph_id, one, one, BOp::Add);
                         let grad_half = self.push_binary_node(graph_id, grad, two, BOp::Div);
                         let x_gt_y = self.push_binary_node(graph_id, x, y, BOp::Cmpgt);
                         let x_eq_y = self.push_binary_node(graph_id, x, y, BOp::Eq);
-                        let tie = self.push_op(graph_id, Op::Select { cond: x_eq_y, if_true: grad_half, if_false: zero });
-                        let gx = self.push_op(graph_id, Op::Select { cond: x_gt_y, if_true: grad, if_false: tie });
+                        let tie = self.push_graph_op(graph_id, Op::Select { cond: x_eq_y, if_true: grad_half, if_false: zero });
+                        let gx = self.push_graph_op(graph_id, Op::Select { cond: x_gt_y, if_true: grad, if_false: tie });
                         accum_grad(self, graph_id, &mut grads, x, gx);
                         let x_lt_y = self.push_binary_node(graph_id, x, y, BOp::Cmplt);
-                        let tie_y = self.push_op(graph_id, Op::Select { cond: x_eq_y, if_true: grad_half, if_false: zero });
-                        let gy = self.push_op(graph_id, Op::Select { cond: x_lt_y, if_true: grad, if_false: tie_y });
+                        let tie_y = self.push_graph_op(graph_id, Op::Select { cond: x_eq_y, if_true: grad_half, if_false: zero });
+                        let gy = self.push_graph_op(graph_id, Op::Select { cond: x_lt_y, if_true: grad, if_false: tie_y });
                         accum_grad(self, graph_id, &mut grads, y, gy);
                     }
                     BOp::Cmplt
@@ -277,42 +259,40 @@ impl Runtime {
                 Op::Select { cond, if_true, if_false } => {
                     // Scalar consts broadcast implicitly in kernel IR, so
                     // the zero arm stays a bare const (no Expand node).
-                    let grad_dtype = self.graphs[graph_id].dtype(grad);
-                    let zero = self.push_const(graph_id, grad_dtype.zero_constant());
-                    let gx = self.push_op(graph_id, Op::Select { cond, if_true: grad, if_false: zero });
+                    let grad_dtype = self.class_dtype(grad);
+                    let zero = self.push_const_global(grad_dtype.zero_constant());
+                    let gx = self.push_graph_op(graph_id, Op::Select { cond, if_true: grad, if_false: zero });
                     accum_grad(self, graph_id, &mut grads, if_true, gx);
-                    let gy = self.push_op(graph_id, Op::Select { cond, if_true: zero, if_false: grad });
+                    let gy = self.push_graph_op(graph_id, Op::Select { cond, if_true: zero, if_false: grad });
                     accum_grad(self, graph_id, &mut grads, if_false, gy);
                 }
                 Op::Cast { x, .. } => {
-                    let g = self.push_op(graph_id, Op::Cast { x: grad, dtype: self.graphs[graph_id].dtype(x) });
+                    let g = self.push_graph_op(graph_id, Op::Cast { x: grad, dtype: self.class_dtype(x) });
                     accum_grad(self, graph_id, &mut grads, x, g);
                 }
                 Op::Bitcast { x, .. } => {
-                    let g = self.push_op(graph_id, Op::Bitcast { x: grad, dtype: self.graphs[graph_id].dtype(x) });
+                    let g = self.push_graph_op(graph_id, Op::Bitcast { x: grad, dtype: self.class_dtype(x) });
                     accum_grad(self, graph_id, &mut grads, x, g);
                 }
                 Op::Reshape { x, .. } => {
-                    let in_dims = self.graphs[graph_id].shape(x);
-                    let shape = self.shape_class(graph_id, in_dims.clone());
-                    let in_conc: Vec<Dim> = in_dims
+                    let in_dims = self.class_shape(x);
+                    let shape = self.shape_class_global(in_dims.clone());
+                    let in_conc: Vec<Dim> =
+                        in_dims.iter().map(|&d| self.resolve_op_const(d).and_then(Constant::as_dim).unwrap_or(-1)).collect();
+                    let xc_conc: Vec<Dim> = self
+                        .class_shape(shape)
                         .iter()
-                        .map(|&d| self.graphs[graph_id].resolve_const(d).and_then(Constant::as_dim).unwrap_or(-1))
-                        .collect();
-                    let xc_conc: Vec<Dim> = self.graphs[graph_id]
-                        .shape(shape)
-                        .iter()
-                        .map(|&d| self.graphs[graph_id].resolve_const(d).and_then(Constant::as_dim).unwrap_or(-1))
+                        .map(|&d| self.resolve_op_const(d).and_then(Constant::as_dim).unwrap_or(-1))
                         .collect();
                     if in_conc.iter().any(|&v| v != 0) && xc_conc.iter().any(|&v| v != 0) && in_conc != xc_conc {
-                        eprintln!("RESGRAD in={:?} x_shape={:?}", in_conc, xc_conc);
+                        panic!("reshape backward shape mismatch: input={in_conc:?}, output={xc_conc:?}");
                     }
-                    let g = self.push_op(graph_id, Op::Reshape { x: grad, shape });
+                    let g = self.push_graph_op(graph_id, Op::Reshape { x: grad, shape });
                     accum_grad(self, graph_id, &mut grads, x, g);
                 }
                 Op::Expand { x, .. } => {
-                    let out_dims = self.graphs[graph_id].shape(cid);
-                    let in_dims = self.graphs[graph_id].shape(x);
+                    let out_dims = self.class_shape(cid);
+                    let in_dims = self.class_shape(x);
                     // Right-align the input against the expanded output per broadcast
                     // semantics. The input is broadcast to the output by (a) leading
                     // `pad` dims that the input did not have at all (implicitly size 1)
@@ -350,19 +330,19 @@ impl Runtime {
                             .collect();
                         let mut cur = grad;
                         if !perm.iter().copied().eq(0..rank as UAxis) {
-                            cur = self.push_op(graph_id, Op::Permute { x: cur, axes: TinyVec::new(&perm) });
+                            cur = self.push_graph_op(graph_id, Op::Permute { x: cur, axes: TinyVec::new(&perm) });
                         }
                         for _ in 0..sum_axes.len() {
-                            let axis = *self.graphs[graph_id].shape(cur).last().expect("Reduce of scalar");
-                            cur = self.push_op(graph_id, Op::Reduce { x: cur, rop: BOp::Add, reduce_axis: axis });
+                            let axis = *self.class_shape(cur).last().expect("Reduce of scalar");
+                            cur = self.push_graph_op(graph_id, Op::Reduce { x: cur, rop: BOp::Add, reduce_axis: axis });
                         }
                         // The graph reduce drops the reduced dims; restore the
                         // original shape (keepdim) with an explicit reshape.
                         let reduced = if reduced_dims == in_dims {
                             cur
                         } else {
-                            let xs = self.shape_class(graph_id, in_dims);
-                            self.push_op(graph_id, Op::Reshape { x: cur, shape: xs })
+                            let xs = self.shape_class_global(in_dims);
+                            self.push_graph_op(graph_id, Op::Reshape { x: cur, shape: xs })
                         };
                         accum_grad(self, graph_id, &mut grads, x, reduced);
                     }
@@ -372,40 +352,40 @@ impl Runtime {
                     for (i, &a) in axes.iter().enumerate() {
                         inv_axes[a as usize] = i as UAxis;
                     }
-                    let g = self.push_op(graph_id, Op::Permute { x: grad, axes: TinyVec::new(&inv_axes) });
+                    let g = self.push_graph_op(graph_id, Op::Permute { x: grad, axes: TinyVec::new(&inv_axes) });
                     accum_grad(self, graph_id, &mut grads, x, g);
                 }
                 Op::Pad { x, axis, lp, .. } => {
                     // Pad backward: narrow the gradient back to the original extent.
-                    let orig_len = self.graphs[graph_id].shape(x)[axis as usize];
-                    let g = self.push_op(graph_id, Op::Narrow { x: grad, axis, start: lp, len: orig_len });
+                    let orig_len = self.class_shape(x)[axis as usize];
+                    let g = self.push_graph_op(graph_id, Op::Narrow { x: grad, axis, start: lp, len: orig_len });
                     accum_grad(self, graph_id, &mut grads, x, g);
                 }
                 Op::Narrow { x, axis, start, .. } => {
                     // Narrow backward: pad the gradient with zeros back to the
                     // original extent.
-                    let orig_len = self.graphs[graph_id].shape(x)[axis as usize];
-                    let g = self.push_op(graph_id, Op::Pad { x: grad, axis, lp: start, len: orig_len });
+                    let orig_len = self.class_shape(x)[axis as usize];
+                    let g = self.push_graph_op(graph_id, Op::Pad { x: grad, axis, lp: start, len: orig_len });
                     accum_grad(self, graph_id, &mut grads, x, g);
                 }
                 Op::Flip { x, ref axes, .. } => {
                     // Flip is its own inverse: the gradient back-propagates by
                     // flipping along the same axes.
-                    let g = self.push_op(graph_id, Op::Flip { x: grad, axes: axes.clone() });
+                    let g = self.push_graph_op(graph_id, Op::Flip { x: grad, axes: axes.clone() });
                     accum_grad(self, graph_id, &mut grads, x, g);
                 }
                 Op::Reduce { x, rop: bop, .. } => {
-                    let x_dims = self.graphs[graph_id].shape(x);
+                    let x_dims = self.class_shape(x);
                     let last = x_dims.len() - 1;
                     match bop {
                         BOp::Add => {
-                            let one_dim = self.push_const(graph_id, Constant::new(1i64));
+                            let one_dim = self.push_const_global(Constant::new(1i64));
                             let kept: Vec<OpId> =
                                 x_dims.iter().enumerate().map(|(i, &d)| if i == last { one_dim } else { d }).collect();
-                            let kept_shape = self.shape_class(graph_id, kept);
-                            let grad_r = self.push_op(graph_id, Op::Reshape { x: grad, shape: kept_shape });
-                            let shape = self.shape_class(graph_id, x_dims);
-                            let g = self.push_op(graph_id, Op::Expand { x: grad_r, shape });
+                            let kept_shape = self.shape_class_global(kept);
+                            let grad_r = self.push_graph_op(graph_id, Op::Reshape { x: grad, shape: kept_shape });
+                            let shape = self.shape_class_global(x_dims);
+                            let g = self.push_graph_op(graph_id, Op::Expand { x: grad_r, shape });
                             accum_grad(self, graph_id, &mut grads, x, g);
                         }
                         BOp::Max => {
@@ -413,58 +393,58 @@ impl Runtime {
                             // tied positions split the gradient evenly
                             // (mask/count; count >= 1 always since the max
                             // ties with itself).
-                            let x_dims = self.graphs[graph_id].shape(x);
-                            let dtype = self.graphs[graph_id].dtype(x);
+                            let x_dims = self.class_shape(x);
+                            let dtype = self.class_dtype(x);
                             let axis = *x_dims.last().expect("Reduce of scalar");
-                            let one_dim = self.push_const(graph_id, Constant::new(1i64));
+                            let one_dim = self.push_const_global(Constant::new(1i64));
                             let kept: Vec<OpId> =
                                 x_dims.iter().enumerate().map(|(i, &d)| if i == last { one_dim } else { d }).collect();
-                            let kept_shape = self.shape_class(graph_id, kept);
-                            let x_shape = self.shape_class(graph_id, x_dims);
-                            let z_reshaped = self.push_op(graph_id, Op::Reshape { x: cid, shape: kept_shape });
-                            let z_broadcasted = self.push_op(graph_id, Op::Expand { x: z_reshaped, shape: x_shape });
+                            let kept_shape = self.shape_class_global(kept);
+                            let x_shape = self.shape_class_global(x_dims);
+                            let z_reshaped = self.push_graph_op(graph_id, Op::Reshape { x: cid, shape: kept_shape });
+                            let z_broadcasted = self.push_graph_op(graph_id, Op::Expand { x: z_reshaped, shape: x_shape });
                             let eq = self.push_binary_node(graph_id, x, z_broadcasted, BOp::Eq);
-                            let mask = self.push_op(graph_id, Op::Cast { x: eq, dtype });
-                            let cnt = self.push_op(graph_id, Op::Reduce { x: mask, rop: BOp::Add, reduce_axis: axis });
-                            let cnt_r = self.push_op(graph_id, Op::Reshape { x: cnt, shape: kept_shape });
-                            let cnt_e = self.push_op(graph_id, Op::Expand { x: cnt_r, shape: x_shape });
-                            let grad_r = self.push_op(graph_id, Op::Reshape { x: grad, shape: kept_shape });
-                            let grad_e = self.push_op(graph_id, Op::Expand { x: grad_r, shape: x_shape });
+                            let mask = self.push_graph_op(graph_id, Op::Cast { x: eq, dtype });
+                            let cnt = self.push_graph_op(graph_id, Op::Reduce { x: mask, rop: BOp::Add, reduce_axis: axis });
+                            let cnt_r = self.push_graph_op(graph_id, Op::Reshape { x: cnt, shape: kept_shape });
+                            let cnt_e = self.push_graph_op(graph_id, Op::Expand { x: cnt_r, shape: x_shape });
+                            let grad_r = self.push_graph_op(graph_id, Op::Reshape { x: grad, shape: kept_shape });
+                            let grad_e = self.push_graph_op(graph_id, Op::Expand { x: grad_r, shape: x_shape });
                             let grad_m = self.push_binary_node(graph_id, grad_e, mask, BOp::Mul);
                             let grad_x = self.push_binary_node(graph_id, grad_m, cnt_e, BOp::Div);
                             accum_grad(self, graph_id, &mut grads, x, grad_x);
                         }
                         BOp::Mul => {
-                            let x_dims = self.graphs[graph_id].shape(x);
+                            let x_dims = self.class_shape(x);
                             let axis = *x_dims.last().expect("Reduce of scalar");
-                            let dtype = self.graphs[graph_id].dtype(x);
-                            let zero = self.push_const(graph_id, Constant::new(0u8).cast(dtype));
-                            let one = self.push_const(graph_id, Constant::new(1u8).cast(dtype));
-                            let one_dim = self.push_const(graph_id, Constant::new(1i64));
+                            let dtype = self.class_dtype(x);
+                            let zero = self.push_const_global(Constant::new(0u8).cast(dtype));
+                            let one = self.push_const_global(Constant::new(1u8).cast(dtype));
+                            let one_dim = self.push_const_global(Constant::new(1i64));
                             let kept: Vec<OpId> =
                                 x_dims.iter().enumerate().map(|(i, &d)| if i == last { one_dim } else { d }).collect();
-                            let kept_shape = self.shape_class(graph_id, kept);
-                            let x_shape = self.shape_class(graph_id, x_dims);
+                            let kept_shape = self.shape_class_global(kept);
+                            let x_shape = self.shape_class_global(x_dims);
                             let is_zero_b = self.push_binary_node(graph_id, x, zero, BOp::Eq);
-                            let is_zero = self.push_op(graph_id, Op::Cast { x: is_zero_b, dtype });
+                            let is_zero = self.push_graph_op(graph_id, Op::Cast { x: is_zero_b, dtype });
                             let safe_x = self.push_binary_node(graph_id, x, is_zero, BOp::Add);
-                            let p = self.push_op(graph_id, Op::Reduce { x: safe_x, rop: BOp::Mul, reduce_axis: axis });
-                            let nz = self.push_op(graph_id, Op::Reduce { x: is_zero, rop: BOp::Add, reduce_axis: axis });
-                            let p_r = self.push_op(graph_id, Op::Reshape { x: p, shape: kept_shape });
-                            let p_e = self.push_op(graph_id, Op::Expand { x: p_r, shape: x_shape });
-                            let nz_r = self.push_op(graph_id, Op::Reshape { x: nz, shape: kept_shape });
-                            let nz_e = self.push_op(graph_id, Op::Expand { x: nz_r, shape: x_shape });
+                            let p = self.push_graph_op(graph_id, Op::Reduce { x: safe_x, rop: BOp::Mul, reduce_axis: axis });
+                            let nz = self.push_graph_op(graph_id, Op::Reduce { x: is_zero, rop: BOp::Add, reduce_axis: axis });
+                            let p_r = self.push_graph_op(graph_id, Op::Reshape { x: p, shape: kept_shape });
+                            let p_e = self.push_graph_op(graph_id, Op::Expand { x: p_r, shape: x_shape });
+                            let nz_r = self.push_graph_op(graph_id, Op::Reshape { x: nz, shape: kept_shape });
+                            let nz_e = self.push_graph_op(graph_id, Op::Expand { x: nz_r, shape: x_shape });
                             let no_zero_b = self.push_binary_node(graph_id, nz_e, zero, BOp::Eq);
-                            let no_zero = self.push_op(graph_id, Op::Cast { x: no_zero_b, dtype });
+                            let no_zero = self.push_graph_op(graph_id, Op::Cast { x: no_zero_b, dtype });
                             let quot = self.push_binary_node(graph_id, p_e, safe_x, BOp::Div);
                             let dense = self.push_binary_node(graph_id, quot, no_zero, BOp::Mul);
                             let one_zero_b = self.push_binary_node(graph_id, nz_e, one, BOp::Eq);
-                            let one_zero = self.push_op(graph_id, Op::Cast { x: one_zero_b, dtype });
+                            let one_zero = self.push_graph_op(graph_id, Op::Cast { x: one_zero_b, dtype });
                             let at_zero = self.push_binary_node(graph_id, one_zero, is_zero, BOp::Mul);
                             let sparse = self.push_binary_node(graph_id, p_e, at_zero, BOp::Mul);
                             let partial = self.push_binary_node(graph_id, dense, sparse, BOp::Add);
-                            let grad_r = self.push_op(graph_id, Op::Reshape { x: grad, shape: kept_shape });
-                            let grad_e = self.push_op(graph_id, Op::Expand { x: grad_r, shape: x_shape });
+                            let grad_r = self.push_graph_op(graph_id, Op::Reshape { x: grad, shape: kept_shape });
+                            let grad_e = self.push_graph_op(graph_id, Op::Expand { x: grad_r, shape: x_shape });
                             let grad_x = self.push_binary_node(graph_id, partial, grad_e, BOp::Mul);
                             accum_grad(self, graph_id, &mut grads, x, grad_x);
                         }
@@ -512,7 +492,7 @@ impl Runtime {
                 | Op::Wmma { .. }
                 | Op::TT { .. }
                 | Op::Unroll { .. } => {
-                    unreachable!("gradient runs on graph ops, never kernel-only: {:?}", self.graphs[graph_id].ops[nid].op)
+                    unreachable!("gradient runs on graph ops, never kernel-only: {:?}", self.ops[nid].op)
                 }
             }
         }
@@ -521,55 +501,34 @@ impl Runtime {
 
         let mut res = Map::default();
         for tid in sources {
-            // The gradient result shares the source's shape expression.
-            let (shape_id, dtype) = match self.tensors[tid] {
-                TensorData::Graph { shape_id, dtype, .. }
-                | TensorData::GraphLeaf { shape_id, dtype, .. }
-                | TensorData::Promoted { shape_id, dtype, .. } => (shape_id, dtype),
-                TensorData::Eager { .. }
-                | TensorData::Leaf { .. }
-                | TensorData::PendingLeaf { .. }
-                | TensorData::Symbolic { .. } => {
-                    panic!("gradient source {tid} is not a graph tensor: {:?}", self.tensors[tid])
-                }
+            let dtype = self.dtype(tid);
+            let src_class = match self.tensors[tid] {
+                TensorKind::Op { op, .. } => op,
+                _ => panic!("gradient source {tid} is not a graph tensor"),
             };
-            // Shape expressions live in the append-only expr slab: shared by
-            // reference, no retain needed.
-            let _ = shape_id;
-            let grad_tid = match grads.get(&match self.tensors[tid] {
-                TensorData::Graph { class_id, .. }
-                | TensorData::GraphLeaf { class_id, .. }
-                | TensorData::Promoted { class_id, .. } => class_id,
-                TensorData::Eager { .. }
-                | TensorData::Leaf { .. }
-                | TensorData::PendingLeaf { .. }
-                | TensorData::Symbolic { .. } => {
-                    unreachable!("{:?}", self.tensors[tid])
-                }
-            }) {
+            let grad_class = match grads.get(&src_class) {
                 Some(&gcid) => gcid,
                 None => {
                     let shape: Vec<Dim> = self.resolve_shape(tid);
-                    let dtype = self.dtype(tid);
-                    let zero_cid = self.push_const(graph_id, Constant::new(0u8).cast(dtype));
-                    let ops: Box<[OpId]> = shape.iter().map(|&d| self.push_const(graph_id, Constant::idx(d))).collect();
+                    let zero_cid = self.push_const_global(Constant::new(0u8).cast(dtype));
+                    let ops: Box<[OpId]> = shape.iter().map(|&d| self.push_const_global(Constant::idx(d))).collect();
                     let shape_cid = if ops.len() == 1 {
                         ops[0]
                     } else {
-                        self.push_op(graph_id, Op::Stack { ops })
+                        self.push_graph_op(graph_id, Op::Stack { ops })
                     };
-                    self.push_op(graph_id, Op::Expand { x: zero_cid, shape: shape_cid })
+                    self.push_graph_op(graph_id, Op::Expand { x: zero_cid, shape: shape_cid })
                 }
             };
-            self.graphs[graph_id].ref_count += 1;
-            let grad_tid = self.tensors.push(TensorData::Graph { class_id: grad_tid, graph_id, shape_id, dtype, rc: 1 });
+            self.graphs[graph_id].rc += 1;
+            let grad_tid = self.tensors.push(TensorKind::Op { rc: 1, graph: graph_id, op: grad_class });
             res.insert(tid, grad_tid);
         }
         res
     }
 }
 
-impl Graph {
+impl Runtime {
     pub fn build_topo(&self, outputs: &BTreeSet<OpId>, sources: &Set<OpId>) -> Vec<OpId> {
         let mut stack: Vec<OpId> = outputs.iter().copied().collect();
         let mut rcs: Map<OpId, u32> = Map::default();
@@ -676,19 +635,9 @@ fn accum_grad(rt: &mut Runtime, graph_id: GraphId, grads: &mut Map<OpId, OpId>, 
 }
 
 impl Runtime {
-    /// Build a shape class from dim classes: rank-1 uses the dim directly,
-    /// higher ranks get a `Stack`, rank-0 is `NULL`.
-    pub(crate) fn shape_class(&mut self, graph_id: GraphId, dims: Vec<OpId>) -> OpId {
-        match dims.len() {
-            0 => OpId::NULL,
-            1 => dims[0],
-            _ => self.push_op(graph_id, Op::Stack { ops: dims.into_boxed_slice() }),
-        }
-    }
-
     /// Numeric value of a dim class, only if it is a constant. Symbolic dims
     /// return `None` — callers must not guess.
     fn graph_const_dim(&self, graph_id: GraphId, dim: OpId) -> Option<Dim> {
-        self.graphs[graph_id].resolve_const(dim).and_then(|c| c.as_dim())
+        self.resolve_op_const(dim).and_then(|c| c.as_dim())
     }
 }

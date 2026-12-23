@@ -67,7 +67,7 @@ macro_rules! send_or_continue {
 
 use super::{
     ChunkId, Cmd, DTypeCapability, Dev, DeviceInfo, DeviceProgramId, FragAxis, FragField, FragMap, GwsDim, LaunchArg, MMAVariant,
-    Placement, PlanDim, Pool, ProgramId, Shard, gws_from_kernel,
+    Placement, Pool, ProgramId, Shard, gws_from_kernel,
 };
 
 /// The tensor-core instruction table of an NVIDIA device with `mma.sync`.
@@ -312,8 +312,10 @@ enum CUDACommand {
         cmds: Vec<Cmd>,
         /// Bound slots (inputs + kept outputs): queue-local slot to resident chunk.
         bound: Vec<(OpId, ChunkId, usize)>,
-        /// Scalar values for variable slots + dynamic dims.
+        /// Scalar values for variable slots.
         vars: Vec<(OpId, Constant)>,
+        /// Resolved allocation dimensions.
+        dims: Vec<(OpId, Dim)>,
         /// Static stream assignment per command (slot affinity from
         /// schedule) and cross-stream producer edges by command index.
         /// Same-stream launches need no edge (FIFO); the opening drain
@@ -958,10 +960,11 @@ fn spawn_worker(
                     let _ = unsafe { (cuEventDestroy)(end) };
                     let _ = reply.send(result);
                 }
-                CUDACommand::Replay { cmds, bound, vars, queues, waits, graph, reply } => {
+                CUDACommand::Replay { cmds, bound, vars, dims, queues, waits, graph, reply } => {
                     let dry_run = std::env::var("ZYX_DRY_RUN").is_ok();
                     let result = (|| -> Result<ReplayResult, BackendError> {
                         let vars_map: Map<OpId, Constant> = vars.iter().copied().collect();
+                        let dims_map: Map<OpId, Dim> = dims.iter().copied().collect();
                         // Resident (chunk, offset) by slot, then fresh allocations.
                         let mut slot_chunk: Map<OpId, (ChunkId, usize)> =
                             bound.into_iter().map(|(s, c, o)| (s, (c, o))).collect();
@@ -974,10 +977,8 @@ fn spawn_worker(
                                         if slot_chunk.contains_key(slot) {
                                             continue;
                                         }
-                                        let bytes = dims
-                                            .iter()
-                                            .map(|d| d.eval(&vars_map))
-                                            .fold(dtype.bit_size() as i64 / 8, |a, b| a * b);
+                                        let bytes =
+                                            dims.iter().map(|d| dims_map[d]).fold(dtype.bit_size() as i64 / 8, |a, b| a * b);
                                         if bytes < 0 {
                                             return Err(BackendError {
                                                 status: ErrorStatus::MemoryAllocation,
@@ -1427,7 +1428,10 @@ fn spawn_worker(
                                 context: "disk upload into unknown buffer".into(),
                             });
                         };
-                        assert!(dst_offset + bytes as usize <= dst_buf.bytes as usize, "CUDA disk upload past destination extent");
+                        assert!(
+                            dst_offset + bytes as usize <= dst_buf.bytes as usize,
+                            "CUDA disk upload past destination extent"
+                        );
                         // No pinning: the driver rejects registering file
                         // mappings, and async DMA needs none (registration
                         // is bandwidth-only, a measured optimization later).
@@ -2188,6 +2192,7 @@ impl CudaPartition {
         dev: &mut CUDADevice,
         resolved: &mut Map<OpId, Arc<Placement>>,
         vars: &Map<OpId, Constant>,
+        dims: &Map<OpId, Dim>,
     ) -> Result<(), BackendError> {
         let my_pool = dev.memory_pool;
         let mut bound = Vec::with_capacity(resolved.len());
@@ -2201,6 +2206,8 @@ impl CudaPartition {
         // fast-vs-update decision.
         let mut vars_vec: Vec<(OpId, Constant)> = vars.iter().map(|(s, c)| (*s, *c)).collect();
         vars_vec.sort_unstable_by_key(|(s, _)| *s);
+        let mut dims_vec: Vec<(OpId, Dim)> = dims.iter().map(|(s, d)| (*s, *d)).collect();
+        dims_vec.sort_unstable_by_key(|(s, _)| *s);
         let cached = self.graph.lock().expect("cuda partition graph slot poisoned").as_ref().map(|g| g.id);
         let (reply, reply_rx) = channel();
         let dead = |_| BackendError { status: ErrorStatus::KernelLaunch, context: "cuda worker thread died".into() };
@@ -2213,6 +2220,7 @@ impl CudaPartition {
                 cmds: self.cmds.clone(),
                 bound,
                 vars: vars_vec,
+                dims: dims_vec,
                 queues: self.queues.clone(),
                 waits: self.waits.clone(),
                 graph: cached,
@@ -2831,7 +2839,7 @@ mod tests {
         let launch = |id: u32, args: Vec<usize>, defs: Vec<usize>| Cmd::Launch {
             program: ProgramId { dev: Dev::Cuda(0), program_id: DeviceProgramId(id) },
             args: args.into_iter().map(OpId::from).collect(),
-            outputs: defs.into_iter().map(|d| (OpId::from(d), DType::F32, vec![PlanDim::Const(4)])).collect(),
+            outputs: defs.into_iter().map(|d| (OpId::from(d), DType::F32, vec![OpId::from(0)])).collect(),
         };
         let cmds = vec![
             launch(0, vec![10], vec![1]),

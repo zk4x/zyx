@@ -72,11 +72,9 @@ mod progress;
 pub mod py_bindings;
 mod rng;
 mod runtime;
-mod runtime2;
 mod scalar;
 mod shape;
 mod slab;
-mod symbolic;
 mod tape;
 mod tensor;
 mod types;
@@ -249,13 +247,13 @@ pub(crate) fn debug_mask() -> DebugMask {
     }
 }
 
-/// Whether on-disk caching is disabled (`ZYX_NO_CACHE`).
+/// Whether on-disk cache reads are skipped and refreshed (`ZYX_REFRESH_CACHE`).
 ///
 /// Covers every disk cache: the compiled-object cache of the C backend and the
-/// autotune cache in [`Runtime::get_or_autotune`]. Presence of the variable
-/// disables it, like `ZYX_DRY_RUN`; nothing is read and nothing is written.
-pub(crate) fn cache_disabled() -> bool {
-    std::env::var_os("ZYX_NO_CACHE").is_some()
+/// autotune cache in [`Runtime::get_or_autotune`]. Existing entries are not
+/// read; fresh results are written back.
+pub(crate) fn cache_refresh() -> bool {
+    std::env::var_os("ZYX_REFRESH_CACHE").is_some()
 }
 
 /// Sets the global debug mask (used by [`tensor::Tensor::with_debug`]).

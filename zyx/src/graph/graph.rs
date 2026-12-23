@@ -1,13 +1,14 @@
+// Copyright (C) 2025 zk4x
+// SPDX-License-Identifier: LGPL-3.0-only WITH Classpath-exception-2.0
+//! Graph arena types shared by the runtime and the e-graph compiler.
+
 use std::sync::Arc;
 
 use crate::{
-    DType, Map,
-    backend::{DeviceProgramId, Placement, Plan, ProgramId},
-    kernel::{Kernel, Op, OpId},
-    rng::Rng,
-    runtime::KernelId,
-    slab::{Slab, SlabId},
-    tensor::TensorId,
+    Map,
+    backend::Placement,
+    kernel::{Op, OpId},
+    slab::SlabId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -19,7 +20,7 @@ impl From<usize> for GraphId {
     }
 }
 impl From<GraphId> for usize {
-    fn from(v: GraphId) -> Self {
+    fn from(v: GraphId) -> usize {
         v.0 as usize
     }
 }
@@ -43,18 +44,21 @@ pub(crate) struct OpNode {
     pub(crate) next_in_class: OpId,
 }
 
+#[derive(Clone)]
 pub(crate) enum Leaf {
     Symbolic(OpId),
     Data(Arc<Placement>),
 }
 
-enum GraphKind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GraphKind {
     Eager,
     Tape,
+    Dead,
 }
 
 pub struct Graph {
-    kind: GraphKind,
+    pub(crate) kind: GraphKind,
     /// Number of live user `Tensor` handles pointing at this graph.
     pub(crate) rc: u32,
     pub(crate) ops: Vec<OpId>,
@@ -63,39 +67,8 @@ pub struct Graph {
     pub(crate) outputs: Vec<OpId>,
 }
 
-pub struct Runtime {
-    tensors: Slab<TensorId, TensorKind>,
-    pub ops_hash: Map<Op, OpId>,
-    pub ops: Slab<OpId, OpNode>,
-    pub graphs: Slab<GraphId, Graph>,
-    pub kernels: Slab<KernelId, Kernel>,
-    kernel_map: Map<Kernel, KernelId>,
-    programs: Map<KernelId, DeviceProgramId>,
-    timings: Map<ProgramId, u64>,
-    pub plan_cache: Map<u64, Plan>,
-    pub rng: Rng,
-    pub implicit_casts: bool,
-    pub training: bool,
-    #[cfg(feature = "viz")]
-    pub viz: Viz,
-}
-
-pub struct Tensor(TensorId);
-
-enum TensorKind {
-    Symbolic {
-        rc: u32,
-        op: OpId,
-    },
-    Op {
-        rc: u32,
-        graph: GraphId,
-        op: OpId,
-    },
-    Leaf {
-        rc: u32,
-        data: Arc<Placement>,
-        dtype: DType,
-        shape: OpId,
-    },
+impl Graph {
+    pub fn new(kind: GraphKind) -> Self {
+        Self { kind, rc: 0, ops: Vec::new(), inputs: Map::default(), max_input_id: 0, outputs: Vec::new() }
+    }
 }
