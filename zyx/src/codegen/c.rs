@@ -73,7 +73,9 @@ impl Kernel {
                         loop_id = loop_id.checked_add(1).expect("C: too many loops (>255)");
                     }
                     Op::Storage { dtype, scope: MemScope::Global, .. } => {
-                        if matches!(dtype, DType::F16 | DType::BF16) {
+                        if dtype == DType::F16 {
+                            _ = writeln!(global_cast, "  zyx_f16* p{op_id} = (zyx_f16*)args[{n_params}];");
+                        } else if dtype == DType::BF16 {
                             _ = writeln!(global_cast, "  unsigned short* p{op_id} = (unsigned short*)args[{n_params}];");
                         } else {
                             let ct = dtype.c_type();
@@ -83,7 +85,9 @@ impl Kernel {
                     }
                     Op::Param { kind: ParamKind::Variable, dtype, .. } => {
                         var_params.insert(op_id, dtype);
-                        if matches!(dtype, DType::F16 | DType::BF16) {
+                        if dtype == DType::F16 {
+                            _ = writeln!(global_cast, "  zyx_f16 p{op_id} = *(zyx_f16*)args[{n_params}];");
+                        } else if dtype == DType::BF16 {
                             _ = writeln!(global_cast, "  unsigned short p{op_id} = *(unsigned short*)args[{n_params}];");
                         } else {
                             let ct = dtype.c_type();
@@ -92,7 +96,9 @@ impl Kernel {
                         n_params += 1;
                     }
                     Op::Param { kind: ParamKind::Global | ParamKind::GlobalMut, dtype, .. } => {
-                        if matches!(dtype, DType::F16 | DType::BF16) {
+                        if dtype == DType::F16 {
+                            _ = writeln!(global_cast, "  zyx_f16* p{op_id} = (zyx_f16*)args[{n_params}];");
+                        } else if dtype == DType::BF16 {
                             _ = writeln!(global_cast, "  unsigned short* p{op_id} = (unsigned short*)args[{n_params}];");
                         } else {
                             let ct = dtype.c_type();
@@ -200,7 +206,7 @@ impl Kernel {
                         });
                     };
                     if index_loop_depth == 0 && has_openmp {
-                        _ = writeln!(source, "{indent}#pragma omp parallel for");
+                        _ = writeln!(source, "{indent}#pragma omp parallel for zyx_omp_private");
                     }
                     let len = get_var(len, &constants, &indices, &reg_map, &mut registers, loop_id, &var_params)?;
                     _ = writeln!(
@@ -251,7 +257,7 @@ impl Kernel {
                         let reg = new_reg(op_id, &mut reg_map, &mut registers, dtype.clone(), rc, loop_id);
                         if matches!(self.ops[x].op, Op::Param { kind: ParamKind::Variable, .. }) {
                             match dtypes[&x].0 {
-                                DType::F16 => _ = writeln!(source, "{indent}r{reg} = f16tof32(p{x});"),
+                                DType::F16 => _ = writeln!(source, "{indent}r{reg} = zyx_f16_to_f32(p{x});"),
                                 DType::BF16 => _ = writeln!(source, "{indent}r{reg} = bf16tof32(p{x});"),
                                 _ => _ = writeln!(source, "{indent}r{reg} = p{x};"),
                             }
@@ -274,7 +280,7 @@ impl Kernel {
                             match access_shape.as_slice() {
                                 [] => match dtypes[&x].0 {
                                     DType::F16 => {
-                                        _ = writeln!(source, "{indent}r{reg} = f16tof32(p{x}[{idx}]);");
+                                        _ = writeln!(source, "{indent}r{reg} = zyx_f16_to_f32(p{x}[{idx}]);");
                                     }
                                     DType::BF16 => {
                                         _ = writeln!(source, "{indent}r{reg} = bf16tof32(p{x}[{idx}]);");
@@ -288,7 +294,7 @@ impl Kernel {
                                         for i in 0..width(len) {
                                             _ = writeln!(
                                                 source,
-                                                "{indent}{} = f16tof32(p{x}[{idx} + {i}]);",
+                                                "{indent}{} = zyx_f16_to_f32(p{x}[{idx} + {i}]);",
                                                 lane_access(&format!("r{reg}"), i as usize)
                                             );
                                         }
@@ -361,7 +367,7 @@ impl Kernel {
                     match access_shape.as_slice() {
                         [] => match dtypes[&dst_buf].0 {
                             DType::F16 => {
-                                _ = writeln!(source, "{indent}p{dst_buf}[{idx}] = f32tof16({x});");
+                                _ = writeln!(source, "{indent}p{dst_buf}[{idx}] = zyx_f32_to_f16({x});");
                             }
                             DType::BF16 => {
                                 _ = writeln!(source, "{indent}p{dst_buf}[{idx}] = f32tobf16({x});");
@@ -380,7 +386,7 @@ impl Kernel {
                                     } else {
                                         x.clone()
                                     };
-                                    _ = writeln!(source, "{indent}p{dst_buf}[{idx} + {i}] = f32tof16({xl});");
+                                    _ = writeln!(source, "{indent}p{dst_buf}[{idx} + {i}] = zyx_f32_to_f16({xl});");
                                 }
                             }
                             DType::BF16 => {
@@ -721,6 +727,14 @@ impl Kernel {
             _ = writeln!(source, "{indent}}}");
         }
 
+        if has_openmp && source.contains("zyx_omp_private") {
+            let private = if registers.is_empty() {
+                String::new()
+            } else {
+                format!(" private({})", (0..registers.len()).map(|i| format!("r{i}")).collect::<Vec<_>>().join(", "))
+            };
+            source = source.replace(" zyx_omp_private", &private);
+        }
         let mut reg_str = String::new();
         if !registers.is_empty() {
             let (dt, _, _) = &registers[0];
@@ -814,6 +828,15 @@ static inline unsigned short f32tof16(float v) {
   if (rem > 0x1000u || (rem == 0x1000u && (m & 1u))) { m++; }
   return (unsigned short)(sign | ((unsigned int)new_exp << 10) + m);
 }
+#if defined(__F16C__)
+typedef _Float16 zyx_f16;
+static inline float zyx_f16_to_f32(zyx_f16 h) { return (float)h; }
+static inline zyx_f16 zyx_f32_to_f16(float v) { return (zyx_f16)v; }
+#else
+typedef unsigned short zyx_f16;
+static inline float zyx_f16_to_f32(zyx_f16 h) { return f16tof32(h); }
+static inline zyx_f16 zyx_f32_to_f16(float v) { return f32tof16(v); }
+#endif
 static inline float bf16tof32(unsigned short h) {
   unsigned int b = (unsigned int)h << 16; float r; memcpy(&r, &b, sizeof(r)); return r;
 }
@@ -918,7 +941,6 @@ static inline unsigned char f32_to_f8e5m2(float v) {
             .to_string()
         };
 
-        let omp_include = if has_openmp { "#include <omp.h>\n" } else { "" };
         let mut vec_types = String::new();
         for (dt, _, _) in &registers {
             if let [len] = dt.1.as_slice() {
@@ -947,7 +969,6 @@ static inline unsigned char f32_to_f8e5m2(float v) {
         };
         let source = format!(
             "#include <math.h>\n#include <stdint.h>\n#include <string.h>\n\
-             {omp_include}\
              {vec_types}\
              {f16_helpers}\
              {f8_helpers}\

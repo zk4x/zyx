@@ -77,6 +77,8 @@ impl Kernel {
     /// - If `axis` is an unroll range (pad the underlying local/group range
     ///   instead).
     pub(crate) fn pad_to(&mut self, axis: OpId, multiple: Dim) {
+        #[cfg(feature = "time")]
+        let _timer = crate::Timer::new("pad_to");
         debug_assert!(multiple > 0, "pad_to: multiple {multiple} <= 0");
         // A vector access cannot be guarded element-wise: the guard is a
         // Select on the whole index, and a vector load's index has a shape.

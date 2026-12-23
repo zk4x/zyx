@@ -1478,7 +1478,7 @@ impl Runtime {
             }
 
             let mut tensors = Vec::with_capacity(out_cids.len());
-            for (cid, dtype) in out_cids.into_iter().zip(output_dtypes.iter().copied()) {
+            for cid in out_cids {
                 self.graphs[graph_id].rc += 1;
                 let id = self.tensors.push(TensorKind::Op { rc: 1, graph: graph_id, op: cid });
                 tensors.push(id);

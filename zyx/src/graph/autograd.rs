@@ -307,7 +307,9 @@ impl Runtime {
                     let pad = out_dims.len() - in_dims.len();
                     let mut sum_axes: Vec<UAxis> = (0..pad).map(|i| i as UAxis).collect();
                     for (i, &xd) in in_dims.iter().enumerate() {
-                        if self.graph_const_dim(graph_id, xd) == Some(1) {
+                        if ({
+                            self.resolve_op_const(xd).and_then(|c| c.as_dim())
+                        }) == Some(1) {
                             sum_axes.push((pad + i) as UAxis);
                         }
                     }
@@ -631,13 +633,5 @@ fn accum_grad(rt: &mut Runtime, graph_id: GraphId, grads: &mut Map<OpId, OpId>, 
             let sum = rt.push_binary_node(graph_id, eg, grad, BOp::Add);
             e.insert(sum);
         }
-    }
-}
-
-impl Runtime {
-    /// Numeric value of a dim class, only if it is a constant. Symbolic dims
-    /// return `None` — callers must not guess.
-    fn graph_const_dim(&self, graph_id: GraphId, dim: OpId) -> Option<Dim> {
-        self.resolve_op_const(dim).and_then(|c| c.as_dim())
     }
 }

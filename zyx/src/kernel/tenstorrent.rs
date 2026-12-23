@@ -19,6 +19,8 @@ impl Kernel {
     /// vectorization passes: the 32-wide `Unroll` lanes plus composed
     /// indices are the tile IR the backend matchers read.
     pub fn tt_tile(&mut self) {
+        #[cfg(feature = "time")]
+        let _timer = crate::Timer::new("tt_tile");
         if !self.device_info().tenstorrent {
             return;
         }

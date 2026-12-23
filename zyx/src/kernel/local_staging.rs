@@ -708,6 +708,8 @@ impl Optimization for MmaStaging {
     }
 
     fn apply(&self, kernel: &mut Kernel, config: u64) {
+        #[cfg(feature = "time")]
+        let _timer = crate::Timer::new("mma_staging apply");
         let Some(st) = self.stages.get(config as usize) else {
             return;
         };
@@ -774,6 +776,8 @@ impl Kernel {
     /// positions from the device variant's `crate::backend::FragMap` rather
     /// than from the (epilogue-simplified) index arithmetic.
     pub fn opt_mma_staging(&self) -> Box<dyn Optimization> {
+        #[cfg(feature = "time")]
+        let _timer = crate::Timer::new("opt_mma_staging");
         let info = self.device_info();
         let mut stages = Vec::new();
         if info.mma_variants.is_empty() {

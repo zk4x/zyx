@@ -1676,280 +1676,291 @@ impl Kernel {
         }
 
         /// Returns (slices derived from a loop root, constant expression not derived from root).
-        fn collect_slices_inner(k: &mut Kernel, op_id: OpId) -> (Vec<Slice>, Option<OpId>) {
-            match *k.at(op_id) {
-                Op::Binary { x, y, bop: BOp::Add } => {
-                    let (mut ls, lc) = collect_slices_inner(k, x);
-                    let (rs, rc) = collect_slices_inner(k, y);
-                    // Try to merge slices; if roots differ, non-root side becomes constant
-                    let slices = if !ls.is_empty() && !rs.is_empty() && ls[0].root != rs[0].root {
-                        // One side's root is not the loop — treat the whole other
-                        // operand as an opaque constant term (it may carry its own
-                        // scale, e.g. `4*loop`), never just its bare loop root.
-                        // The kept side's own constant (if any) joins the term:
-                        // dropping it would silently lose a summand.
-                        if matches!(k.at(ls[0].root), Op::Loop { .. }) {
-                            let constant = match lc {
-                                Some(a) => Some(k.insert_before(op_id, Op::Binary { x: a, y, bop: BOp::Add })),
-                                None => Some(y),
-                            };
-                            return (ls, constant);
-                        } else {
-                            let constant = match rc {
-                                Some(b) => Some(k.insert_before(op_id, Op::Binary { x, y: b, bop: BOp::Add })),
-                                None => Some(x),
-                            };
-                            return (rs, constant);
-                        }
-                    } else {
-                        if ls.is_empty() {
-                            ls = rs;
-                        } else if !rs.is_empty() {
-                            ls.extend(rs);
-                        }
-                        ls
-                    };
-                    // Merge constant terms
-                    let constant = match (lc, rc) {
-                        (Some(a), Some(b)) => Some(k.insert_before(op_id, Op::Binary { x: a, y: b, bop: BOp::Add })),
-                        (Some(a), None) => Some(a),
-                        (None, Some(b)) => Some(b),
-                        (None, None) => None,
-                    };
-                    (slices, constant)
-                }
-                Op::Binary { x, y, bop: BOp::BitShiftLeft } if is_const(k, y) => {
-                    let c = match const_u64(k, y) {
-                        Some(c) => c,
-                        None => return (vec![], None),
-                    };
-                    let (mut slices, constant) = collect_slices_inner(k, x);
-                    let factor = if (0..64).contains(&c) {
-                        Dim::from(1i64) << c
-                    } else {
-                        return (vec![], Some(op_id));
-                    };
-                    for s in &mut slices {
-                        s.shift = s.shift.saturating_mul(factor);
-                    }
-                    // (S + C) << k distributes exactly: the carried constant
-                    // shifts with the slices.
-                    let constant = match constant {
-                        Some(cc) if !is_zero_const(k, cc) => {
-                            Some(k.insert_before(op_id, Op::Binary { x: cc, y, bop: BOp::BitShiftLeft }))
-                        }
-                        c => c,
-                    };
-                    (slices, constant)
-                }
-                Op::Binary { x, y, bop: BOp::Mul } if is_const(k, x) || is_const(k, y) => {
-                    let (term, cy) = if is_const(k, y) { (x, y) } else { (y, x) };
-                    let c = match const_u64(k, cy) {
-                        Some(c) => c,
-                        None => return (vec![], Some(op_id)),
-                    };
-                    if c == 0 {
-                        return (vec![], Some(op_id));
-                    }
-                    let (mut slices, constant) = collect_slices_inner(k, term);
-                    if slices.is_empty() {
-                        return (vec![], Some(op_id));
-                    }
-                    for s in &mut slices {
-                        s.shift = s.shift.saturating_mul(c);
-                    }
-                    // `(S + C) * c` distributes exactly: the carried constant
-                    // scales with the multiply (keeping it unscaled would
-                    // silently drop the factor). Any positive `c` is a digit
-                    // weight, not just a power of two.
-                    let constant = match constant {
-                        Some(cc) if !is_zero_const(k, cc) => {
-                            Some(k.insert_before(op_id, Op::Binary { x: cc, y: cy, bop: BOp::Mul }))
-                        }
-                        c => c,
-                    };
-                    (slices, constant)
-                }
-                Op::Binary { x, y, bop: BOp::Div } if is_const(k, y) => {
-                    let c = match const_u64(k, y) {
-                        Some(c) => c,
-                        None => return (vec![], Some(op_id)),
-                    };
-                    if c == 0 {
-                        return (vec![], Some(op_id));
-                    }
-                    let (slices, constant) = collect_slices_inner(k, x);
-                    // A digit only exists when the whole operand is the digit
-                    // source. With a carried additive constant (or nothing to
-                    // slice at all) the operand becomes the root itself: the
-                    // identity is `d*(A + x/d) + (B + x%d) = d*A + B + x` for
-                    // any `A`, `B`, which is what makes a stride that neither
-                    // divides the root nor is a power of two — `k / 5120` —
-                    // a digit at all.
-                    let carries_const = matches!(constant, Some(cc) if !is_zero_const(k, cc));
-                    if carries_const || slices.is_empty() {
-                        return (vec![root_slice(x, c, Dim::MAX)], None);
-                    }
-                    let mut slices = slices;
-                    let mut ok = true;
-                    for s in &mut slices {
-                        let shift = s.shift;
-                        if shift > 0 && shift % c == 0 {
-                            s.shift = shift / c;
-                        } else if shift > 0 && c % shift == 0 {
-                            let q = c / shift;
-                            if s.width == Dim::MAX {
-                                s.lo = s.lo.saturating_mul(q);
-                            } else if s.width % q == 0 {
-                                s.lo = s.lo.saturating_mul(q);
-                                s.width /= q;
-                            } else {
-                                ok = false;
-                                break;
-                            }
-                        } else {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if !ok {
-                        return (vec![root_slice(x, c, Dim::MAX)], None);
-                    }
-                    (slices, constant)
-                }
-                Op::Binary { x, y, bop: BOp::BitShiftRight } if is_const(k, y) => {
-                    let c = match const_u64(k, y) {
-                        Some(c) => c,
-                        None => return (vec![], None),
-                    };
-                    let factor = if (0..64).contains(&c) {
-                        Dim::from(1i64) << c
-                    } else {
-                        return (vec![], Some(op_id));
-                    };
-                    let (mut slices, constant) = collect_slices_inner(k, x);
-                    if slices.is_empty() {
-                        // An opaque operand keeps its shift: `C >> k` is a
-                        // constant term of its own, not `C`.
-                        let constant =
-                            constant.map(|cc| k.insert_before(op_id, Op::Binary { x: cc, y, bop: BOp::BitShiftRight }));
-                        return (vec![], constant);
-                    }
-                    let mut ok = true;
-                    for s in &mut slices {
-                        let shift = s.shift;
-                        if shift > 0 && shift % factor == 0 {
-                            s.shift = shift / factor;
-                        } else if shift > 0 && factor % shift == 0 {
-                            let q = factor / shift;
-                            if s.width == Dim::MAX {
-                                s.lo = s.lo.saturating_mul(q);
-                            } else if s.width % q == 0 {
-                                s.lo = s.lo.saturating_mul(q);
-                                s.width /= q;
-                            } else {
-                                ok = false;
-                                break;
-                            }
-                        } else {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if !ok {
-                        return (vec![root_slice(x, factor, Dim::MAX)], None);
-                    }
-                    (slices, constant)
-                }
-                Op::Binary { x, y, bop: BOp::Mod } if is_const(k, y) => {
-                    let c = match const_u64(k, y) {
-                        Some(c) => c,
-                        None => return (vec![], Some(op_id)),
-                    };
-                    if c == 0 {
-                        return (vec![], Some(op_id));
-                    }
-                    let (slices, constant) = collect_slices_inner(k, x);
-                    let carries_const = matches!(constant, Some(cc) if !is_zero_const(k, cc));
-                    if carries_const || slices.is_empty() {
-                        return (vec![root_slice(x, 1, c)], None);
-                    }
-                    let mut slices = slices;
-                    let mut ok = true;
-                    for s in &mut slices {
-                        if s.shift != 1 {
-                            ok = false;
-                            break;
-                        }
-                        if s.width == Dim::MAX {
-                            s.width = c;
-                        } else if c >= s.width {
-                        } else if s.width % c == 0 {
-                            s.width = c;
-                        } else {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if !ok {
-                        return (vec![root_slice(x, 1, c)], None);
-                    }
-                    // Mod does not distribute over addition: a carried
-                    // nonzero constant would leak into the residue, so the
-                    // operand becomes the root for its residue digit.
-                    (slices, constant)
-                }
-                Op::Binary { x, y, bop: BOp::BitAnd } if is_const(k, x) || is_const(k, y) => {
-                    let (term, cy) = if is_const(k, y) { (x, y) } else { (y, x) };
-                    let Some(mask) = const_u64(k, cy) else {
-                        return (vec![], Some(op_id));
-                    };
-                    if mask <= 0 {
-                        return (vec![], Some(op_id));
-                    }
-                    let Some(c) = mask.checked_add(1) else {
-                        return (vec![], Some(op_id));
-                    };
-                    // A low-bit mask `x & (2^k - 1)` is the residue modulo `2^k`.
-                    if mask & c != 0 {
-                        return (vec![], Some(op_id));
-                    }
-                    let (slices, constant) = collect_slices_inner(k, term);
-                    let carries_const = matches!(constant, Some(cc) if !is_zero_const(k, cc));
-                    if carries_const || slices.is_empty() {
-                        return (vec![root_slice(term, 1, c)], None);
-                    }
-                    let mut slices = slices;
-                    let mut ok = true;
-                    for s in &mut slices {
-                        if s.shift != 1 {
-                            ok = false;
-                            break;
-                        }
-                        if s.width == Dim::MAX {
-                            s.width = c;
-                        } else if c >= s.width {
-                        } else if s.width % c == 0 {
-                            s.width = c;
-                        } else {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if !ok {
-                        return (vec![root_slice(term, 1, c)], None);
-                    }
-                    (slices, constant)
-                }
-                _ => {
-                    if matches!(k.at(op_id), Op::Loop { .. }) {
-                        (vec![root_slice(op_id, 1, Dim::MAX)], None)
-                    } else {
-                        // Not a loop root — treat entire expression as constant
-                        (vec![], Some(op_id))
-                    }
-                }
+        fn collect_slices_inner(
+            k: &mut Kernel,
+            op_id: OpId,
+            memo: &mut Map<OpId, (Vec<Slice>, Option<OpId>)>,
+        ) -> (Vec<Slice>, Option<OpId>) {
+            if let Some(cached) = memo.get(&op_id) {
+                return cached.clone();
             }
+            let result = (|| {
+                match *k.at(op_id) {
+                    Op::Binary { x, y, bop: BOp::Add } => {
+                        let (mut ls, lc) = collect_slices_inner(k, x, memo);
+                        let (rs, rc) = collect_slices_inner(k, y, memo);
+                        // Try to merge slices; if roots differ, non-root side becomes constant
+                        let slices = if !ls.is_empty() && !rs.is_empty() && ls[0].root != rs[0].root {
+                            // One side's root is not the loop — treat the whole other
+                            // operand as an opaque constant term (it may carry its own
+                            // scale, e.g. `4*loop`), never just its bare loop root.
+                            // The kept side's own constant (if any) joins the term:
+                            // dropping it would silently lose a summand.
+                            if matches!(k.at(ls[0].root), Op::Loop { .. }) {
+                                let constant = match lc {
+                                    Some(a) => Some(k.insert_before(op_id, Op::Binary { x: a, y, bop: BOp::Add })),
+                                    None => Some(y),
+                                };
+                                return (ls, constant);
+                            } else {
+                                let constant = match rc {
+                                    Some(b) => Some(k.insert_before(op_id, Op::Binary { x, y: b, bop: BOp::Add })),
+                                    None => Some(x),
+                                };
+                                return (rs, constant);
+                            }
+                        } else {
+                            if ls.is_empty() {
+                                ls = rs;
+                            } else if !rs.is_empty() {
+                                ls.extend(rs);
+                            }
+                            ls
+                        };
+                        // Merge constant terms
+                        let constant = match (lc, rc) {
+                            (Some(a), Some(b)) => Some(k.insert_before(op_id, Op::Binary { x: a, y: b, bop: BOp::Add })),
+                            (Some(a), None) => Some(a),
+                            (None, Some(b)) => Some(b),
+                            (None, None) => None,
+                        };
+                        (slices, constant)
+                    }
+                    Op::Binary { x, y, bop: BOp::BitShiftLeft } if is_const(k, y) => {
+                        let c = match const_u64(k, y) {
+                            Some(c) => c,
+                            None => return (vec![], None),
+                        };
+                        let (mut slices, constant) = collect_slices_inner(k, x, memo);
+                        let factor = if (0..64).contains(&c) {
+                            Dim::from(1i64) << c
+                        } else {
+                            return (vec![], Some(op_id));
+                        };
+                        for s in &mut slices {
+                            s.shift = s.shift.saturating_mul(factor);
+                        }
+                        // (S + C) << k distributes exactly: the carried constant
+                        // shifts with the slices.
+                        let constant = match constant {
+                            Some(cc) if !is_zero_const(k, cc) => {
+                                Some(k.insert_before(op_id, Op::Binary { x: cc, y, bop: BOp::BitShiftLeft }))
+                            }
+                            c => c,
+                        };
+                        (slices, constant)
+                    }
+                    Op::Binary { x, y, bop: BOp::Mul } if is_const(k, x) || is_const(k, y) => {
+                        let (term, cy) = if is_const(k, y) { (x, y) } else { (y, x) };
+                        let c = match const_u64(k, cy) {
+                            Some(c) => c,
+                            None => return (vec![], Some(op_id)),
+                        };
+                        if c == 0 {
+                            return (vec![], Some(op_id));
+                        }
+                        let (mut slices, constant) = collect_slices_inner(k, term, memo);
+                        if slices.is_empty() {
+                            return (vec![], Some(op_id));
+                        }
+                        for s in &mut slices {
+                            s.shift = s.shift.saturating_mul(c);
+                        }
+                        // `(S + C) * c` distributes exactly: the carried constant
+                        // scales with the multiply (keeping it unscaled would
+                        // silently drop the factor). Any positive `c` is a digit
+                        // weight, not just a power of two.
+                        let constant = match constant {
+                            Some(cc) if !is_zero_const(k, cc) => {
+                                Some(k.insert_before(op_id, Op::Binary { x: cc, y: cy, bop: BOp::Mul }))
+                            }
+                            c => c,
+                        };
+                        (slices, constant)
+                    }
+                    Op::Binary { x, y, bop: BOp::Div } if is_const(k, y) => {
+                        let c = match const_u64(k, y) {
+                            Some(c) => c,
+                            None => return (vec![], Some(op_id)),
+                        };
+                        if c == 0 {
+                            return (vec![], Some(op_id));
+                        }
+                        let (slices, constant) = collect_slices_inner(k, x, memo);
+                        // A digit only exists when the whole operand is the digit
+                        // source. With a carried additive constant (or nothing to
+                        // slice at all) the operand becomes the root itself: the
+                        // identity is `d*(A + x/d) + (B + x%d) = d*A + B + x` for
+                        // any `A`, `B`, which is what makes a stride that neither
+                        // divides the root nor is a power of two — `k / 5120` —
+                        // a digit at all.
+                        let carries_const = matches!(constant, Some(cc) if !is_zero_const(k, cc));
+                        if carries_const || slices.is_empty() {
+                            return (vec![root_slice(x, c, Dim::MAX)], None);
+                        }
+                        let mut slices = slices;
+                        let mut ok = true;
+                        for s in &mut slices {
+                            let shift = s.shift;
+                            if shift > 0 && shift % c == 0 {
+                                s.shift = shift / c;
+                            } else if shift > 0 && c % shift == 0 {
+                                let q = c / shift;
+                                if s.width == Dim::MAX {
+                                    s.lo = s.lo.saturating_mul(q);
+                                } else if s.width % q == 0 {
+                                    s.lo = s.lo.saturating_mul(q);
+                                    s.width /= q;
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            return (vec![root_slice(x, c, Dim::MAX)], None);
+                        }
+                        (slices, constant)
+                    }
+                    Op::Binary { x, y, bop: BOp::BitShiftRight } if is_const(k, y) => {
+                        let c = match const_u64(k, y) {
+                            Some(c) => c,
+                            None => return (vec![], None),
+                        };
+                        let factor = if (0..64).contains(&c) {
+                            Dim::from(1i64) << c
+                        } else {
+                            return (vec![], Some(op_id));
+                        };
+                        let (mut slices, constant) = collect_slices_inner(k, x, memo);
+                        if slices.is_empty() {
+                            // An opaque operand keeps its shift: `C >> k` is a
+                            // constant term of its own, not `C`.
+                            let constant =
+                                constant.map(|cc| k.insert_before(op_id, Op::Binary { x: cc, y, bop: BOp::BitShiftRight }));
+                            return (vec![], constant);
+                        }
+                        let mut ok = true;
+                        for s in &mut slices {
+                            let shift = s.shift;
+                            if shift > 0 && shift % factor == 0 {
+                                s.shift = shift / factor;
+                            } else if shift > 0 && factor % shift == 0 {
+                                let q = factor / shift;
+                                if s.width == Dim::MAX {
+                                    s.lo = s.lo.saturating_mul(q);
+                                } else if s.width % q == 0 {
+                                    s.lo = s.lo.saturating_mul(q);
+                                    s.width /= q;
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            return (vec![root_slice(x, factor, Dim::MAX)], None);
+                        }
+                        (slices, constant)
+                    }
+                    Op::Binary { x, y, bop: BOp::Mod } if is_const(k, y) => {
+                        let c = match const_u64(k, y) {
+                            Some(c) => c,
+                            None => return (vec![], Some(op_id)),
+                        };
+                        if c == 0 {
+                            return (vec![], Some(op_id));
+                        }
+                        let (slices, constant) = collect_slices_inner(k, x, memo);
+                        let carries_const = matches!(constant, Some(cc) if !is_zero_const(k, cc));
+                        if carries_const || slices.is_empty() {
+                            return (vec![root_slice(x, 1, c)], None);
+                        }
+                        let mut slices = slices;
+                        let mut ok = true;
+                        for s in &mut slices {
+                            if s.shift != 1 {
+                                ok = false;
+                                break;
+                            }
+                            if s.width == Dim::MAX {
+                                s.width = c;
+                            } else if c >= s.width {
+                            } else if s.width % c == 0 {
+                                s.width = c;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            return (vec![root_slice(x, 1, c)], None);
+                        }
+                        // Mod does not distribute over addition: a carried
+                        // nonzero constant would leak into the residue, so the
+                        // operand becomes the root for its residue digit.
+                        (slices, constant)
+                    }
+                    Op::Binary { x, y, bop: BOp::BitAnd } if is_const(k, x) || is_const(k, y) => {
+                        let (term, cy) = if is_const(k, y) { (x, y) } else { (y, x) };
+                        let Some(mask) = const_u64(k, cy) else {
+                            return (vec![], Some(op_id));
+                        };
+                        if mask <= 0 {
+                            return (vec![], Some(op_id));
+                        }
+                        let Some(c) = mask.checked_add(1) else {
+                            return (vec![], Some(op_id));
+                        };
+                        // A low-bit mask `x & (2^k - 1)` is the residue modulo `2^k`.
+                        if mask & c != 0 {
+                            return (vec![], Some(op_id));
+                        }
+                        let (slices, constant) = collect_slices_inner(k, term, memo);
+                        let carries_const = matches!(constant, Some(cc) if !is_zero_const(k, cc));
+                        if carries_const || slices.is_empty() {
+                            return (vec![root_slice(term, 1, c)], None);
+                        }
+                        let mut slices = slices;
+                        let mut ok = true;
+                        for s in &mut slices {
+                            if s.shift != 1 {
+                                ok = false;
+                                break;
+                            }
+                            if s.width == Dim::MAX {
+                                s.width = c;
+                            } else if c >= s.width {
+                            } else if s.width % c == 0 {
+                                s.width = c;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            return (vec![root_slice(term, 1, c)], None);
+                        }
+                        (slices, constant)
+                    }
+                    _ => {
+                        if matches!(k.at(op_id), Op::Loop { .. }) {
+                            (vec![root_slice(op_id, 1, Dim::MAX)], None)
+                        } else {
+                            // Not a loop root — treat entire expression as constant
+                            (vec![], Some(op_id))
+                        }
+                    }
+                }
+            })();
+            memo.insert(op_id, result.clone());
+            result
         }
 
         fn const_u64(k: &Kernel, op_id: OpId) -> Option<Dim> {
@@ -1972,6 +1983,7 @@ impl Kernel {
             Slice { root, lo, width, shift: 1 }
         }
 
+        let mut slice_memo: Map<OpId, (Vec<Slice>, Option<OpId>)> = Map::default();
         let mut op_id = self.head;
         while !op_id.is_null() {
             let next = self.next_op(op_id);
@@ -1989,7 +2001,8 @@ impl Kernel {
                 continue;
             }
 
-            let ((x_slices, x_const), (y_slices, y_const)) = (collect_slices_inner(self, x), collect_slices_inner(self, y));
+            let ((x_slices, x_const), (y_slices, y_const)) =
+                (collect_slices_inner(self, x, &mut slice_memo), collect_slices_inner(self, y, &mut slice_memo));
 
             let mut slices;
             let constant_term;
@@ -2131,6 +2144,7 @@ impl Kernel {
             } else {
                 record(&mut remaps, op_id, scaled);
             }
+            slice_memo.remove(&op_id);
 
             op_id = next;
         }

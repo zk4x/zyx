@@ -3946,9 +3946,9 @@ impl Tensor {
     ///
     /// ```rust
     /// # use zyx::{Tensor, DType};
-    /// let q = Tensor::randn([1, 4, 8], DType::F32);
-    /// let k = Tensor::randn([1, 4, 8], DType::F32);
-    /// let v = Tensor::randn([1, 4, 8], DType::F32);
+    /// let q = Tensor::randn([1, 4, 8], DType::F32).unwrap();
+    /// let k = Tensor::randn([1, 4, 8], DType::F32).unwrap();
+    /// let v = Tensor::randn([1, 4, 8], DType::F32).unwrap();
     /// let out = q.attention(&k, &v, None, 0.0, DType::F32, DType::F32, DType::F32).unwrap();
     /// assert_eq!(out.shape(), [1, 4, 8]);
     /// ```

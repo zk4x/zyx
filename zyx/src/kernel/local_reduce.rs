@@ -37,6 +37,8 @@ impl Optimization for TiledReduce {
     }
 
     fn apply(&self, kernel: &mut Kernel, config: u64) {
+        #[cfg(feature = "time")]
+        let _timer = crate::Timer::new("opt_tiled_reduce apply");
         // See `PadIndex::apply`: an id that is not in this instance's list
         // means the config is unavailable on the state being replayed.
         let config = config as usize;

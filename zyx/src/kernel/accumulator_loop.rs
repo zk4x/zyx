@@ -28,6 +28,8 @@ impl Kernel {
     /// Remove the redundant inner select from an accumulator loop when every
     /// post-loop read of the accumulator is masked by the same predicate.
     pub(crate) fn simplify_accumulator_masks(&mut self) {
+        #[cfg(feature = "time")]
+        let _timer = crate::Timer::new("simplify_accumulator_masks");
         let is_zero = |k: &Kernel, o: OpId| matches!(k.resolve_const(o).and_then(Constant::as_dim), Some(0));
         let before = |k: &Kernel, a: OpId, b: OpId| -> bool {
             let mut id = k.head;

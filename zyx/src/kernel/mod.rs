@@ -3040,6 +3040,8 @@ impl Kernel {
 
     /// Renumber indices to be in order.
     pub fn renumber_indices(&mut self) {
+        #[cfg(feature = "time")]
+        let _timer = crate::Timer::new("renumber_indices");
         let mut group_indices = BTreeMap::default();
         let mut local_indices = BTreeMap::default();
         for (op_id, op_node) in self.ops.iter() {
@@ -3104,45 +3106,6 @@ impl Kernel {
             panic!("is_preceded_by_reduce did not finish in 250000 steps");
         }
         false
-    }
-
-    pub(crate) fn is_preceded_by_compute(&self, x: OpId) -> bool {
-        let mut params = vec![x];
-        let mut seen: Set<OpId> = Set::default();
-        let (mut has_compute, mut has_param) = (false, false);
-        for _ in 0..250_000 {
-            let Some(param) = params.pop() else { break };
-            if !seen.insert(param) {
-                continue;
-            }
-            match &self.ops[param].op {
-                Op::Binary { .. } | Op::Unary { .. } => {
-                    has_compute = true;
-                    params.extend(self.ops[param].op.parameters());
-                }
-                Op::Param { .. } => has_param = true,
-                Op::Const(_) => {}
-                // Shape/bound edges carry dim math, not data: walking
-                // them mistakes symbolic shape expressions (Binary/Cast
-                // over dims) for compute and force-stores pure movement
-                // chains at every broadcast.
-                Op::Reshape { x, .. }
-                | Op::Expand { x, .. }
-                | Op::Narrow { x, .. }
-                | Op::Pad { x, .. }
-                | Op::Permute { x, .. }
-                | Op::Flip { x, .. } => params.push(*x),
-                Op::Reduce { x, .. } => {
-                    has_compute = true;
-                    params.push(*x);
-                }
-                _ => params.extend(self.ops[param].op.parameters()),
-            }
-        }
-        if !params.is_empty() {
-            panic!("is_preceded_by_compute did not finish in 250000 steps");
-        }
-        has_compute && has_param
     }
 }
 

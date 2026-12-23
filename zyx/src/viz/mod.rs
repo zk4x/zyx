@@ -145,7 +145,7 @@ impl Viz {
             let kid = kernels.len();
             let (label, captured) = match d.staged.get(program) {
                 Some(cap) => (format!("kernel {kid}\n{}", cap.device_label), Some(cap)),
-                None => ("AOT\nkernel".to_string(), None),
+                None => ("kernel".to_string(), None),
             };
             kernels.push(captured.map(|cap| KernelCapture {
                 sched_kernel: cap.sched_kernel.clone(),

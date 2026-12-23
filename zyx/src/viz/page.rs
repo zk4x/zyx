@@ -130,7 +130,7 @@ function draw() {
       rows.push({
         kid: k,
         text: n.label.replace(/\n/g, ' '),
-        dev: graphData.devices[k] || 'AOT',
+        dev: graphData.devices[k] || '?',
         lane: (graphData.lanes && graphData.lanes[k] !== null && graphData.lanes[k] !== undefined) ? graphData.lanes[k] : 0,
         nanos: graphData.nanos ? graphData.nanos[k] : null,
       });

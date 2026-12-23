@@ -78,6 +78,8 @@ impl Kernel {
     /// merging/renumbering, and the epilogue three times so loop folding
     /// converges.
     pub fn kernel_prologue_passes(&mut self) {
+        #[cfg(feature = "time")]
+        let _timer = crate::Timer::new("kernel_prologue_passes");
         self.linearize();
         self.common_subexpression_elimination();
         self.dead_code_elimination();
@@ -142,6 +144,8 @@ impl Kernel {
     /// that is `devectorize` growing the IR past [`crate::kernel::MAX_OPS`],
     /// which is a property of the candidate, not of the device.
     pub(crate) fn device_epilogue(&mut self) -> Result<(), ZyxError> {
+        #[cfg(feature = "time")]
+        let _timer = crate::Timer::new("device_epilogue");
         // A kernel carrying hand-written backend source is rendered exactly as
         // written. The descriptor ops the backend reads (param kinds, grid,
         // block, payload) produce no value and no memory traffic, so the
@@ -175,14 +179,6 @@ impl Kernel {
             }
         } else {
             self.devectorize()?;
-            // The devectorized IR is what gets coded out, and the index
-            // arithmetic it leaves (the addresses the lane collapse produces,
-            // the staged offsets) is exactly what the standard epilogue folds.
-            // The runtime runs it three times before the lowering, so it runs
-            // three times here too — otherwise those passes never see this IR.
-            for _ in 0..3 {
-                self.default_epilogue();
-            }
             // The PTX-specific lowering is last: it turns the index arithmetic
             // into the byte addresses the instructions take, so nothing
             // element-indexed may follow it. Skipped for the CUDA C++ source,
@@ -204,13 +200,13 @@ impl Kernel {
                     op_id = next;
                 }
                 self.lower_shared_addr();
-                // The lowered form is decomposed, not optimized: the standard
-                // pipeline now folds the constants into the address, shares
-                // the window base, hoists what is invariant and drops what
-                // the rewrite abandoned.
-                for _ in 0..3 {
-                    self.default_epilogue();
-                }
+            }
+            // The lowered form is decomposed, not optimized: the standard
+            // pipeline folds the constants into the address, shares the window
+            // base, hoists what is invariant and drops what the rewrite
+            // abandoned.
+            for _ in 0..2 {
+                self.default_epilogue();
             }
             // Last, so this order is the one codegen writes: scheduling above
             // the lowering works on lane bundles (`ldmatrix` covering eight

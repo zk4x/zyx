@@ -105,6 +105,8 @@ impl Kernel {
     // TODO Currently it only works if each param has a single move op chain.
     // Make it also work with move op chains when each param is accessed by multiple move ops.
     pub fn linearize(&mut self) {
+        #[cfg(feature = "time")]
+        let _timer = crate::Timer::new("linearize");
         if !self.ops.values().any(|n| matches!(n.op, Op::Store { dst_idx, .. } if dst_idx.is_null())) {
             return;
         }

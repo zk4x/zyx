@@ -246,12 +246,19 @@
 - Forbidden words: "Actually", "wait", "key insight", "let me", "Hmm", "But wait".
 
 ## Pass budget: 30us max per invocation for the REPEATED passes
-- Applies to `default_epilogue` and the `default_optimizations` list as a
-  whole: those run once per candidate inside the search, so a blowout is a
+- Applies to each individual repeated pass, not to `default_epilogue`'s
+  aggregate row: `default_epilogue` is a wrapper over multiple passes and its
+  whole must stay under 500us per call. The `default_optimizations` list as a
+  whole also runs once per candidate inside the search, so a blowout is a
   performance bug.
 - Does NOT apply to `device_epilogue` (the hardware lowering: `tt_*`). It runs
   once, after the search, so a `Map`/`Set` where it reads better is fine.
 - Fix algorithmic cost. Measure with `time_pass!`/Instant (stderr).
+
+## sudo / privileged commands
+- When a task requires sudo (package installation, root-owned files, system
+  config), ASK the user for the sudo password or for them to run the command
+  immediately, in plain text, before doing anything else for that task.
 
 ## Commands (run cargo from `zyx/`; root has no Cargo.toml)
 ```bash

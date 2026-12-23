@@ -29,6 +29,8 @@ impl Optimization for ReassociateCommutative {
     }
 
     fn apply(&self, kernel: &mut Kernel, _config: u64) {
+        #[cfg(feature = "time")]
+        let _timer = crate::Timer::new("opt_reassociate apply");
         kernel.reassociate_commutative();
     }
 }
@@ -36,6 +38,8 @@ impl Optimization for ReassociateCommutative {
 impl Kernel {
     /// Make the `ReassociateCommutative` optimization.
     pub fn opt_reassociate_commutative(&self) -> Box<dyn Optimization> {
+        #[cfg(feature = "time")]
+        let _timer = crate::Timer::new("opt_reassociate");
         Box::new(ReassociateCommutative)
     }
 
@@ -148,6 +152,11 @@ impl Kernel {
     pub(crate) fn reassociate_commutative(&mut self) {
         #[cfg(feature = "time")]
         let _timer = crate::Timer::new("reassociate_commutative");
+        // Reassociation inserts shared subterms and can nearly double the IR;
+        // leave enough room under the render ceiling that it cannot cross it.
+        if self.ops.len().0 > crate::kernel::MAX_OPS / 2 {
+            return;
+        }
         let mut loop_dep: Map<OpId, usize> = Map::default();
         let mut chained: Set<OpId> = Set::default();
         let mut loop_depth = 0;

@@ -185,7 +185,7 @@ programs, timings, interned shape expressions, RNG, and the plan cache. A global
 `Mutex<Runtime>` guards it.
 
 Device selection for generic work is `Runtime::pick_device(bytes)`: start from
-`Dev::all()`, drop AOT-only devices, keep devices whose pool has at least
+`Dev::all()`, keep devices whose pool has at least
 `bytes` free, and pick the one with the most free compute capacity. Cross-device
 movement is scheduled as copies in the plan, and asynchronous execution is a
 per-backend concern (CUDA's worker micro-batches launches) — see

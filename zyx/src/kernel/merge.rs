@@ -94,6 +94,8 @@ impl Kernel {
     /// Fuse exactly two axes into one flat axis. Returns the flat axis id,
     /// `OpId::NULL` when the pair cannot merge (untouched kernel).
     pub(crate) fn merge(&mut self, axis_a: OpId, axis_b: OpId) -> OpId {
+        #[cfg(feature = "time")]
+        let _timer = crate::Timer::new("merge");
         if axis_a == axis_b {
             return OpId::NULL;
         }
@@ -271,6 +273,8 @@ impl Kernel {
 
     /// Merges two or more indices together, in list order.
     pub fn merge_indices(&mut self, loops: &[OpId]) {
+        #[cfg(feature = "time")]
+        let _timer = crate::Timer::new("merge_indices");
         if loops.len() < 2 {
             return;
         }

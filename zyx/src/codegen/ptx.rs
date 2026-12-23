@@ -1641,12 +1641,16 @@ impl Kernel {
                 // A kept lane is the vector width: the access covers its
                 // lanes, so the address is the lane-0 base and the value's
                 // shape (from `Op::Unroll` in the operand chain) is the access width.
-                Op::Unroll { .. } => {
-                    // A lane marker read by every access of the vector: its
-                    // value is always zero and it is never released, so it
-                    // must not be refcounted (like a constant).
-                    let reg = comp.new_var(op_id, DType::I64, Vec::new(), u32::MAX);
-                    _ = writeln!(comp.body, "{}mov.s64 %r{reg}, 0;", comp.indent);
+                Op::Unroll { len, .. } => {
+                    // The lane vector `0..len`: element `i` is the constant
+                    // `i`, and its base (element 0) is the lane-0 address
+                    // marker. It is never released, so it must not be
+                    // refcounted (like a constant).
+                    let shape = vec![Dim::from(i64::from(len))];
+                    let reg = comp.new_var(op_id, DType::I64, shape, u32::MAX);
+                    for lane in 0..len {
+                        _ = writeln!(comp.body, "{}mov.s64 %r{}, {lane};", comp.indent, reg + lane);
+                    }
                 }
                 // A Stack is a pure register grouping (e.g. an mma operand
                 // fragment): its components are already mapped registers and

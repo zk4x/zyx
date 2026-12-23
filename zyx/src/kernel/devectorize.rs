@@ -52,6 +52,8 @@ impl Kernel {
     /// the end: constant folding turns per-lane index expressions into
     /// literals, CSE merges the identical forms, DCE removes what is dead.
     pub fn devectorize(&mut self) -> Result<(), ZyxError> {
+        #[cfg(feature = "time")]
+        let _timer = crate::Timer::new("devectorize");
         if std::env::var_os("ZYX_DV").is_some() {
             self.debug();
         }
@@ -244,8 +246,9 @@ impl Kernel {
                     }
                     let (first, start) = from[0];
                     let contiguous = from.iter().enumerate().all(|(k, &(v, off))| v == first && off == start + k);
-                    let scalar = self.shape(first).iter().product::<i64>() == 1 && from.iter().all(|&(v, _)| v == first);
-                    let whole = contiguous && start == 0 && self.shape(first).iter().product::<i64>() == len;
+                    let first_elems: i64 = self.shape(first).iter().product();
+                    let scalar = first_elems == 1 && from.iter().all(|&(v, _)| v == first);
+                    let whole = contiguous && start == 0 && first_elems == len;
                     // A load is vectorizable exactly as a store is: the run is
                     // contiguous and the device reads it as one vector. Only a
                     // load that names one value (the whole run, a broadcast
@@ -741,14 +744,17 @@ impl Kernel {
         let mut coeff: Dim = 0;
         let mut stack = vec![(idx, 1i64)];
         let mut seen = Set::default();
+        let mut visited = Set::default();
         while let Some((x, w)) = stack.pop() {
             if x == id {
                 coeff += w;
                 continue;
             }
-            if !self.depends_on(x, id, &mut Set::default()) {
+            if !self.depends_on(x, id, &mut visited) {
+                visited.clear();
                 continue;
             }
+            visited.clear();
             // A lane-dependent node reached twice has no single coefficient
             // unless the paths are summed, and this walk does not track that.
             if !seen.insert(x) {
@@ -839,22 +845,25 @@ impl Kernel {
         }
         // Clause 2: a lane is kept only where it reaches an access. A chain
         // that ends in no memory traffic has nowhere to render the lane.
-        let mut reaches: Set<OpId> = Set::default();
-        loop {
-            let mut changed = false;
-            for &op in dep.iter() {
-                if reaches.contains(&op) || !self.renders(op, id, width) {
-                    continue;
-                }
-                let downstream =
-                    self.is_access(op) || consumers.get(&op).is_some_and(|cs| cs.iter().any(|c| reaches.contains(c)));
-                if downstream {
-                    reaches.insert(op);
-                    changed = true;
-                }
+        let mut renderable: Set<OpId> = Set::default();
+        for &op in dep.iter() {
+            if self.renders(op, id, width) {
+                renderable.insert(op);
             }
-            if !changed {
-                break;
+        }
+        let mut reaches: Set<OpId> = Set::default();
+        let mut stack: Vec<OpId> = Vec::new();
+        for &op in dep.iter() {
+            if renderable.contains(&op) && self.is_access(op) {
+                reaches.insert(op);
+                stack.push(op);
+            }
+        }
+        while let Some(x) = stack.pop() {
+            for p in self.at(x).parameters() {
+                if !p.is_null() && dep.contains(&p) && renderable.contains(&p) && reaches.insert(p) {
+                    stack.push(p);
+                }
             }
         }
         // Repetition is the connected component of everything that does not
@@ -862,7 +871,7 @@ impl Kernel {
         // only, because an unfolded neighbour hands it one element instead of
         // the vector.
         let mut repeat: Set<OpId> = Set::default();
-        let mut stack: Vec<OpId> = Vec::new();
+        stack.clear();
         for &op in &dep {
             if !reaches.contains(&op) {
                 repeat.insert(op);
@@ -908,13 +917,21 @@ impl Kernel {
     /// An access whose address does not depend on the lane is not addressing
     /// this lane: it carries the lane's value through, and renders.
     fn renders(&self, op_id: OpId, id: OpId, width: Dim) -> bool {
-        let carries = |addr: OpId| self.depends_on(addr, id, &mut Set::default());
+        let mut visited = Set::default();
+        let mut carries = |addr: OpId| {
+            visited.clear();
+            self.depends_on(addr, id, &mut visited)
+        };
         match self.at(op_id) {
             Op::Load { src_idx, .. } => !carries(*src_idx) || self.vector_access(*src_idx, id) == Some(width),
             Op::Store { dst_idx, src, .. } => {
-                !carries(*dst_idx)
-                    || (self.vector_access(*dst_idx, id) == Some(width)
-                        && (self.value_elements(*src) == width || self.value_elements(*src) == self.elements(*dst_idx)))
+                if !carries(*dst_idx) {
+                    true
+                } else {
+                    let value_elems = self.value_elements(*src);
+                    self.vector_access(*dst_idx, id) == Some(width)
+                        && (value_elems == width || value_elems == self.elements(*dst_idx))
+                }
             }
             Op::PTX(p) => match p.as_ref() {
                 PTXOp::VLdMatrix { addr, .. } | PTXOp::LdMatrix { addr, .. } => {

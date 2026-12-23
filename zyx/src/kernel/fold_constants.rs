@@ -1031,6 +1031,8 @@ impl Kernel {
     /// `x^y = exp2(y * log2(x))`: integer `log2`/`exp2` match no NVRTC
     /// overload and PTX has no `pow`, so every int `Pow` must lower here.
     pub(crate) fn unfold_pows(&mut self) {
+        #[cfg(feature = "time")]
+        let _timer = crate::Timer::new("unfold_pows");
         let mut remaps: Map<OpId, OpId> = Map::default();
         let mut op_id = self.head;
         while !op_id.is_null() {

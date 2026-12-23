@@ -678,7 +678,6 @@ struct FactorAnalysis {
     a_mn: OpId,
     b_mn: OpId,
     k_leaf: OpId,
-    k_extent: Dim,
     n_key: OpId,
     m_key: Option<OpId>,
 }
@@ -878,7 +877,7 @@ fn analyze_factors(
     };
     let a = operand_quant(&a_factors, a_mn)?;
     let b = operand_quant(&b_factors, b_mn)?;
-    Some(FactorAnalysis { a, b, a_mn, b_mn, k_leaf, k_extent, n_key, m_key })
+    Some(FactorAnalysis { a, b, a_mn, b_mn, k_leaf, n_key, m_key })
 }
 
 /// The two leaves an operand's element index is composed of: the row/column
@@ -997,8 +996,6 @@ enum EpiStep {
 struct Epi {
     store: OpId,
     dst: OpId,
-    /// Cast dtypes, outermost first.
-    chain: Vec<crate::DType>,
     /// Full value path from the output store to the accumulator load,
     /// outermost first (casts, bitcasts, and accumulator-armed selects).
     steps: Vec<EpiStep>,
@@ -4772,7 +4769,7 @@ impl Kernel {
 
                 // Output stores: every store whose value reaches the accumulator,
                 // with its index map and value path.
-                let mut raw_epilogue: Vec<(OpId, OpId, Vec<EpiStep>, Vec<crate::DType>, Map<OpId, (Dim, Dim)>)> = Vec::new();
+                let mut raw_epilogue: Vec<(OpId, OpId, Vec<EpiStep>, Map<OpId, (Dim, Dim)>)> = Vec::new();
                 for (sid, sop) in self.iter_unordered() {
                     if sid == update {
                         continue;
@@ -4780,18 +4777,18 @@ impl Kernel {
                     let Op::Store { dst, src, dst_idx } = *sop else {
                         continue;
                     };
-                    let Some((steps, chain, _)) = acc_epilogue_path(self, src, acc) else {
+                    let Some((steps, _, _)) = acc_epilogue_path(self, src, acc) else {
                         continue;
                     };
                     let Some(cmap) = self.get_strides(dst_idx) else {
                         continue;
                     };
-                    raw_epilogue.push((sid, dst, steps, chain, cmap));
+                    raw_epilogue.push((sid, dst, steps, cmap));
                 }
                 if raw_epilogue.is_empty() {
                     continue;
                 }
-                let c_map = raw_epilogue[0].4.clone();
+                let c_map = raw_epilogue[0].3.clone();
 
                 // Direct operand view (a product of two load/dequant chains) or
                 // the general factor analysis for a flattened product / broadcast
@@ -5013,7 +5010,7 @@ impl Kernel {
 
                 // Epilogue stores with the axis stride removed into fixed terms.
                 let mut epilogue: Vec<Epi> = Vec::new();
-                for (sid, dst, steps, chain, cmap) in raw_epilogue {
+                for (sid, dst, steps, cmap) in raw_epilogue {
                     let Some(&(_, c_n)) = cmap.get(&n_var) else {
                         continue;
                     };
@@ -5032,7 +5029,7 @@ impl Kernel {
                             fixed.push((var, stride));
                         }
                     }
-                    epilogue.push(Epi { store: sid, dst, chain, steps, fixed, offset, m: c_m, n: c_n });
+                    epilogue.push(Epi { store: sid, dst, steps, fixed, offset, m: c_m, n: c_n });
                 }
                 if epilogue.is_empty() {
                     continue;

@@ -7,11 +7,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::{
-    DType, Map, Set,
-    backend::{Dev, Placement, Pool, Shard},
-    dtype::Constant,
-    kernel::{BOp, Op, OpId},
-    runtime::Runtime,
+    DType, Map, Set, backend::{Dev, Placement, Pool, Shard}, dtype::Constant, kernel::{Op, OpId}, runtime::Runtime, shape::Dim,
 };
 
 mod autograd;
@@ -19,7 +15,7 @@ mod graph;
 mod kernelizer;
 
 pub(crate) use graph::{Graph, GraphId, GraphKind, Leaf, OpNode};
-pub(crate) use kernelizer::{JitKernelData, JitKernelId, Kernelizer};
+pub(crate) use kernelizer::{JitKernelId, Kernelizer};
 
 impl Runtime {
     /// Global hashcons: equal ops share one class id (the first node's id).
@@ -702,19 +698,6 @@ impl Runtime {
         repaired
     }
 
-    pub fn cache_key(&self, outputs: &BTreeSet<OpId>) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        for (node, &id) in &self.ops_hash {
-            id.hash(&mut hasher);
-            node.hash(&mut hasher);
-        }
-        for &cid in outputs {
-            cid.hash(&mut hasher);
-        }
-        hasher.finish()
-    }
-
     pub fn extract(
         &self,
         gid: GraphId,
@@ -1194,11 +1177,3 @@ impl Runtime {
         result
     }
 }
-
-impl GraphId {
-    pub(crate) fn is_dead(self, rt: &Runtime) -> bool {
-        rt.graphs.contains_id(self) && rt.graphs[self].kind == GraphKind::Dead
-    }
-}
-
-use crate::shape::Dim;

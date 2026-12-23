@@ -47,7 +47,7 @@ const C_FLAGS: [&str; 7] = [
 /// keys on the kernel IR and the compiler flags, neither of which can see a
 /// codegen fix, so without this a cached `.so` from the old renderer would
 /// outlive the fix.
-const C_CODEGEN_VERSION: u32 = 4;
+const C_CODEGEN_VERSION: u32 = 6;
 
 #[derive(Debug, DeJson)]
 #[nserde(default)]
@@ -249,7 +249,15 @@ fn device_with(config: &CConfig, debug_dev: bool) -> Result<&'static Mutex<CDevi
         .spawn()
         .and_then(|mut child| {
             use std::io::Write;
-            child.stdin.take().unwrap().write_all(b"int main(){return 0;}").ok();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(
+                    b"#ifndef _OPENMP\n#error OpenMP disabled\n#endif\n\
+                      void f(float* p, int n) { _Pragma(\"omp parallel for\") for (int i = 0; i < n; i++) p[i] *= 2.0f; }",
+                )
+                .ok();
             child.wait()
         })
         .map(|s| s.success())
@@ -355,11 +363,17 @@ impl CDevice {
         // hash cannot see them.
         let hash = kernel.get_hash();
         let name = format!("k_{hash:016x}");
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let has_f16c = std::arch::is_x86_feature_detected!("f16c");
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        let has_f16c = false;
         let flags_tag = {
             use std::hash::{DefaultHasher, Hash as _, Hasher as _};
             let mut flags = DefaultHasher::new();
             C_FLAGS.hash(&mut flags);
             C_CODEGEN_VERSION.hash(&mut flags);
+            has_f16c.hash(&mut flags);
+            self.has_openmp.hash(&mut flags);
             flags.finish() as u32
         };
 
@@ -422,7 +436,6 @@ impl CDevice {
         // Try clang-11, clang, gcc, cc in order
         let compilers = ["clang-11", "clang", "gcc", "cc"];
         let compiler = compilers.iter().find(|c| Command::new(c).arg("--version").output().is_ok()).copied().unwrap_or("cc");
-        let is_clang = compiler.contains("clang");
         let mut cmd = Command::new(compiler);
         // -fno-associative-math is necessary for numerical stability under
         // LLVM's -ffast-math reassociation: clang rewrites x*a + (1-x)*b into
@@ -432,8 +445,11 @@ impl CDevice {
         // otherwise assumes they never appear, folds `x != x` to false and
         // `x == inf` to false, which breaks `isnan`/`isinf`.
         cmd.args(C_FLAGS).arg(&so_path).arg(&c_path).arg("-lm");
+        if has_f16c {
+            cmd.arg("-mf16c");
+        }
         if self.has_openmp && gws0 > 1 {
-            cmd.arg(if is_clang { "-fopenmp=libgomp" } else { "-fopenmp" });
+            cmd.arg("-fopenmp");
         }
         let output = cmd.output().map_err(|e| BackendError {
             status: ErrorStatus::KernelCompilation,

@@ -882,16 +882,6 @@ impl Dev {
         }
     }
 
-    // TODO remove this somehow perhaps
-    /// Whether this device only runs AOT (precompiled) kernels and cannot
-    /// compile generic zyx kernels. Such devices must be skipped by generic
-    /// kernel autotuning. Transfer-only devices (e.g. Host, which compiles
-    /// nothing at all) also report true.
-    #[must_use]
-    pub const fn aot_only(self) -> bool {
-        matches!(self, Self::Host)
-    }
-
     /// Whether buffers on this device use the Tenstorrent tile layout:
     /// 32x32 physical tiles with 16x16 face order. Both the native tt-metal
     /// backend and the metalium backend consume the same layout.

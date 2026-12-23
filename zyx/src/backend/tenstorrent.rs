@@ -370,6 +370,7 @@ impl TTMemoryPool {
         }
     }
 
+    #[allow(unused)]
     /// Blocking upload: host bytes into the chunk's first bytes.
     pub fn host_to_pool(&mut self, src: &[u8], dst: ChunkId) -> Result<(), BackendError> {
         self.write_at(dst, 0, src)

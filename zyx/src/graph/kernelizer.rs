@@ -5,9 +5,9 @@ use std::ops::{Deref, DerefMut};
 
 use crate::{
     Map, Set,
-    graph::{GraphId, Leaf},
+    graph::GraphId,
     kernel::{Dev, IDX_T, Kernel, Op, OpId, ParamKind},
-    runtime::{Runtime, TensorKind},
+    runtime::Runtime,
     shape::Dim,
     slab::{Slab, SlabId},
 };
@@ -93,7 +93,7 @@ impl Kernelizer<'_> {
     /// Classes in `inputs` are treated as realized boundary values — the kernelizer
     /// never fuses *into* them, it only loads them (exactly like [`Op::Param`]s).
     /// For the whole graph these are the leaf classes; for a subregion (the gap
-    /// between two AOT kernels) they are the region's boundary inputs.
+    /// between two kernels) they are the region's boundary inputs.
     /// Shape-NULL leaves (scalar variables) are the one exception: like all
     /// symbolic expressions they are never materialized — consumers replay
     /// them on demand (see invariant 3).
@@ -321,7 +321,7 @@ impl Kernelizer<'_> {
                         Op::Stack { .. } => {}
                         // Output selection of a multi-output kernel: the
                         // Custom kernel stored this buffer — consumers load
-                        // it like any AOT kernel output.
+                        // it like any kernel output.
                         Op::Kernel { .. } | Op::Program { .. } => {
                             let (kid, op_id) = self.new_load_kernel(cid, rcs[&cid]);
                             visited.insert(cid, (kid, op_id));
@@ -1538,7 +1538,7 @@ impl Kernelizer<'_> {
                 let (mut kid, op_id) = visited[&cid];
                 // Assign classes are in-place aliases of dst's (leaf) buffer; the
                 // kernelizer already recorded the in-place store, so do not add a
-                // fresh-buffer store. AOT kernel classes are already materialized
+                // fresh-buffer store. Kernel classes are already materialized
                 // into storage by the backend kernel — storing the load kernel
                 // again would produce a self-copying kernel.
                 if !self
@@ -1920,7 +1920,7 @@ impl Kernelizer<'_> {
     }
 
     /// Lowers user custom kernels (`Node::Custom`) into producer `Node::Kernel`
-    /// twins so every downstream AOT consumer — pool grouping, gap filling,
+    /// twins so every downstream consumer — pool grouping, gap filling,
     /// extraction, plan launch — treats them like any backend kernel.
     ///
     /// The twin carries the same program, inputs and output classes with a
@@ -1950,22 +1950,21 @@ impl Kernelizer<'_> {
         }
     }
 
-    /// Fills the gaps between AOT kernels with fused kernels.
+    /// Fills the gaps between compiled kernels with fused kernels.
     ///
-    /// The classes in `active_outputs` are outputs of AOT kernels that are in
-    /// play for this pass. Together with the leaf classes they form producer
-    /// play for this pass. Together with the leaf classes they form producer
+    /// The classes in `active_outputs` are outputs of compiled kernels that are
+    /// in play for this pass. Together with the leaf classes they form producer
     /// boundaries: the kernelizer never fuses into them, it only loads them.
     /// Everything else on output paths decomposes into connected structural
     /// regions, each bounded by producer boundaries on the input side and by
-    /// AOT kernel inputs / final outputs on the output side. Each region is
-    /// kernelized independently, so the gaps between AOT kernels get filled
-    /// while each AOT kernel keeps its own subgraph.
+    /// kernel inputs / final outputs on the output side. Each region is
+    /// kernelized independently, so the gaps between compiled kernels get filled
+    /// while each kernel keeps its own subgraph.
     pub fn fill_gaps(&mut self, active_outputs: &Set<OpId>, outputs: &BTreeSet<OpId>) {
         let mut producer_boundaries: Set<OpId> = self.graphs[self.graph_id].inputs.keys().copied().collect();
         producer_boundaries.extend(active_outputs.iter().copied());
 
-        // Classes consumed by active AOT kernels or memory transfers — region
+        // Classes consumed by active kernels or memory transfers — region
         // outputs that must be stored so the backend kernel/copy can read them.
         let mut kernel_inputs: Set<OpId> = Set::default();
         for &cid in active_outputs {

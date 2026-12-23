@@ -86,7 +86,7 @@ impl Kernel {
         // would push the kernel past the render ceiling: the epilogue is
         // superlinear in op count, so emitting one is a hang, not a slow
         // candidate.
-        if self.ops.len().0.saturating_mul(u32::from(factor)) > crate::kernel::MAX_OPS {
+        if self.ops.len().0.saturating_mul(u32::from(factor)) > crate::kernel::MAX_OPS / 2 {
             return OpId::NULL;
         }
         let factor_dim = Dim::from(factor);
@@ -738,7 +738,7 @@ impl Kernel {
     /// an applied optimization never fails.
     pub(crate) fn can_split(&self, axis_id: OpId, split_mode: SplitMode, factor: u16) -> bool {
         // The render ceiling: a split multiplies the IR it renders.
-        if self.ops.len().0.saturating_mul(u32::from(factor)) > crate::kernel::MAX_OPS {
+        if self.ops.len().0.saturating_mul(u32::from(factor)) > crate::kernel::MAX_OPS / 2 {
             return false;
         }
         let factor_dim = Dim::from(factor);

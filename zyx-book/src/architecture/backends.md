@@ -62,7 +62,7 @@ impl Dev {
 }
 ```
 
-Device selection happens at schedule time: `Auto` resolves to the first available device; a kernel is placed on a device whose pool has enough free bytes, skipping AOT-only devices (see below) for generic kernels.
+Device selection happens at schedule time: `Auto` resolves to the first available device; a kernel is placed on a device whose pool has enough free bytes.
 
 ## Device API
 

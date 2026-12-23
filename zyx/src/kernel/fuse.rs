@@ -23,6 +23,8 @@ impl Kernel {
     /// Like `Kernel::fuse_mad`, the inner sqrt must be single-use
     /// (reference count 1).
     pub fn fuse_rsqrt(&mut self) {
+        #[cfg(feature = "time")]
+        let _timer = crate::Timer::new("fuse_rsqrt");
         let mut op_id = self.head;
         let mut rcs = Map::default();
         while !op_id.is_null() {

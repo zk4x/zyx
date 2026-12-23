@@ -105,9 +105,8 @@ pool from the device, never the reverse.
 1. start from `Dev::all()` — lazy init of every compiled-in backend, cached in a
    `OnceLock`; backends that are configured out or whose hardware/driver is
    missing contribute nothing;
-2. drop AOT-only devices (`Dev::aot_only()`) for generic kernels;
-3. keep devices whose pool has at least `bytes` free;
-4. sort by `free_compute()` descending and take the first.
+2. keep devices whose pool has at least `bytes` free;
+3. sort by `free_compute()` descending and take the first.
 
 If no device has enough free memory the call is an allocation error. A user can
 pin a device with `ZYX_DEV=cpu|cuda|vulkan|...` (parsed by `Dev::from_str`) or by

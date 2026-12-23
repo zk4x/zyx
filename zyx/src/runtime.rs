@@ -1288,6 +1288,7 @@ impl Runtime {
         for &t in tensors {
             ops.push(self.operand_class(gid, t)?);
         }
+        let _ = self.push_op(Op::Const(Constant::idx(ops.len() as i64)));
         let o = self.push_graph_op(gid, Op::Stack { ops: ops.into_boxed_slice() });
         Ok(self.finish_op(gid, o))
     }
@@ -1786,9 +1787,6 @@ impl Runtime {
             let required_caps = ek.kernel.required_capabilities();
             let mut tuned = false;
             for dev_id in Dev::all() {
-                if dev_id.aot_only() {
-                    continue;
-                }
                 let Ok(info) = dev_id.info() else { continue };
                 if !required_caps.iter().all(|(dt, caps)| info.supports_dtype(*dt).contains(*caps)) {
                     continue;
@@ -2102,9 +2100,20 @@ impl Runtime {
             self.kernel_map.insert(kernel.clone(), kernel_id);
             kernel_id
         };
+        if crate::debug_mask().sched() {
+            kernel.debug();
+        }
+
         let device_id = kernel.dev;
         let tuned_hash = kernel.get_hash();
         if let Some((winner, timing)) = load_tuned_kernel(tuned_hash, device_id, kernel.dev_info.as_deref()) {
+            if crate::debug_mask().ir() {
+                winner.debug();
+            }
+            if crate::debug_mask().dev() {
+                let (flop, read, write) = winner.flop_mem_rw();
+                println!("{}", crate::get_perf(flop, read, write, timing));
+            }
             let program_id = device_id.compile(&winner, crate::debug_mask().asm())?;
             self.programs.insert(kernel_id, program_id);
             self.timings.insert(ProgramId { dev: device_id, program_id }, timing);
@@ -2136,6 +2145,9 @@ impl Runtime {
                 Kernel::base_cost,
             )?
         };
+        if crate::debug_mask().ir() {
+            winner.debug();
+        }
         let program_id = device_id.compile(&winner, crate::debug_mask().asm())?;
         self.programs.insert(kernel_id, program_id);
         self.timings.insert(ProgramId { dev: device_id, program_id }, timing);

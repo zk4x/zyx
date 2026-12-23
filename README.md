@@ -210,7 +210,7 @@ graph TD
     A --> C["Tape (e-graph)"]
     C --> D["Autograd"]
     D --> C
-    C --> E["AOT kernels, fusion and device schedule search"]
+    C --> E["Kernel fusion and device schedule search"]
     B --> F["Unified Kernel IR"]
     E --> F
     F --> G["IR autotuner with backend specific passes"]
@@ -219,7 +219,7 @@ graph TD
 
 Outside the tape, tensor operations fuse eagerly into kernels as you call them using a unified kernel IR.
 Inside a tape, a lazy graph is built and analyzed for fusion opportunities during realization
-or may have parts pattern-matched into AOT kernels. Different device allocations are also compared.
+or may have parts pattern-matched into custom kernels. Different device allocations are also compared.
 The fused operations are lowered to a unified kernel IR. Kernel IR is then autotuned and compiled
 to native code for the target backend.
 
@@ -237,7 +237,7 @@ Zyx is a library, not a workflow: it doesn't prescribe training loops or data pi
 | **Compiled replay** | — | `jit` | AOT | `TinyJit` | — | — | AOT | `Tape::freeze`/`replay` |
 | **Fusion** | `torch.compile` | XLA | operator fusion | heuristics | manual | automatic kernel fusion | e-graph fusion variants | e-graph fusion variants |
 | **Autotuning** | Triton autotune | XLA | explores optimization sequences | over kernel variants | n/a | autotuned kernel selection | via e-graph (egglog) | out-of-order passes, each measured |
-| **Custom kernels** | C++/CUDA ops, Triton | pallas, custom calls | codegen templates | written in UOp IR | embed foreign kernels (flash-attn) | custom kernels | e-graph pattern-matching AOT kernels | written in zyx IR, or e-graph AOT patterns |
+| **Custom kernels** | C++/CUDA ops, Triton | pallas, custom calls | codegen templates | written in UOp IR | embed foreign kernels (flash-attn) | custom kernels | e-graph pattern-matching AOT kernels | written in zyx IR, or e-graph custom-kernel patterns |
 | **Tensor mutability** | mutable | immutable | n/a (compile-time) | immutable | mutable | mutable | n/a (compile-time) | values; one explicit `assign` |
 | **Device/memory movement** | manual `.to()` | explicit placement | pipelines across devices/memories | per-op device semantics | manual | manual | compiler-searched ahead of time | pipelines across devices/memories |
 | **Hardware backends** | CPU, CUDA, MPS, ROCm, XPU | CPU, GPU, TPU | CPU, GPU, NPU | CPU, CUDA, OpenCL, Metal, HIP, NV, QCOM | CPU, CUDA, Metal, WASM | CPU, CUDA, ROCm, Metal, Vulkan, WebGPU, LibTorch | CPU, CUDA, Metal | C, CUDA, OpenCL, Vulkan, WGPU, Tensix — one small codegen file per backend |
@@ -269,7 +269,6 @@ your measured results.
 - [ ] automatic device sharding search
 - [ ] more backends
 - [ ] more optimization passes
-- [ ] more AOT kernels
 - [ ] more benchmarks
 - [ ] more model examples
 

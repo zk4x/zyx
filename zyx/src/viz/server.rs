@@ -87,7 +87,7 @@ fn route(data: &Arc<Mutex<VizData>>, path: &str, query: Option<&str>) -> Respons
             };
             match graph.kernels.get(k) {
                 Some(Some(cap)) => Ok(cap.clone()),
-                Some(None) => Err("AOT kernel has no captured IR"),
+                Some(None) => Err("kernel has no captured IR"),
                 None => Err("no such kernel"),
             }
         })() {

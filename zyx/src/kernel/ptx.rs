@@ -33,6 +33,8 @@ impl Kernel {
     /// Decompose every shared access and every `ldmatrix` into the PTX
     /// instructions it renders as.
     pub fn lower_shared_addr(&mut self) {
+        #[cfg(feature = "time")]
+        let _timer = crate::Timer::new("lower_shared_addr");
         let mut op_id = self.head;
         while !op_id.is_null() {
             let next = self.next_op(op_id);
