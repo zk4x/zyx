@@ -120,15 +120,13 @@ impl Kernel {
         while !op_id.is_null() {
             let next = self.next_op(op_id);
             if let Op::Loop { len: len_id } = self.ops[op_id].op {
-                let Some(len) = self.resolve_const(len_id).and_then(crate::dtype::Constant::as_dim) else {
-                    op_id = next;
-                    continue;
-                };
-                if len >= 16 {
+                let len = self.resolve_const(len_id).and_then(crate::dtype::Constant::as_dim);
+                if len.is_none_or(|len| len >= 16) {
                     for &factor in &candidates {
-                        if len % factor as Dim == 0
-                            && len / factor as Dim >= 4
-                            && remaining_threads as Dim >= factor as Dim
+                        let factor_dim = factor as Dim;
+                        if self.is_sym_multiple(len_id, factor_dim)
+                            && len.is_none_or(|len| len / factor_dim >= 4)
+                            && remaining_threads as Dim >= factor_dim
                             && op_len.saturating_mul(u64::from(factor)) <= SEARCH_OPS
                         {
                             for &tree_branch in &tree_branch_candidates {
@@ -162,9 +160,7 @@ impl Kernel {
         } else {
             return;
         };
-        let Some(loop_len) = self.resolve_const(loop_len_id).and_then(crate::dtype::Constant::as_dim) else {
-            return;
-        };
+        let loop_len = self.resolve_const(loop_len_id).and_then(crate::dtype::Constant::as_dim);
 
         // Get new free axis for the local dimension
         let laxis = self
@@ -275,7 +271,11 @@ impl Kernel {
 
         // Divide reduce loop by factor
         let factor_const = self.insert_before(loop_start, Op::Const(Constant::idx(factor)));
-        let new_len = self.insert_const_idx_before(loop_start, loop_len / factor as Dim);
+        let new_len = if let Some(loop_len) = loop_len {
+            self.insert_const_idx_before(loop_start, loop_len / factor as Dim)
+        } else {
+            self.insert_before(loop_start, Op::Binary { x: loop_len_id, y: factor_const, bop: BOp::Div })
+        };
         let ridx = self.insert_before(loop_start, Op::Loop { len: new_len });
         let xy = self.insert_before(loop_start, Op::Binary { x: ridx, y: factor_const, bop: BOp::Mul });
         self.ops[loop_start].op = Op::Binary { x: xy, y: lidx, bop: BOp::Add };
