@@ -307,9 +307,7 @@ impl Runtime {
                     let pad = out_dims.len() - in_dims.len();
                     let mut sum_axes: Vec<UAxis> = (0..pad).map(|i| i as UAxis).collect();
                     for (i, &xd) in in_dims.iter().enumerate() {
-                        if ({
-                            self.resolve_op_const(xd).and_then(|c| c.as_dim())
-                        }) == Some(1) {
+                        if ({ self.resolve_op_const(xd).and_then(|c| c.as_dim()) }) == Some(1) {
                             sum_axes.push((pad + i) as UAxis);
                         }
                     }

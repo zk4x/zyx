@@ -316,7 +316,8 @@ impl Kernel {
                                             if oid.is_null() || *st <= 0 {
                                                 return None;
                                             }
-                                            matches!(self.ops[*oid].op, Op::Range { kind: RangeKind::Group(_), .. }).then_some(*st)
+                                            matches!(self.ops[*oid].op, Op::Range { kind: RangeKind::Group(_), .. })
+                                                .then_some(*st)
                                         })
                                         .min()
                                 })
@@ -360,7 +361,8 @@ impl Kernel {
                                             if oid.is_null() || *st <= 0 {
                                                 return None;
                                             }
-                                            matches!(self.ops[*oid].op, Op::Range { kind: RangeKind::Group(_), .. }).then_some(*st)
+                                            matches!(self.ops[*oid].op, Op::Range { kind: RangeKind::Group(_), .. })
+                                                .then_some(*st)
                                         })
                                         .min()
                                 })
@@ -420,7 +422,8 @@ impl Kernel {
                                             if oid.is_null() || *st <= 0 {
                                                 return None;
                                             }
-                                            matches!(self.ops[*oid].op, Op::Range { kind: RangeKind::Group(_), .. }).then_some(*st)
+                                            matches!(self.ops[*oid].op, Op::Range { kind: RangeKind::Group(_), .. })
+                                                .then_some(*st)
                                         })
                                         .min()
                                 })
@@ -464,7 +467,8 @@ impl Kernel {
                                             if oid.is_null() || *st <= 0 {
                                                 return None;
                                             }
-                                            matches!(self.ops[*oid].op, Op::Range { kind: RangeKind::Group(_), .. }).then_some(*st)
+                                            matches!(self.ops[*oid].op, Op::Range { kind: RangeKind::Group(_), .. })
+                                                .then_some(*st)
                                         })
                                         .min()
                                 })

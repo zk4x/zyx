@@ -413,19 +413,13 @@ pub(super) struct CudaFns {
     cuStreamBeginCapture: unsafe extern "C" fn(CUstream, CUstreamCaptureMode) -> CUDAStatus,
     cuStreamEndCapture: unsafe extern "C" fn(CUstream, *mut CUgraph) -> CUDAStatus,
     cuGraphCreate: unsafe extern "C" fn(*mut CUgraph, c_uint) -> CUDAStatus,
-    cuGraphAddKernelNode: unsafe extern "C" fn(
-        *mut CUgraphNode,
-        CUgraph,
-        *const CUgraphNode,
-        usize,
-        *const CUDA_KERNEL_NODE_PARAMS,
-    ) -> CUDAStatus,
+    cuGraphAddKernelNode:
+        unsafe extern "C" fn(*mut CUgraphNode, CUgraph, *const CUgraphNode, usize, *const CUDA_KERNEL_NODE_PARAMS) -> CUDAStatus,
     cuGraphInstantiate: unsafe extern "C" fn(*mut CUgraphExec, CUgraph, *mut c_void, *mut c_char, usize) -> CUDAStatus,
     cuGraphLaunch: unsafe extern "C" fn(CUgraphExec, CUstream) -> CUDAStatus,
     cuGraphExecDestroy: unsafe extern "C" fn(CUgraphExec) -> CUDAStatus,
     cuGraphDestroy: unsafe extern "C" fn(CUgraph) -> CUDAStatus,
-    cuGraphExecKernelNodeSetParams:
-        unsafe extern "C" fn(CUgraphExec, CUgraphNode, *const CUDA_KERNEL_NODE_PARAMS) -> CUDAStatus,
+    cuGraphExecKernelNodeSetParams: unsafe extern "C" fn(CUgraphExec, CUgraphNode, *const CUDA_KERNEL_NODE_PARAMS) -> CUDAStatus,
     cuMemcpyDtoDAsync: unsafe extern "C" fn(CUdeviceptr, CUdeviceptr, usize, CUstream) -> CUDAStatus,
 }
 
@@ -569,9 +563,11 @@ fn load_driver() -> Result<(Arc<Library>, Vec<i32>, CudaFns), BackendError> {
     let cuGraphLaunch: unsafe extern "C" fn(CUgraphExec, CUstream) -> CUDAStatus = *unsafe { cuda.get(b"cuGraphLaunch\0") }?;
     let cuGraphExecDestroy: unsafe extern "C" fn(CUgraphExec) -> CUDAStatus = *unsafe { cuda.get(b"cuGraphExecDestroy\0") }?;
     let cuGraphDestroy: unsafe extern "C" fn(CUgraph) -> CUDAStatus = *unsafe { cuda.get(b"cuGraphDestroy\0") }?;
-    let cuGraphExecKernelNodeSetParams:
-        unsafe extern "C" fn(CUgraphExec, CUgraphNode, *const CUDA_KERNEL_NODE_PARAMS) -> CUDAStatus =
-        *unsafe { cuda.get(b"cuGraphExecKernelNodeSetParams_v2\0") }?;
+    let cuGraphExecKernelNodeSetParams: unsafe extern "C" fn(
+        CUgraphExec,
+        CUgraphNode,
+        *const CUDA_KERNEL_NODE_PARAMS,
+    ) -> CUDAStatus = *unsafe { cuda.get(b"cuGraphExecKernelNodeSetParams_v2\0") }?;
     let cuMemcpyDtoDAsync: unsafe extern "C" fn(CUdeviceptr, CUdeviceptr, usize, CUstream) -> CUDAStatus =
         *unsafe { cuda.get(b"cuMemcpyDtoDAsync_v2\0") }?;
     //let cuCtxDestroy: unsafe extern "C" fn(CUcontext) -> CUDAStatus = *unsafe { cuda.get(b"cuCtxDestroy_v2\0") }?;
@@ -1224,13 +1220,7 @@ fn spawn_worker(
                                     };
                                     let mut node: CUgraphNode = ptr::null_mut();
                                     unsafe {
-                                        (cuGraphAddKernelNode)(
-                                            &raw mut node,
-                                            graph_raw,
-                                            deps.as_ptr(),
-                                            deps.len(),
-                                            &node_params,
-                                        )
+                                        (cuGraphAddKernelNode)(&raw mut node, graph_raw, deps.as_ptr(), deps.len(), &node_params)
                                     }
                                     .check(ErrorStatus::KernelLaunch)?;
                                     cmd_nodes[idx] = node;

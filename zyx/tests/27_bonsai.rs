@@ -1103,7 +1103,11 @@ fn full_v_projection_cache_assign() -> Result<(), ZyxError> {
     let has_tc = k.device_info().tensor_cores;
     let recipe = k.opt_tensorize();
     if has_tc {
-        assert!(recipe.nconfigs() > 1, "the tensorization space must contain more than one config: {} configs", recipe.nconfigs());
+        assert!(
+            recipe.nconfigs() > 1,
+            "the tensorization space must contain more than one config: {} configs",
+            recipe.nconfigs()
+        );
         recipe.apply(&mut k, 0);
         k.default_epilogue();
     }

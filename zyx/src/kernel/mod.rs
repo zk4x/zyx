@@ -1584,13 +1584,22 @@ impl Kernel {
     }
 
     /// Estimated flops, global bytes read, global bytes written for a launch
-    /// of this kernel. Iteration counts from enclosing `Loop`/`Range`
-    /// (Groups/Locals) multiply per-op costs; variable trip counts that
-    /// cannot be resolved at compile time are treated as 1.
+    /// of this kernel.
+    ///
+    /// Flops multiply each float op by the enclosing `Loop`/`Range`
+    /// iteration counts; variable trip counts that cannot be resolved at
+    /// compile time are treated as 1. Global bytes are the union of the
+    /// element intervals each referenced buffer is loaded from or stored to,
+    /// derived from index bounds, so repeated accesses to the same buffer do
+    /// not multiply its footprint. When an index has no bounded span, the
+    /// per-access width times the enclosing iteration count is used instead.
     pub fn flop_mem_rw(&self) -> (u64, u64, u64) {
         let mut flops: u64 = 0;
-        let mut read: u64 = 0;
-        let mut write: u64 = 0;
+        let bounds = self.compute_bounds();
+        let mut read_ranges: Map<OpId, Vec<(Dim, Dim)>> = Map::default();
+        let mut write_ranges: Map<OpId, Vec<(Dim, Dim)>> = Map::default();
+        let mut fallback_read: Map<OpId, u64> = Map::default();
+        let mut fallback_write: Map<OpId, u64> = Map::default();
         let mut loop_stack: Vec<u64> = Vec::new();
         let mut group_stack: Vec<u64> = Vec::new();
         let mut local_prod: u64 = 1;
@@ -1650,37 +1659,93 @@ impl Kernel {
                     // Lowered elementwise SFPU: one op per tile instance.
                     flops = flops.saturating_add(mult);
                 }
-                Op::Load { src, .. } => {
-                    if let Op::Param { kind: ParamKind::Global, dtype, .. } = &self.ops[*src].op {
-                        let n_elems: Dim = self
-                            .shape(op_id)
-                            .iter()
-                            .map(|&d| {
-                                assert!(d >= 0, "dram bytes: symbolic access width");
-                                d
-                            })
-                            .product();
-                        let n_bytes = (dtype.bit_size() as u64 / 8) * n_elems as u64;
-                        read = read.saturating_add(n_bytes.saturating_mul(mult));
+                Op::Load { src, src_idx } => {
+                    if let Op::Param { kind, dtype, .. } = &self.ops[*src].op
+                        && matches!(kind, ParamKind::Global | ParamKind::GlobalMut)
+                    {
+                        let span = (!src_idx.is_null())
+                            .then(|| bounds.get(src_idx).copied())
+                            .flatten()
+                            .filter(|&(lo, hi)| lo >= 0 && hi >= lo && hi < Dim::MAX);
+                        if let Some((lo, hi)) = span {
+                            read_ranges.entry(*src).or_default().push((lo, hi));
+                        } else {
+                            let n_elems: Dim = self
+                                .shape(op_id)
+                                .iter()
+                                .map(|&d| {
+                                    assert!(d >= 0, "dram bytes: symbolic access width");
+                                    d
+                                })
+                                .product();
+                            let n_bytes = (dtype.bit_size() as u64 / 8) * n_elems as u64;
+                            let entry = fallback_read.entry(*src).or_default();
+                            *entry = entry.saturating_add(n_bytes.saturating_mul(mult));
+                        }
                     }
                 }
-                Op::Store { dst, .. } => {
-                    if let Op::Param { kind: ParamKind::GlobalMut, dtype, .. } = &self.ops[*dst].op {
-                        let n_elems: Dim = self
-                            .shape(op_id)
-                            .iter()
-                            .map(|&d| {
-                                assert!(d >= 0, "dram bytes: symbolic access width");
-                                d
-                            })
-                            .product();
-                        let n_bytes = (dtype.bit_size() as u64 / 8) * n_elems as u64;
-                        write = write.saturating_add(n_bytes.saturating_mul(mult));
+                Op::Store { dst, dst_idx, .. } => {
+                    if let Op::Param { kind, dtype, .. } = &self.ops[*dst].op
+                        && matches!(kind, ParamKind::Global | ParamKind::GlobalMut)
+                    {
+                        let span = (!dst_idx.is_null())
+                            .then(|| bounds.get(dst_idx).copied())
+                            .flatten()
+                            .filter(|&(lo, hi)| lo >= 0 && hi >= lo && hi < Dim::MAX);
+                        if let Some((lo, hi)) = span {
+                            write_ranges.entry(*dst).or_default().push((lo, hi));
+                        } else {
+                            let n_elems: Dim = self
+                                .shape(op_id)
+                                .iter()
+                                .map(|&d| {
+                                    assert!(d >= 0, "dram bytes: symbolic access width");
+                                    d
+                                })
+                                .product();
+                            let n_bytes = (dtype.bit_size() as u64 / 8) * n_elems as u64;
+                            let entry = fallback_write.entry(*dst).or_default();
+                            *entry = entry.saturating_add(n_bytes.saturating_mul(mult));
+                        }
                     }
                 }
                 _ => {}
             }
             op_id = self.next_op(op_id);
+        }
+        let footprint = |ranges: &mut Map<OpId, Vec<(Dim, Dim)>>| -> u64 {
+            let mut total = 0u64;
+            for (&param, intervals) in ranges.iter_mut() {
+                let Op::Param { dtype, .. } = &self.ops[param].op else {
+                    continue;
+                };
+                if intervals.is_empty() {
+                    panic!("flop_mem_rw: empty footprint for param {param:?}");
+                }
+                let width = (dtype.bit_size() / 8) as u64;
+                intervals.sort_unstable_by_key(|&(lo, _)| lo);
+                let mut lo = intervals[0].0;
+                let mut hi = intervals[0].1;
+                for &(nlo, nhi) in intervals.iter().skip(1) {
+                    if nlo <= hi.saturating_add(1) {
+                        hi = hi.max(nhi);
+                    } else {
+                        total = total.saturating_add((hi - lo + 1) as u64 * width);
+                        lo = nlo;
+                        hi = nhi;
+                    }
+                }
+                total = total.saturating_add((hi - lo + 1) as u64 * width);
+            }
+            total
+        };
+        let mut read = footprint(&mut read_ranges);
+        for bytes in fallback_read.values() {
+            read = read.saturating_add(*bytes);
+        }
+        let mut write = footprint(&mut write_ranges);
+        for bytes in fallback_write.values() {
+            write = write.saturating_add(*bytes);
         }
         (flops, read, write)
     }

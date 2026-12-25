@@ -17,7 +17,7 @@
 use crate::{
     DType, Map, Set,
     graph::kernelizer::{JitKernelData, Kernelizer},
-    kernel::{BOp, Dev, Kernel, MemScope, Op, OpId, ParamKind, UOp},
+    kernel::{BOp, Dev, Kernel, MemScope, Op, OpId, ParamKind, Pat, UOp},
     shape::Dim,
 };
 
@@ -32,36 +32,33 @@ struct SoftmaxMatch {
 
 /// Follow view-like graph ops to their source class.
 fn peel_views(kz: &Kernelizer<'_>, mut cid: OpId) -> OpId {
-    loop {
-        match &kz.ops[cid].op {
-            Op::Reshape { x, .. }
-            | Op::Expand { x, .. }
-            | Op::Permute { x, .. }
-            | Op::Flip { x, .. }
-            | Op::Pad { x, .. }
-            | Op::Narrow { x, .. }
-            | Op::Cast { x, .. }
-            | Op::Bitcast { x, .. }
-            | Op::Contiguous { x }
-            | Op::Detach { x } => cid = *x,
-            _ => return cid,
-        }
+    let pat = Pat::any([
+        Pat::reshape(Pat::bind('x')),
+        Pat::expand(Pat::bind('x')),
+        Pat::permute(Pat::bind('x')),
+        Pat::flip(Pat::bind('x')),
+        Pat::pad(Pat::bind('x')),
+        Pat::narrow(Pat::bind('x')),
+        Pat::cast(Pat::bind('x'), 'd'),
+        Pat::bitcast(Pat::bind('x'), 'd'),
+        Pat::contiguous(Pat::bind('x')),
+        Pat::detach(Pat::bind('x')),
+    ]);
+    while let Some(m) = kz.match_pat(kz.graph_id, cid, &pat) {
+        cid = m.op('x');
     }
+    cid
 }
 
 /// Match `(x * LOG2_E).exp2()` and return the subtraction class.
 fn match_exp_diff(kz: &Kernelizer<'_>, e: OpId) -> Option<OpId> {
     let e = peel_views(kz, e);
-    let Op::Unary { x, uop: UOp::Exp2 } = &kz.ops[e].op else {
-        return None;
-    };
-    let inner = peel_views(kz, *x);
-    let Op::Binary { x: a, y: b, bop: BOp::Mul } = &kz.ops[inner].op else {
-        return None;
-    };
-    for candidate in [*a, *b] {
+    let exp_pat = Pat::unary(Pat::binary(BOp::Mul, Pat::bind('a'), Pat::bind('b')), UOp::Exp2);
+    let m = kz.match_pat(kz.graph_id, e, &exp_pat)?;
+    let sub_pat = Pat::binary(BOp::Sub, Pat::bind('s'), Pat::bind('m'));
+    for candidate in [m.op('a'), m.op('b')] {
         let c = peel_views(kz, candidate);
-        if matches!(&kz.ops[c].op, Op::Binary { bop: BOp::Sub, .. }) {
+        if kz.match_pat(kz.graph_id, c, &sub_pat).is_some() {
             return Some(c);
         }
     }
@@ -70,46 +67,45 @@ fn match_exp_diff(kz: &Kernelizer<'_>, e: OpId) -> Option<OpId> {
 
 /// Follow dtype-only casts to their source class.
 fn peel_cast(kz: &Kernelizer<'_>, mut cid: OpId) -> OpId {
-    loop {
-        match &kz.ops[cid].op {
-            Op::Cast { x, .. } | Op::Bitcast { x, .. } => cid = *x,
-            _ => return cid,
-        }
+    let pat = Pat::any([Pat::cast(Pat::bind('x'), 'd'), Pat::bitcast(Pat::bind('x'), 'd')]);
+    while let Some(m) = kz.match_pat(kz.graph_id, cid, &pat) {
+        cid = m.op('x');
     }
+    cid
 }
 
 /// Match `e / sum_keepdim(e)` where `e = exp(score - max(score))`, returning
 /// the score class (the input to softmax).
 fn match_softmax(kz: &Kernelizer<'_>, cid: OpId) -> Option<OpId> {
     let c = peel_cast(kz, cid);
-    let Op::Binary { x: e, y: den, bop: BOp::Div } = &kz.ops[c].op else {
-        return None;
-    };
-    let diff = match_exp_diff(kz, *e)?;
-    let Op::Binary { x: score, y: max_term, bop: BOp::Sub } = &kz.ops[peel_views(kz, diff)].op else {
-        return None;
-    };
-    let den_red = peel_views(kz, *den);
-    let Op::Reduce { x: den_src, rop: BOp::Add, .. } = &kz.ops[den_red].op else {
-        return None;
-    };
-    if peel_cast(kz, *den_src) != peel_cast(kz, *e) {
+    let m = kz.match_pat(kz.graph_id, c, &Pat::binary(BOp::Div, Pat::bind('e'), Pat::bind('n')))?;
+    let (e, den) = (m.op('e'), m.op('n'));
+    let diff = match_exp_diff(kz, e)?;
+    let sub_pat = Pat::binary(BOp::Sub, Pat::bind('s'), Pat::bind('m'));
+    let dm = kz.match_pat(kz.graph_id, peel_views(kz, diff), &sub_pat)?;
+    let (score, max_term) = (dm.op('s'), dm.op('m'));
+    let den_red = peel_views(kz, den);
+    let rm = kz.match_pat(kz.graph_id, den_red, &Pat::reduce(Pat::bind('r'), BOp::Add))?;
+    if peel_cast(kz, rm.op('r')) != peel_cast(kz, e) {
         return None;
     }
-    let max_red = peel_views(kz, *max_term);
-    let Op::Reduce { x: max_src, rop: BOp::Max, .. } = &kz.ops[max_red].op else {
-        return None;
-    };
-    if peel_cast(kz, *max_src) != peel_cast(kz, *score) {
+    let max_red = peel_views(kz, max_term);
+    let mm = kz.match_pat(kz.graph_id, max_red, &Pat::reduce(Pat::bind('r'), BOp::Max))?;
+    if peel_cast(kz, mm.op('r')) != peel_cast(kz, score) {
         return None;
     }
-    Some(*score)
+    Some(score)
 }
 
 fn is_external_available(kz: &Kernelizer<'_>, cid: OpId) -> bool {
-    kz.graph_class_nodes(kz.graph_id, cid).any(|nid| {
-        matches!(&kz.ops[nid].op, Op::Param { .. } | Op::After { .. } | Op::Program { .. } | Op::Kernel(_) | Op::ToDevice { .. })
-    })
+    let pat = Pat::any([
+        Pat::param(),
+        Pat::after(Pat::bind('x')),
+        Pat::program(),
+        Pat::kernel(),
+        Pat::to_device(Pat::bind('x')),
+    ]);
+    kz.match_pat(kz.graph_id, cid, &pat).is_some()
 }
 
 fn match_fused_softmax(
@@ -120,12 +116,14 @@ fn match_fused_softmax(
     // The fused kernel writes the stored output class. Walk through pure
     // dtype/contiguity wrappers around the softmax result so the kernel can
     // produce that materialized class directly.
+    let wrap = Pat::any([
+        Pat::cast(Pat::bind('x'), 'd'),
+        Pat::contiguous(Pat::bind('x')),
+        Pat::detach(Pat::bind('x')),
+    ]);
     let mut p = output;
-    loop {
-        match &kz.ops[p].op {
-            Op::Cast { x, .. } | Op::Contiguous { x } | Op::Detach { x } => p = *x,
-            _ => break,
-        }
+    while let Some(m) = kz.match_pat(kz.graph_id, p, &wrap) {
+        p = m.op('x');
     }
     let input = match_softmax(kz, p)?;
     if !producer.contains_key(&input) && !is_external_available(kz, input) {

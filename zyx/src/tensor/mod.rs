@@ -3849,26 +3849,14 @@ impl Tensor {
             return Err(ZyxError::shape_error("Repeats must be greater or equal to rank of the tensor.".into()));
         }
         let leading = repeats.len() - rank;
-        let mut x = self
-            .reshape(repeat_n(1i64, leading).chain(shape.iter().copied()).flat_map(|d| [1i64, d]))
-            .unwrap();
+        let mut x = self.reshape(repeat_n(1i64, leading).chain(shape.iter().copied()).flat_map(|d| [1i64, d])).unwrap();
         x = x
             .expand(
-                repeats
-                    .iter()
-                    .copied()
-                    .zip(repeat_n(1, leading).chain(shape.iter().copied()))
-                    .flat_map(Into::<[Dim; 2]>::into),
+                repeats.iter().copied().zip(repeat_n(1, leading).chain(shape.iter().copied())).flat_map(Into::<[Dim; 2]>::into),
             )
             .unwrap();
         x = x
-            .reshape(
-                repeats
-                    .iter()
-                    .copied()
-                    .zip(repeat_n(1, leading).chain(shape.iter().copied()))
-                    .map(|(r, d)| r * d),
-            )
+            .reshape(repeats.iter().copied().zip(repeat_n(1, leading).chain(shape.iter().copied())).map(|(r, d)| r * d))
             .unwrap();
         Ok(x)
     }

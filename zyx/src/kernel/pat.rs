@@ -4,7 +4,9 @@
 use crate::{
     DType,
     dtype::Constant,
+    graph::GraphId,
     kernel::{BOp, Kernel, MemScope, Op, OpId, RangeKind, UOp},
+    runtime::Runtime,
     scalar::{bf16, f8e4m3, f8e5m2, f16},
     shape::Dim,
 };
@@ -379,6 +381,76 @@ pub enum Pat {
         /// Reduce op, exact or bound.
         rop: PMatch<BOp>,
     },
+    /// Matches a reshape (`Op::Reshape`) whose input matches `x`.
+    Reshape {
+        /// Pattern for the input.
+        x: Box<Pat>,
+    },
+    /// Matches an expand (`Op::Expand`) whose input matches `x`.
+    Expand {
+        /// Pattern for the input.
+        x: Box<Pat>,
+    },
+    /// Matches a permute (`Op::Permute`) whose input matches `x`.
+    Permute {
+        /// Pattern for the input.
+        x: Box<Pat>,
+    },
+    /// Matches a flip (`Op::Flip`) whose input matches `x`.
+    Flip {
+        /// Pattern for the input.
+        x: Box<Pat>,
+    },
+    /// Matches a pad (`Op::Pad`) whose input matches `x`.
+    Pad {
+        /// Pattern for the input.
+        x: Box<Pat>,
+    },
+    /// Matches a narrow (`Op::Narrow`) whose input matches `x`.
+    Narrow {
+        /// Pattern for the input.
+        x: Box<Pat>,
+    },
+    /// Matches a contiguous (`Op::Contiguous`) whose input matches `x`.
+    Contiguous {
+        /// Pattern for the input.
+        x: Box<Pat>,
+    },
+    /// Matches a detach (`Op::Detach`) whose input matches `x`.
+    Detach {
+        /// Pattern for the input.
+        x: Box<Pat>,
+    },
+    /// Matches an ordering edge (`Op::After`) whose gated op matches `x`.
+    After {
+        /// Pattern for the gated op.
+        x: Box<Pat>,
+    },
+    /// Matches a device transfer (`Op::ToDevice`) whose input matches `x`.
+    ToDevice {
+        /// Pattern for the input.
+        x: Box<Pat>,
+    },
+    /// Matches a branchless select (`Op::Select`) with matching arms.
+    Select {
+        /// Pattern for the condition.
+        cond: Box<Pat>,
+        /// Pattern for the true arm.
+        if_true: Box<Pat>,
+        /// Pattern for the false arm.
+        if_false: Box<Pat>,
+    },
+    /// Matches a vector pack (`Op::Stack`) with members matching `ops`.
+    Stack {
+        /// One pattern per member.
+        ops: Box<[Pat]>,
+    },
+    /// Matches a parameter (`Op::Param`) of any kind or dtype.
+    Param,
+    /// Matches a compiled program boundary (`Op::Program`).
+    Program,
+    /// Matches a custom kernel boundary (`Op::Kernel`).
+    Kernel,
     /// Asserts the matched op's value shape: rank pinned by the entry
     /// count. Entries are evaluated over the `Dim` value itself:
     /// `Bind`/`BindConst` capture it (first sight records — concrete
@@ -938,6 +1010,81 @@ impl Pat {
     /// Matches a loop index and binds its length op (`'\0'` = unbound).
     pub fn loop_len(len: char) -> Pat {
         Pat::LoopLen { len }
+    }
+
+    /// Matches a reshape (`Op::Reshape`) of the `x` pattern.
+    pub fn reshape(x: impl Into<Pat>) -> Pat {
+        Pat::Reshape { x: Box::new(x.into()) }
+    }
+
+    /// Matches an expand (`Op::Expand`) of the `x` pattern.
+    pub fn expand(x: impl Into<Pat>) -> Pat {
+        Pat::Expand { x: Box::new(x.into()) }
+    }
+
+    /// Matches a permute (`Op::Permute`) of the `x` pattern.
+    pub fn permute(x: impl Into<Pat>) -> Pat {
+        Pat::Permute { x: Box::new(x.into()) }
+    }
+
+    /// Matches a flip (`Op::Flip`) of the `x` pattern.
+    pub fn flip(x: impl Into<Pat>) -> Pat {
+        Pat::Flip { x: Box::new(x.into()) }
+    }
+
+    /// Matches a pad (`Op::Pad`) of the `x` pattern.
+    pub fn pad(x: impl Into<Pat>) -> Pat {
+        Pat::Pad { x: Box::new(x.into()) }
+    }
+
+    /// Matches a narrow (`Op::Narrow`) of the `x` pattern.
+    pub fn narrow(x: impl Into<Pat>) -> Pat {
+        Pat::Narrow { x: Box::new(x.into()) }
+    }
+
+    /// Matches a contiguous (`Op::Contiguous`) of the `x` pattern.
+    pub fn contiguous(x: impl Into<Pat>) -> Pat {
+        Pat::Contiguous { x: Box::new(x.into()) }
+    }
+
+    /// Matches a detach (`Op::Detach`) of the `x` pattern.
+    pub fn detach(x: impl Into<Pat>) -> Pat {
+        Pat::Detach { x: Box::new(x.into()) }
+    }
+
+    /// Matches an ordering edge (`Op::After`) gating the `x` pattern.
+    pub fn after(x: impl Into<Pat>) -> Pat {
+        Pat::After { x: Box::new(x.into()) }
+    }
+
+    /// Matches a device transfer (`Op::ToDevice`) of the `x` pattern.
+    pub fn to_device(x: impl Into<Pat>) -> Pat {
+        Pat::ToDevice { x: Box::new(x.into()) }
+    }
+
+    /// Matches a branchless select (`Op::Select`) with three patterns.
+    pub fn select(cond: impl Into<Pat>, if_true: impl Into<Pat>, if_false: impl Into<Pat>) -> Pat {
+        Pat::Select { cond: Box::new(cond.into()), if_true: Box::new(if_true.into()), if_false: Box::new(if_false.into()) }
+    }
+
+    /// Matches a vector pack (`Op::Stack`) with one pattern per member.
+    pub fn stack(ops: impl IntoIterator<Item = Pat>) -> Pat {
+        Pat::Stack { ops: ops.into_iter().collect::<Box<[_]>>() }
+    }
+
+    /// Matches any parameter (`Op::Param`).
+    pub fn param() -> Pat {
+        Pat::Param
+    }
+
+    /// Matches a compiled program boundary (`Op::Program`).
+    pub fn program() -> Pat {
+        Pat::Program
+    }
+
+    /// Matches a custom kernel boundary (`Op::Kernel`).
+    pub fn kernel() -> Pat {
+        Pat::Kernel
     }
 
     /// Asserts the matched value's shape: one entry per axis —
@@ -1575,6 +1722,80 @@ impl Kernel {
                 },
                 _ => false,
             },
+            Pat::Reshape { x } => match self.at(id) {
+                Op::Reshape { x: xid, .. } => self.match_node(x, *xid, bindings),
+                _ => false,
+            },
+            Pat::Expand { x } => match self.at(id) {
+                Op::Expand { x: xid, .. } => self.match_node(x, *xid, bindings),
+                _ => false,
+            },
+            Pat::Permute { x } => match self.at(id) {
+                Op::Permute { x: xid, .. } => self.match_node(x, *xid, bindings),
+                _ => false,
+            },
+            Pat::Flip { x } => match self.at(id) {
+                Op::Flip { x: xid, .. } => self.match_node(x, *xid, bindings),
+                _ => false,
+            },
+            Pat::Pad { x } => match self.at(id) {
+                Op::Pad { x: xid, .. } => self.match_node(x, *xid, bindings),
+                _ => false,
+            },
+            Pat::Narrow { x } => match self.at(id) {
+                Op::Narrow { x: xid, .. } => self.match_node(x, *xid, bindings),
+                _ => false,
+            },
+            Pat::Contiguous { x } => match self.at(id) {
+                Op::Contiguous { x: xid } => self.match_node(x, *xid, bindings),
+                _ => false,
+            },
+            Pat::Detach { x } => match self.at(id) {
+                Op::Detach { x: xid } => self.match_node(x, *xid, bindings),
+                _ => false,
+            },
+            Pat::After { x } => match self.at(id) {
+                Op::After { x: xid, .. } => self.match_node(x, *xid, bindings),
+                _ => false,
+            },
+            Pat::ToDevice { x } => match self.at(id) {
+                Op::ToDevice { x: xid, .. } => self.match_node(x, *xid, bindings),
+                _ => false,
+            },
+            Pat::Select { cond, if_true, if_false } => match self.at(id) {
+                Op::Select { cond: c, if_true: t, if_false: f } => {
+                    let snap = bindings.clone();
+                    if self.match_node(cond, *c, bindings)
+                        && self.match_node(if_true, *t, bindings)
+                        && self.match_node(if_false, *f, bindings)
+                    {
+                        true
+                    } else {
+                        *bindings = snap;
+                        false
+                    }
+                }
+                _ => false,
+            },
+            Pat::Stack { ops } => match self.at(id) {
+                Op::Stack { ops: ids } => {
+                    if ids.len() != ops.len() {
+                        return false;
+                    }
+                    let snap = bindings.clone();
+                    for (p, &o) in ops.iter().zip(ids.iter()) {
+                        if !self.match_node(p, o, bindings) {
+                            *bindings = snap;
+                            return false;
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            },
+            Pat::Param => matches!(self.at(id), Op::Param { .. }),
+            Pat::Program => matches!(self.at(id), Op::Program { .. }),
+            Pat::Kernel => matches!(self.at(id), Op::Kernel(_)),
             Pat::Shape { of, dims } => {
                 let snap = bindings.clone();
                 if !self.match_node(of, id, bindings) {
@@ -1697,6 +1918,492 @@ fn const_eq_float(c: Constant, n: f64) -> bool {
 /// so the `as i64` conversion below is exact (no saturation edge at `MAX`).
 fn float_eq_int(v: f64, n: i64) -> bool {
     v.fract() == 0.0 && (-9223372036854775808.0..9223372036854775808.0).contains(&v) && v as i64 == n
+}
+
+impl Runtime {
+    /// Match the graph e-class `class` against `pat`. Iterates every variant
+    /// node of the class, so a pattern can match any alternative in the
+    /// e-graph; op binders record class ids.
+    pub(crate) fn match_pat(&self, gid: GraphId, class: OpId, pat: impl Borrow<Pat>) -> Option<Bindings> {
+        let mut bindings = Bindings::default();
+        if self.match_node_graph(gid, pat.borrow(), class, &mut bindings) {
+            Some(bindings)
+        } else {
+            None
+        }
+    }
+
+    /// Try every variant node of `class` against `f`, rolling back the
+    /// bindings between variants and on total failure.
+    fn try_graph_nodes(
+        &self,
+        gid: GraphId,
+        class: OpId,
+        bindings: &mut Bindings,
+        mut f: impl FnMut(&Op, &mut Bindings) -> bool,
+    ) -> bool {
+        let snap = bindings.clone();
+        for nid in self.graph_class_nodes(gid, class) {
+            *bindings = snap.clone();
+            if f(&self.ops[nid].op, bindings) {
+                return true;
+            }
+        }
+        *bindings = snap;
+        false
+    }
+
+    fn any_graph_node(&self, gid: GraphId, class: OpId, f: impl Fn(&Op) -> bool) -> bool {
+        self.graph_class_nodes(gid, class).any(|nid| f(&self.ops[nid].op))
+    }
+
+    fn graph_shape_dims(&self, gid: GraphId, class: OpId) -> Vec<Dim> {
+        self.class_shape(class)
+            .into_iter()
+            .map(|d| self.resolve_symbolic_class(gid, d).and_then(|c| c.as_dim()).unwrap_or(-1))
+            .collect()
+    }
+
+    fn match_node_graph(&self, gid: GraphId, pat: &Pat, id: OpId, bindings: &mut Bindings) -> bool {
+        if id.is_null() {
+            return match pat {
+                Pat::Bind { name, .. } => bindings.try_insert(*name, id, Binding::Op),
+                _ => false,
+            };
+        }
+        match pat {
+            Pat::Bind { name, class } => {
+                if !class.matches(self.class_dtype(id)) {
+                    return false;
+                }
+                bindings.try_insert(*name, id, Binding::Op)
+            }
+            Pat::BindConst { name, class } => {
+                if !class.matches(self.class_dtype(id)) {
+                    return false;
+                }
+                self.try_graph_nodes(gid, id, bindings, |op, bindings| match op {
+                    Op::Const(c) => {
+                        if let Some(v) = c.as_integer() {
+                            bindings.try_insert(*name, id, Binding::Int(v))
+                        } else if let Some(v) = c.as_float() {
+                            bindings.try_insert(*name, id, Binding::Float(v))
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                })
+            }
+            Pat::Const => self.any_graph_node(gid, id, |op| matches!(op, Op::Const(_))),
+            Pat::Value(v) => self.any_graph_node(gid, id, |op| matches!(op, Op::Const(c) if c == v)),
+            Pat::ConstIf(f) => self.any_graph_node(gid, id, |op| matches!(op, Op::Const(c) if f(*c))),
+            Pat::Int(n) => self.any_graph_node(gid, id, |op| matches!(op, Op::Const(c) if const_eq_int(*c, *n))),
+            Pat::Float(n) => self.any_graph_node(gid, id, |op| matches!(op, Op::Const(c) if const_eq_float(*c, *n))),
+            Pat::DimLt(n) => self.any_graph_node(gid, id, |op| matches!(op, Op::Const(c) if c.as_dim().is_some_and(|k| k < *n))),
+            Pat::DimEq(n) => self.any_graph_node(gid, id, |op| matches!(op, Op::Const(c) if c.as_dim() == Some(*n))),
+            Pat::Range => self.any_graph_node(gid, id, |op| matches!(op, Op::Range { .. })),
+            Pat::Loop => self.any_graph_node(gid, id, |op| matches!(op, Op::Loop { .. })),
+            Pat::RangeGroup { len } => self.try_graph_nodes(gid, id, bindings, |op, bindings| match op {
+                Op::Range { kind: RangeKind::Group(len_id), .. } => {
+                    *len == '\0' || bindings.try_insert(*len, *len_id, Binding::Op)
+                }
+                _ => false,
+            }),
+            Pat::RangeLocal { len } => self.try_graph_nodes(gid, id, bindings, |op, bindings| match op {
+                Op::Range { kind: RangeKind::Local(n), .. } => {
+                    *len == '\0' || bindings.try_insert(*len, id, Binding::Int(i64::from(*n)))
+                }
+                _ => false,
+            }),
+            Pat::LoopLen { len } => self.try_graph_nodes(gid, id, bindings, |op, bindings| match op {
+                Op::Loop { len: len_id } => *len == '\0' || bindings.try_insert(*len, *len_id, Binding::Op),
+                _ => false,
+            }),
+            Pat::Unroll { axis, len } => self.try_graph_nodes(gid, id, bindings, |op, bindings| match op {
+                Op::Unroll { axis: a, len: l } => {
+                    let snap = bindings.clone();
+                    let ok = (*axis == '\0' || bindings.try_insert(*axis, id, Binding::Int(i64::from(*a))))
+                        && (*len == '\0' || bindings.try_insert(*len, id, Binding::Int(i64::from(*l))));
+                    if !ok {
+                        *bindings = snap;
+                    }
+                    ok
+                }
+                _ => false,
+            }),
+            Pat::Storage { scope, dtype } => self.try_graph_nodes(gid, id, bindings, |op, bindings| match op {
+                Op::Storage { dtype: d, scope: s, .. } => {
+                    if s != scope {
+                        return false;
+                    }
+                    match dtype {
+                        PMatch::Exact(e) => *d == *e,
+                        PMatch::Bind(name) => bindings.try_insert(*name, id, Binding::Dtype(*d)),
+                    }
+                }
+                _ => false,
+            }),
+            Pat::Eq { a, b } => matches!((a.eval(bindings), b.eval(bindings)), (Some(x), Some(y)) if x == y),
+            Pat::Ne { a, b } => matches!((a.eval(bindings), b.eval(bindings)), (Some(x), Some(y)) if x != y),
+            Pat::Lt { a, b } => matches!((a.eval(bindings), b.eval(bindings)), (Some(x), Some(y)) if x < y),
+            Pat::Le { a, b } => matches!((a.eval(bindings), b.eval(bindings)), (Some(x), Some(y)) if x <= y),
+            Pat::Gt { a, b } => matches!((a.eval(bindings), b.eval(bindings)), (Some(x), Some(y)) if x > y),
+            Pat::Ge { a, b } => matches!((a.eval(bindings), b.eval(bindings)), (Some(x), Some(y)) if x >= y),
+            Pat::Unary { x, uop } => self.try_graph_nodes(gid, id, bindings, |op, bindings| match op {
+                Op::Unary { x: xid, uop: u } => match uop {
+                    PMatch::Exact(e) => *u == *e && self.match_node_graph(gid, x, *xid, bindings),
+                    PMatch::Bind(name) => {
+                        let snap = bindings.clone();
+                        if self.match_node_graph(gid, x, *xid, bindings) && bindings.try_insert(*name, id, Binding::Uop(*u)) {
+                            return true;
+                        }
+                        *bindings = snap;
+                        false
+                    }
+                },
+                _ => false,
+            }),
+            Pat::Binary { x, y, bop } => self.try_graph_nodes(gid, id, bindings, |op, bindings| match op {
+                Op::Binary { x: xid, y: yid, bop: b } => {
+                    let snap = bindings.clone();
+                    let pay_ok = match bop {
+                        PMatch::Exact(e) => *b == *e,
+                        PMatch::Bind(name) => bindings.try_insert(*name, id, Binding::Bop(*b)),
+                    };
+                    if !pay_ok {
+                        *bindings = snap;
+                        return false;
+                    }
+                    let retry = match bop {
+                        PMatch::Exact(e) => e.is_commutative(),
+                        PMatch::Bind(_) => true,
+                    };
+                    let snapped = bindings.clone();
+                    let ok = (self.match_node_graph(gid, x, *xid, bindings) && self.match_node_graph(gid, y, *yid, bindings))
+                        || (retry && {
+                            *bindings = snapped.clone();
+                            self.match_node_graph(gid, x, *yid, bindings) && self.match_node_graph(gid, y, *xid, bindings)
+                        });
+                    if !ok {
+                        *bindings = snapped;
+                    }
+                    ok
+                }
+                _ => false,
+            }),
+            Pat::Any(ps) => {
+                let snap = bindings.clone();
+                for p in ps.iter() {
+                    *bindings = snap.clone();
+                    if self.match_node_graph(gid, p, id, bindings) {
+                        return true;
+                    }
+                }
+                *bindings = snap;
+                false
+            }
+            Pat::All(ps) => {
+                let snap = bindings.clone();
+                for p in ps.iter() {
+                    if !self.match_node_graph(gid, p, id, bindings) {
+                        *bindings = snap;
+                        return false;
+                    }
+                }
+                true
+            }
+            Pat::Index { vec, idx, node } => self.try_graph_nodes(gid, id, bindings, |op, bindings| match op {
+                Op::Index { vec: vid, idx: i } => {
+                    let snap = bindings.clone();
+                    if !self.match_node_graph(gid, vec, *vid, bindings) {
+                        *bindings = snap;
+                        return false;
+                    }
+                    let Some(v) = i64::try_from(*i).ok() else {
+                        *bindings = snap;
+                        return false;
+                    };
+                    if !bindings.try_insert(*idx, id, Binding::Int(v)) {
+                        *bindings = snap;
+                        return false;
+                    }
+                    if *node != '\0' && !bindings.try_insert(*node, id, Binding::Op) {
+                        *bindings = snap;
+                        return false;
+                    }
+                    true
+                }
+                _ => false,
+            }),
+            Pat::Cast { x, dtype } => self.try_graph_nodes(gid, id, bindings, |op, bindings| match op {
+                Op::Cast { x: xid, dtype: d } => match dtype {
+                    PMatch::Exact(e) => *d == *e && self.match_node_graph(gid, x, *xid, bindings),
+                    PMatch::Bind(name) => {
+                        let snap = bindings.clone();
+                        if self.match_node_graph(gid, x, *xid, bindings) && bindings.try_insert(*name, id, Binding::Dtype(*d)) {
+                            return true;
+                        }
+                        *bindings = snap;
+                        false
+                    }
+                },
+                _ => false,
+            }),
+            Pat::Bitcast { x, dtype } => self.try_graph_nodes(gid, id, bindings, |op, bindings| match op {
+                Op::Bitcast { x: xid, dtype: d } => match dtype {
+                    PMatch::Exact(e) => *d == *e && self.match_node_graph(gid, x, *xid, bindings),
+                    PMatch::Bind(name) => {
+                        let snap = bindings.clone();
+                        if self.match_node_graph(gid, x, *xid, bindings) && bindings.try_insert(*name, id, Binding::Dtype(*d)) {
+                            return true;
+                        }
+                        *bindings = snap;
+                        false
+                    }
+                },
+                _ => false,
+            }),
+            Pat::Load { src, idx } => self.try_graph_nodes(gid, id, bindings, |op, bindings| match op {
+                Op::Load { src: s, src_idx: i, .. } => {
+                    let snap = bindings.clone();
+                    if self.match_node_graph(gid, src, *s, bindings) && self.match_node_graph(gid, idx, *i, bindings) {
+                        true
+                    } else {
+                        *bindings = snap;
+                        false
+                    }
+                }
+                _ => false,
+            }),
+            Pat::Store { dst, idx, x } => self.try_graph_nodes(gid, id, bindings, |op, bindings| match op {
+                Op::Store { dst: d, dst_idx: i, src: v } => {
+                    let snap = bindings.clone();
+                    if self.match_node_graph(gid, dst, *d, bindings)
+                        && self.match_node_graph(gid, idx, *i, bindings)
+                        && self.match_node_graph(gid, x, *v, bindings)
+                    {
+                        true
+                    } else {
+                        *bindings = snap;
+                        false
+                    }
+                }
+                _ => false,
+            }),
+            Pat::Seq { bop, leaf, widths } => {
+                if !bop.is_commutative() {
+                    return false;
+                }
+                let Pat::Index { vec: vec_pat, .. } = leaf.as_ref() else {
+                    return false;
+                };
+                let snap = bindings.clone();
+                let mut lanes: Vec<i64> = Vec::new();
+                let mut first_vec: Option<OpId> = None;
+                let mut cur = id;
+                let walked = loop {
+                    let node_bin = self.graph_class_nodes(gid, cur).find_map(|nid| match &self.ops[nid].op {
+                        Op::Binary { x, y, bop: b } if *b == *bop => Some((*x, *y)),
+                        _ => None,
+                    });
+                    let Some((x, y)) = node_bin else {
+                        break false;
+                    };
+                    let lane = |o: OpId, bindings: &mut Bindings| -> Option<(OpId, i64)> {
+                        let bsnap = bindings.clone();
+                        let mut out = None;
+                        for nid in self.graph_class_nodes(gid, o) {
+                            *bindings = bsnap.clone();
+                            if let Op::Index { vec: vid, idx } = &self.ops[nid].op
+                                && self.match_node_graph(gid, vec_pat, *vid, bindings)
+                            {
+                                out = i64::try_from(*idx).ok().map(|k| (*vid, k));
+                                break;
+                            }
+                        }
+                        if out.is_none() {
+                            *bindings = bsnap;
+                        }
+                        out
+                    };
+                    let xl = lane(x, &mut *bindings);
+                    let yl = lane(y, &mut *bindings);
+                    match (xl, yl) {
+                        (Some((vx, kx)), Some((vy, ky))) => {
+                            if vx == vy && first_vec.is_none_or(|w| w == vx) {
+                                first_vec = Some(vx);
+                                lanes.push(kx);
+                                lanes.push(ky);
+                                break true;
+                            }
+                            break false;
+                        }
+                        (Some((v, k)), None) | (None, Some((v, k))) => {
+                            if first_vec.is_some_and(|w| w != v) {
+                                break false;
+                            }
+                            first_vec = Some(v);
+                            lanes.push(k);
+                            let next = if xl.is_some() { y } else { x };
+                            let is_link = self
+                                .graph_class_nodes(gid, next)
+                                .any(|nid| matches!(&self.ops[nid].op, Op::Binary { bop: b, .. } if *b == *bop));
+                            if is_link {
+                                cur = next;
+                            } else {
+                                break false;
+                            }
+                        }
+                        (None, None) => break false,
+                    }
+                };
+                if walked
+                    && let Some(v) = first_vec
+                    && let [w] = self.graph_shape_dims(gid, v).as_slice()
+                    && let Ok(w8) = u8::try_from(*w)
+                    && widths.contains(&w8)
+                {
+                    lanes.sort_unstable();
+                    lanes.dedup();
+                    if lanes.len() == *w as usize && lanes.iter().enumerate().all(|(i, &k)| k == i as i64) {
+                        return true;
+                    }
+                }
+                *bindings = snap;
+                false
+            }
+            Pat::Reduce { x, rop } => self.try_graph_nodes(gid, id, bindings, |op, bindings| match op {
+                Op::Reduce { x: xid, rop: r, .. } => match rop {
+                    PMatch::Exact(e) => *r == *e && self.match_node_graph(gid, x, *xid, bindings),
+                    PMatch::Bind(name) => {
+                        let snap = bindings.clone();
+                        if self.match_node_graph(gid, x, *xid, bindings) && bindings.try_insert(*name, id, Binding::Bop(*r)) {
+                            return true;
+                        }
+                        *bindings = snap;
+                        false
+                    }
+                },
+                _ => false,
+            }),
+            Pat::Reshape { x } => self.try_graph_nodes(gid, id, bindings, |op, bindings| match op {
+                Op::Reshape { x: xid, .. } => self.match_node_graph(gid, x, *xid, bindings),
+                _ => false,
+            }),
+            Pat::Expand { x } => self.try_graph_nodes(gid, id, bindings, |op, bindings| match op {
+                Op::Expand { x: xid, .. } => self.match_node_graph(gid, x, *xid, bindings),
+                _ => false,
+            }),
+            Pat::Permute { x } => self.try_graph_nodes(gid, id, bindings, |op, bindings| match op {
+                Op::Permute { x: xid, .. } => self.match_node_graph(gid, x, *xid, bindings),
+                _ => false,
+            }),
+            Pat::Flip { x } => self.try_graph_nodes(gid, id, bindings, |op, bindings| match op {
+                Op::Flip { x: xid, .. } => self.match_node_graph(gid, x, *xid, bindings),
+                _ => false,
+            }),
+            Pat::Pad { x } => self.try_graph_nodes(gid, id, bindings, |op, bindings| match op {
+                Op::Pad { x: xid, .. } => self.match_node_graph(gid, x, *xid, bindings),
+                _ => false,
+            }),
+            Pat::Narrow { x } => self.try_graph_nodes(gid, id, bindings, |op, bindings| match op {
+                Op::Narrow { x: xid, .. } => self.match_node_graph(gid, x, *xid, bindings),
+                _ => false,
+            }),
+            Pat::Contiguous { x } => self.try_graph_nodes(gid, id, bindings, |op, bindings| match op {
+                Op::Contiguous { x: xid } => self.match_node_graph(gid, x, *xid, bindings),
+                _ => false,
+            }),
+            Pat::Detach { x } => self.try_graph_nodes(gid, id, bindings, |op, bindings| match op {
+                Op::Detach { x: xid } => self.match_node_graph(gid, x, *xid, bindings),
+                _ => false,
+            }),
+            Pat::After { x } => self.try_graph_nodes(gid, id, bindings, |op, bindings| match op {
+                Op::After { x: xid, .. } => self.match_node_graph(gid, x, *xid, bindings),
+                _ => false,
+            }),
+            Pat::ToDevice { x } => self.try_graph_nodes(gid, id, bindings, |op, bindings| match op {
+                Op::ToDevice { x: xid, .. } => self.match_node_graph(gid, x, *xid, bindings),
+                _ => false,
+            }),
+            Pat::Select { cond, if_true, if_false } => self.try_graph_nodes(gid, id, bindings, |op, bindings| match op {
+                Op::Select { cond: c, if_true: t, if_false: f } => {
+                    let snap = bindings.clone();
+                    if self.match_node_graph(gid, cond, *c, bindings)
+                        && self.match_node_graph(gid, if_true, *t, bindings)
+                        && self.match_node_graph(gid, if_false, *f, bindings)
+                    {
+                        true
+                    } else {
+                        *bindings = snap;
+                        false
+                    }
+                }
+                _ => false,
+            }),
+            Pat::Stack { ops } => self.try_graph_nodes(gid, id, bindings, |op, bindings| match op {
+                Op::Stack { ops: ids } => {
+                    if ids.len() != ops.len() {
+                        return false;
+                    }
+                    let snap = bindings.clone();
+                    for (p, &o) in ops.iter().zip(ids.iter()) {
+                        if !self.match_node_graph(gid, p, o, bindings) {
+                            *bindings = snap;
+                            return false;
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            }),
+            Pat::Param => self.any_graph_node(gid, id, |op| matches!(op, Op::Param { .. })),
+            Pat::Program => self.any_graph_node(gid, id, |op| matches!(op, Op::Program { .. })),
+            Pat::Kernel => self.any_graph_node(gid, id, |op| matches!(op, Op::Kernel(_))),
+            Pat::Shape { of, dims } => {
+                let snap = bindings.clone();
+                if !self.match_node_graph(gid, of, id, bindings) {
+                    *bindings = snap;
+                    return false;
+                }
+                let shape = self.graph_shape_dims(gid, id);
+                if shape.len() != dims.len() {
+                    *bindings = snap;
+                    return false;
+                }
+                for (d, e) in shape.iter().zip(dims.iter()) {
+                    let mut stack = vec![e];
+                    let mut ok = true;
+                    while let Some(p) = stack.pop() {
+                        let pass = match p {
+                            Pat::Bind { name, .. } | Pat::BindConst { name, .. } => {
+                                bindings.try_insert(*name, id, Binding::Int(*d))
+                            }
+                            Pat::Int(n) => *n == -1 || *n == *d,
+                            Pat::Value(c) => const_eq_int(*c, *d),
+                            Pat::DimEq(v) => *d >= 0 && *d == *v,
+                            Pat::DimLt(v) => *d >= 0 && *d < *v,
+                            Pat::All(ps) => {
+                                stack.extend(ps.iter());
+                                true
+                            }
+                            _ => false,
+                        };
+                        if !pass {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        *bindings = snap;
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+    }
 }
 
 #[cfg(test)]

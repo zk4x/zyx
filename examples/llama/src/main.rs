@@ -253,11 +253,11 @@ impl TextGeneration {
             }
         }
         match measured {
-            Some(started) => println!(
+            Some(started) if generated_tokens > 3 => println!(
                 "\n{generated_tokens} tokens generated ({:.2} token/s)",
-                generated_tokens as f64 / started.elapsed().as_secs_f64()
+                (generated_tokens - 3) as f64 / started.elapsed().as_secs_f64()
             ),
-            None => println!("\n{generated_tokens} tokens generated"),
+            _ => println!("\n{generated_tokens} tokens generated"),
         }
         Ok(())
     }

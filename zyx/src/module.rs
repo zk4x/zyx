@@ -34,10 +34,7 @@ pub trait Module {
         Self: Sized,
     {
         let (metadata, tensors) = Tensor::load_gguf(path)?;
-        let dev = Dev::all()
-            .into_iter()
-            .find(|d| !matches!(d, Dev::C | Dev::Host))
-            .unwrap_or(Dev::C);
+        let dev = Dev::all().into_iter().find(|d| !matches!(d, Dev::C | Dev::Host)).unwrap_or(Dev::C);
         let mut cache = HashMap::new();
         Self::__from_gguf_parts(&metadata, &tensors, "", dev, &mut cache)
     }

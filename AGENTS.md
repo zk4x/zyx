@@ -63,10 +63,6 @@
 - Never start a run whose code path is suspect "to get data anyway". If
   the path is not proven, the answer is the proof, not the run.
 
-## Session start
-- FIRST tool call: `rust_analyzer_rust_analyzer_set_workspace`
-  (workspace: `/home/x/Dev/rust/zyx/zyx`).
-
 ## Delivery: one ordered list, no partial output
 - A tick is a claim about BEHAVIOUR, never about the diff. Run the item's
   own done-condition and put the evidence beside the tick (command +
