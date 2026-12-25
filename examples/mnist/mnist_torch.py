@@ -55,11 +55,10 @@ def main():
     n_train = train_x.shape[0]
 
     net = MnistNet().to(device)
-    net.compile(mode="reduce-overhead")
     optimizer = torch.optim.SGD(net.parameters(), lr=0.01, momentum=0.9, nesterov=False)
 
     def train_step(samples):
-        optimizer.zero_grad()
+        optimizer.zero_grad(set_to_none=False)
         x = train_x[samples]
         y = train_y[samples]
         logits = net(x)
@@ -73,14 +72,39 @@ def main():
         # Host draw + upload, exactly like `Tensor::randint(..).to(dev)` in zyx.
         return torch.from_numpy(np.random.randint(0, n_train, size=BATCH, dtype=np.int64)).to(device)
 
-    # Warm-up step: creates the optimizer state and captures the compiled step.
-    train_step(draw())
+    if device.type == "cuda":
+        # Capture the whole training step (indexing, forward, loss, backward,
+        # optimizer update) in one CUDA graph and replay it every step.
+        samples = torch.empty(BATCH, dtype=torch.long, device=device)
+        for _ in range(2):
+            samples.copy_(draw(), non_blocking=False)
+            train_step(samples)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            loss = train_step(samples)
+
+        def run_step():
+            host = torch.from_numpy(np.random.randint(0, n_train, size=BATCH, dtype=np.int64))
+            samples.copy_(host, non_blocking=False)
+            graph.replay()
+            return loss
+
+    else:
+        net.compile(mode="reduce-overhead")
+
+        def run_step():
+            loss = train_step(draw())
+            return loss
+
+    # Warm-up step outside the timed loop, matching zyx's warm-up.
+    run_step()
 
     total_ms = 0.0
     count = 0
     for step in range(1, STEPS + 1):
         now = time.perf_counter()
-        loss = train_step(draw())
+        loss = run_step()
         elapsed_ms = (time.perf_counter() - now) * 1000.0
         if step >= 100:
             total_ms += elapsed_ms

@@ -262,11 +262,19 @@ AGENT=1 cargo test --test 26_qwen_matmul -- --nocapture
 
 | Model | CPU | GPU | Backend | Step Time |
 |-------|-----|-----|---------|-----------|
-| MnistNet | i3-12100F / 64GB | RTX 2060 / 12GB | zyx-0.17 (CUDA PTX, frozen tape, 1000 launches/kernel) | 0.216ms |
-| MnistNet | i3-12100F / 64GB | RTX 2060 / 12GB | zyx-0.17 (CUDA PTX, frozen tape, 50 launches/kernel) | 0.242ms |
-| MnistNet | i3-12100F / 64GB | RTX 2060 / 12GB | torch-2.11.0 (CUDA, `compile(mode="reduce-overhead")`) | 0.745ms |
+| MnistNet | i3-12100F / 64GB | RTX 2060 / 12GB | zyx-0.17 (`ZYX_DEV=c`, frozen tape) | 0.813 ms (0.728–0.926) |
+| MnistNet | i3-12100F / 64GB | RTX 2060 / 12GB | zyx-0.17 (`ZYX_DEV=cuda`, frozen tape) | 0.155 ms (0.154–0.161) |
+| MnistNet | i3-12100F / 64GB | RTX 2060 / 12GB | torch-2.11.0 (CPU, `compile(mode="reduce-overhead")`) | 0.776 ms (0.754–0.794) |
+| MnistNet | i3-12100F / 64GB | RTX 2060 / 12GB | torch-2.11.0 (CUDA, full-step `torch.cuda.CUDAGraph`) | 0.167 ms (0.162–0.171) |
 | MnistNet | i3-12100F / 64GB | RTX 2060 / 12GB | tinygrad-0.11.0 pip (CUDA, `TinyJit`, `BEAM=1`) | 2.913ms |
 | MnistNet | i3-12100F / 64GB | RTX 2060 / 12GB | tinygrad main `31aeb20be` (CUDA, `TinyJit`, `BEAM=10`) | 2.943ms |
+
+The zyx and torch rows are the median of three runs (range in parentheses),
+measured after the same host draw + upload per step. Torch now captures the
+entire training step — `zero_grad`, indexing, forward, one-hot cross-entropy,
+backward, and `optimizer.step()` — in one CUDA graph, matching zyx's
+whole-step frozen-tape replay. With both replaying the whole step, zyx is
+slightly faster on CUDA; on CPU they are within measurement noise.
 
 ## Harness
 
@@ -275,8 +283,9 @@ All three run the same loop so the numbers compare directly:
 - 200 steps, batch 128, indices drawn on the host and uploaded per step
   (`Tensor::randint(..).to(dev)` / `train_x[samples]`),
 - one-hot cross entropy, SGD `lr=0.01, momentum=0.9`, `nesterov=False`,
-- a warm-up step before timing (optimizer state must exist; it is also what
-  triggers PT2's cudagraph capture and zyx's `Tape::freeze`),
+- a warm-up step before timing (optimizer state must exist; on CUDA Torch also
+  warms up twice, then captures the whole step in `torch.cuda.CUDAGraph`; zyx
+  traces and freezes the step with `Tape::freeze`),
 - `loss.item()` only on the steps that print, and *outside* the timed window,
 - average reported over steps 100-200, three decimals.
 
@@ -286,10 +295,23 @@ All three run the same loop so the numbers compare directly:
 | `examples/mnist/mnist_torch.py` | torch |
 | `examples/mnist/mnist_tinygrad.py` | tinygrad |
 
+```bash
+cd examples/mnist
+ZYX_DEV=c ../target/release/mnist
+ZYX_DEV=cuda ../target/release/mnist
+
+cd examples
+python3.12 mnist/mnist_torch.py cpu
+python3.12 mnist/mnist_torch.py cuda
+```
+
 zyx traces one step, freezes it (`Tape::freeze`, `samples` as the only replay
-input, dataset and optimizer state captured), then replays. Host-side replay
-cost is 0.037ms/step measured with `ZYX_DRY_RUN=1`; the remaining time is CUDA
-graph submission plus device execution.
+input, dataset and optimizer state captured), then replays via its cached
+CUDA graph. Host-side replay cost is 0.037ms/step measured with
+`ZYX_DRY_RUN=1`; the remaining time is CUDA graph submission plus device
+execution. Torch's CUDA path captures the same whole step in one
+`torch.cuda.CUDAGraph`; its CPU path continues to compile only the network
+forward with `mode="reduce-overhead"`.
 
 ## Kernel-level (MnistNet, batch 128)
 
@@ -320,10 +342,9 @@ tinygrad's 7.3x larger search (BEAM=1 -> BEAM=10) produced no step-time change
 
 ## Notes
 
-- zyx's frozen plan re-records its CUDA graph every step: the fast tier
-  requires identical node pointers, and 36 of 85 pointers move between replays
-  (fresh sample upload + fresh output placements). That is ~0.1ms/step of host
-  submission that a stable-buffer plan would remove.
+- zyx's CUDA graph is built once and its kernel nodes are patched in place
+  with `cuGraphExecKernelNodeSetParams` when scalar arguments or buffer
+  pointers change, instead of recapturing/updating the whole graph per step.
 - `loss.item()` inside the timed window costs ~36us on that step; the harness
   above keeps it outside.
 - tinygrad's step is jitted end to end (`JIT=0` is 91ms/step vs 2.9ms with
