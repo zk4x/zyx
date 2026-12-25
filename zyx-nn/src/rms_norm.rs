@@ -11,6 +11,7 @@ pub struct RMSNorm {
     /// weight
     pub weight: Tensor,
     /// small value to avoid division by zero
+    #[gguf("attention.layer_norm_rms_epsilon", default = 1e-6)]
     pub eps: f64,
 }
 

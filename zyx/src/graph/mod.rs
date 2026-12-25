@@ -15,9 +15,11 @@ use crate::{
     shape::Dim,
 };
 
+mod attention;
 mod autograd;
 mod graph;
 mod kernelizer;
+mod softmax;
 
 pub(crate) use graph::{Graph, GraphId, GraphKind, Leaf, OpNode};
 pub(crate) use kernelizer::{JitKernelId, Kernelizer};
@@ -279,12 +281,14 @@ impl Runtime {
                     if WITHOUT_KERNELS && !inputs.contains(&cid) {
                         continue;
                     }
-                    let Op::Stack { ref ops } = self.ops[kin].op else {
-                        unreachable!()
-                    };
-                    for p in ops.iter() {
-                        if *p != cid && !deps.contains(p) && !(WITHOUT_KERNELS && inputs.contains(p)) {
-                            deps.push(*p);
+                    if !kin.is_null() {
+                        let Op::Stack { ref ops } = self.ops[kin].op else {
+                            unreachable!()
+                        };
+                        for p in ops.iter() {
+                            if *p != cid && !deps.contains(p) && !(WITHOUT_KERNELS && inputs.contains(p)) {
+                                deps.push(*p);
+                            }
                         }
                     }
                 }
@@ -326,12 +330,14 @@ impl Runtime {
         for nid in self.graph_class_nodes(gid, cid) {
             match self.ops[nid].op {
                 Op::Program { inputs, .. } => {
-                    let Op::Stack { ref ops } = self.ops[inputs].op else {
-                        unreachable!()
-                    };
-                    for p in ops.iter() {
-                        if *p != cid && !kdeps.contains(p) {
-                            kdeps.push(*p);
+                    if !inputs.is_null() {
+                        let Op::Stack { ref ops } = self.ops[inputs].op else {
+                            unreachable!()
+                        };
+                        for p in ops.iter() {
+                            if *p != cid && !kdeps.contains(p) {
+                                kdeps.push(*p);
+                            }
                         }
                     }
                 }
@@ -528,10 +534,14 @@ impl Runtime {
             }
             Op::Store { dst, .. } => self.class_rank(*dst),
             Op::Program { outputs, .. } => {
-                let Op::Stack { ref ops } = self.ops[*outputs].op else {
-                    unreachable!("shape: kernel outputs must be a Stack class")
-                };
-                self.class_rank(ops[0])
+                if outputs.is_null() {
+                    0
+                } else {
+                    let Op::Stack { ref ops } = self.ops[*outputs].op else {
+                        unreachable!("shape: kernel outputs must be a Stack class")
+                    };
+                    self.class_rank(ops[0])
+                }
             }
             Op::Kernel(inner) => {
                 let (_, shape, _) =
@@ -634,6 +644,9 @@ impl Runtime {
             }
             Op::Store { dst, .. } => self.class_shape(*dst),
             Op::Program { outputs, .. } => {
+                if outputs.is_null() {
+                    return Vec::new();
+                }
                 let Op::Stack { ref ops } = self.ops[*outputs].op else {
                     unreachable!("shape: kernel outputs must be a Stack class")
                 };
@@ -674,6 +687,9 @@ impl Runtime {
             Op::Bitcast { dtype, .. } => *dtype,
             Op::Store { dst, .. } => self.class_dtype(*dst),
             Op::Program { outputs, .. } => {
+                if outputs.is_null() {
+                    panic!("dtype: Program has no outputs");
+                }
                 let Op::Stack { ref ops } = self.ops[*outputs].op else {
                     unreachable!("dtype: kernel outputs must be a Stack class")
                 };
@@ -763,17 +779,23 @@ impl Runtime {
             };
             let dev_pool = device_id.pool();
             if let Op::Program { outputs, .. } = self.ops[nid].op {
-                let Op::Stack { ref ops } = self.ops[outputs].op else {
-                    unreachable!()
-                };
-                for &oc in ops {
-                    pool_of.insert(oc, dev_pool);
+                if !outputs.is_null() {
+                    let Op::Stack { ref ops } = self.ops[outputs].op else {
+                        unreachable!()
+                    };
+                    for &oc in ops {
+                        pool_of.insert(oc, dev_pool);
+                    }
                 }
             }
-            let Op::Stack { ref ops } = self.ops[inputs].op else {
-                unreachable!("add_memory_ops: kernel inputs must be a Stack class")
+            let inputs: Vec<OpId> = if inputs.is_null() {
+                Vec::new()
+            } else {
+                let Op::Stack { ref ops } = self.ops[inputs].op else {
+                    unreachable!("add_memory_ops: kernel inputs must be a Stack class")
+                };
+                ops.to_vec()
             };
-            let inputs: Vec<OpId> = ops.to_vec();
             let mut new_inputs: Option<Vec<OpId>> = None;
             for (i, &input_cid) in inputs.iter().enumerate() {
                 if pool_of.get(&input_cid) == Some(&dev_pool) {
@@ -798,7 +820,11 @@ impl Runtime {
                 }
             }
             if let Some(new_inputs) = new_inputs {
-                let stack = self.push_op(Op::Stack { ops: new_inputs.into_boxed_slice() });
+                let stack = if new_inputs.is_empty() {
+                    OpId::NULL
+                } else {
+                    self.push_op(Op::Stack { ops: new_inputs.into_boxed_slice() })
+                };
                 if let Op::Program { inputs: node_inputs, .. } = &mut self.ops[nid].op {
                     *node_inputs = stack;
                 }
@@ -839,14 +865,23 @@ impl Runtime {
                 let (time, pool, inputs, outputs) = match &self.ops[nid].op {
                     Op::Program { inputs, outputs, info, .. } => {
                         let time = info.1;
-                        let Op::Stack { ref ops } = self.ops[*inputs].op else {
-                            unreachable!("extract: kernel inputs must be a Stack class")
+                        let ins = if inputs.is_null() {
+                            Vec::new()
+                        } else {
+                            let Op::Stack { ref ops } = self.ops[*inputs].op else {
+                                unreachable!("extract: kernel inputs must be a Stack class")
+                            };
+                            ops.to_vec()
                         };
-                        let ins = ops.to_vec();
-                        let Op::Stack { ref ops } = self.ops[*outputs].op else {
-                            unreachable!("extract: kernel outputs must be a Stack class")
+                        let outs = if outputs.is_null() {
+                            Vec::new()
+                        } else {
+                            let Op::Stack { ref ops } = self.ops[*outputs].op else {
+                                unreachable!("extract: kernel outputs must be a Stack class")
+                            };
+                            ops.to_vec()
                         };
-                        (time, Some(info.0.dev.pool()), ins, ops.to_vec())
+                        (time, Some(info.0.dev.pool()), ins, outs)
                     }
                     Op::ToDevice { x, device, .. } => {
                         let outputs = vec![self.ops[nid].class_of];
@@ -1206,10 +1241,12 @@ impl Runtime {
                     if let Some(nid) = producer[cid.0 as usize] {
                         match &self.ops[nid].op {
                             Op::Program { inputs, .. } => {
-                                let Op::Stack { ref ops } = self.ops[*inputs].op else {
-                                    unreachable!("extract: kernel inputs must be a Stack class")
-                                };
-                                stack.extend(ops.iter().copied())
+                                if !inputs.is_null() {
+                                    let Op::Stack { ref ops } = self.ops[*inputs].op else {
+                                        unreachable!("extract: kernel inputs must be a Stack class")
+                                    };
+                                    stack.extend(ops.iter().copied());
+                                }
                             }
                             Op::ToDevice { x, .. } => stack.push(*x),
                             _ => {}

@@ -15,24 +15,10 @@
 //! through [`Module::set_params`] with no renaming step.
 
 use std::collections::HashMap;
-use std::path::Path;
 
-use zyx::{DType, Dev, FrozenTape, Module, Tape, Tensor, ZyxError};
+use zyx::{DType, FrozenTape, Module, Tape, Tensor};
 use zyx_derive::{gguf, Module};
 use zyx_nn::{DecoderBlock, Embedding, Linear, RMSNorm, RopeScaling};
-
-/// The device the weights are moved to once, at load. Leaving them in the
-/// mmap'd disk pool makes the frozen plan stage every weight again on every
-/// replay (a disk->device copy node per tensor per step), which is ~2 s per
-/// token against ~32 ms of kernels. `ZYX_LLAMA_DEVICE` overrides the pick
-/// (e.g. `cuda:0`, `c`, `vulkan:0`); by default the first available non-CPU
-/// device is used.
-fn compute_device() -> Dev {
-    Dev::all()
-        .into_iter()
-        .find(|d| !matches!(d, Dev::C))
-        .unwrap_or(Dev::C)
-}
 
 /// Model hyperparameters, built from the checkpoint's own GGUF metadata.
 ///
@@ -112,6 +98,7 @@ pub struct Llama {
     token_embd: Embedding,
     blk: Vec<DecoderBlock>,
     output_norm: RMSNorm,
+    #[gguf(alias = "token_embd")]
     output: Linear,
     /// Traced steps, one per sequence length, replayed afterwards.
     ///
@@ -119,6 +106,7 @@ pub struct Llama {
     /// end-to-end time (~2 s per step against ~32 ms of GPU work at decode).
     /// The token buffer and the two position variables are rebound per replay.
     #[no_param]
+    #[gguf(skip, default = HashMap::new())]
     plans: HashMap<i64, FrozenTape>,
 }
 
@@ -169,48 +157,6 @@ impl Llama {
             output,
             plans: std::collections::HashMap::new(),
         }
-    }
-
-    /// Loads a GGUF checkpoint and binds it into a skeleton keyed by the file's
-    /// own tensor names.
-    ///
-    /// # Errors
-    ///
-    /// Errors if the file is not a readable GGUF, if a required metadata key
-    /// is missing, or if a per-layer metadata value is not uniform (the model
-    /// has one value for all layers).
-    pub fn from_gguf(
-        path: impl AsRef<Path>,
-        dtype: DType,
-        max_context: usize,
-    ) -> Result<Self, ZyxError> {
-        let (metadata, mut tensors) = Tensor::load_gguf(path)?;
-        // A tied checkpoint has no separate output projection.
-        let tie_word_embeddings = !tensors.contains_key("output.weight");
-        let cfg = LlamaConfig::from_gguf(&metadata, tie_word_embeddings, max_context)?;
-        // The GGUF is mmap'd, so every weight starts in the disk pool. The
-        // plan stages a disk-pool value with a copy node, and replay runs
-        // that copy again on every step: the first trace measured ~8.8 GB of
-        // weight uploads per token, ~2 s of the 2.05 s step, against ~32 ms of
-        // kernels. Moving the weights once here (the same fix as the MNIST
-        // example's dataset) leaves the plan with device-resident leaves.
-        let dev = compute_device();
-        for weight in tensors.values_mut() {
-            *weight = weight.to(dev)?;
-        }
-        let mut model = Self::new(&cfg, dtype);
-        model.set_params(&mut tensors);
-        if cfg.tie_word_embeddings {
-            model.output.weight = model.token_embd.weight.clone();
-        }
-        // llama.cpp runs the norms on the f32 residual stream whatever the
-        // matmul dtype is; the GGUF already stores the norm weights f32.
-        model.output_norm.weight = model.output_norm.weight.cast(DType::F32);
-        for block in &mut model.blk {
-            block.attn_norm.weight = block.attn_norm.weight.cast(DType::F32);
-            block.ffn_norm.weight = block.ffn_norm.weight.cast(DType::F32);
-        }
-        Ok(model)
     }
 
     /// Every tensor gets the shape the GGUF checkpoint has, at `dtype`, filled

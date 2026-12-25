@@ -60,10 +60,485 @@ use syn::{parse_macro_input, Data, DataStruct, DeriveInput};
 /// - `Vec<T>` where `T: Module` (and `T` is not `Tensor`) — walked element by
 ///   element, labelled `field.{index}`. A `Vec<T>` field of a type that is
 ///   neither `Tensor` nor `Module` is a compile error, never a silent skip.
-#[proc_macro_derive(Module, attributes(no_param))]
+#[proc_macro_derive(Module, attributes(no_param, gguf))]
 pub fn module_derive(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     derive_module(&input)
+}
+
+struct ModuleGgufAttr {
+    skip: bool,
+    key: Option<String>,
+    default: Option<syn::Expr>,
+    group: Option<String>,
+    gate: Option<String>,
+    alias: Option<String>,
+}
+
+fn module_gguf_attr(attrs: &[syn::Attribute]) -> syn::Result<Option<ModuleGgufAttr>> {
+    let Some(attr) = attrs.iter().find(|a| a.path().is_ident("gguf")) else {
+        return Ok(None);
+    };
+    let mut out = ModuleGgufAttr {
+        skip: false,
+        key: None,
+        default: None,
+        group: None,
+        gate: None,
+        alias: None,
+    };
+    if matches!(&attr.meta, syn::Meta::Path(_)) {
+        return Ok(Some(out));
+    }
+    let args = attr.parse_args_with(
+        syn::punctuated::Punctuated::<GgufArg, syn::Token![,]>::parse_terminated,
+    )?;
+    for arg in args {
+        match arg {
+            GgufArg::Key(lit) => out.key = Some(lit.value()),
+            GgufArg::Default(expr) => out.default = Some(expr),
+            GgufArg::Skip => out.skip = true,
+            GgufArg::Group(lit) => out.group = Some(lit.value()),
+            GgufArg::Gate(lit) => out.gate = Some(lit.value()),
+            GgufArg::Alias(lit) => out.alias = Some(lit.value()),
+        }
+    }
+    Ok(Some(out))
+}
+
+fn vec_elem_any(ty: &syn::Type) -> Option<&syn::Type> {
+    let syn::Type::Path(type_path) = ty else {
+        return None;
+    };
+    let segment = type_path.path.segments.last()?;
+    if segment.ident != "Vec" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
+        return None;
+    };
+    args.args.iter().find_map(|arg| match arg {
+        syn::GenericArgument::Type(ty) => Some(ty),
+        _ => None,
+    })
+}
+
+fn type_is_default_scalar(ty: &syn::Type) -> bool {
+    match ty {
+        syn::Type::Tuple(_) | syn::Type::Array(_) | syn::Type::Reference(_) => true,
+        syn::Type::Path(_) => matches!(
+            quote!(#ty).to_string().as_str(),
+            "f32" | "f64" | "i64" | "i32" | "u64" | "u32" | "usize" | "bool" | "String"
+        ),
+        _ => false,
+    }
+}
+
+enum ModuleFieldLoad {
+    Tensor { alias: Option<String> },
+    OptionTensor { alias: Option<String> },
+    NestedModule { ty: syn::Type, alias: Option<String> },
+    VecModule { ty: syn::Type },
+    Expr(syn::Expr),
+    MetadataKey { suffix: String, default: Option<syn::Expr>, ty: syn::Type },
+    MetadataGroup { inner: syn::Type, group: String, gate: String, default: Option<syn::Expr> },
+    DefaultInit,
+    Unsupported,
+}
+
+fn metadata_accessor(ty: &syn::Type) -> Option<proc_macro2::TokenStream> {
+    match quote!(#ty).to_string().as_str() {
+        "i64" => Some(quote!(metadata.int(&__key)?)),
+        "Option < i64 >" => Some(quote!(metadata.opt_int(&__key)?)),
+        "f64" => Some(quote!(metadata.float(&__key)?)),
+        "Option < f64 >" => Some(quote!(metadata.opt_float(&__key)?)),
+        "f32" => Some(quote!(metadata.float(&__key)? as f32)),
+        "Option < f32 >" => Some(quote!(metadata.opt_float(&__key)?.map(|v| v as f32))),
+        "bool" => Some(quote!(metadata.bool(&__key)?)),
+        "Option < bool >" => Some(quote!(metadata.opt_bool(&__key)?)),
+        "usize" => Some(quote!(metadata.usize(&__key)?)),
+        "Option < usize >" => Some(quote!(metadata.opt_usize(&__key)?)),
+        "String" => Some(quote!(metadata.str(&__key)?.to_string())),
+        "& str" | "& 'static str" => Some(quote!(metadata.str(&__key)?.to_string())),
+        _ => None,
+    }
+}
+
+fn module_gguf_parts(input: &DeriveInput) -> proc_macro2::TokenStream {
+    let fields = match &input.data {
+        Data::Struct(DataStruct { fields, .. }) => fields,
+        _ => return quote!(),
+    };
+    let mut field_names = Vec::new();
+    let mut field_loads = Vec::new();
+    let mut needs_metadata = false;
+    let mut needs_marker = false;
+    let mut unsupported = false;
+    for field in fields.iter() {
+        let Some(name) = &field.ident else {
+            unsupported = true;
+            continue;
+        };
+        let ty = &field.ty;
+        let no_param = has_no_param_attr(&field.attrs);
+        let attr = match module_gguf_attr(&field.attrs) {
+            Ok(attr) => attr,
+            Err(error) => return error.to_compile_error(),
+        };
+        field_names.push(name.clone());
+        let load = if let Some(attr) = attr {
+            if attr.skip {
+                let Some(default) = attr.default else {
+                    unsupported = true;
+                    field_loads.push((name.clone(), ty.clone(), ModuleFieldLoad::Unsupported));
+                    continue;
+                };
+                ModuleFieldLoad::Expr(default)
+            } else if let (Some(group), Some(gate)) = (attr.group, attr.gate) {
+                let Some(inner) = option_inner(ty).cloned() else {
+                    unsupported = true;
+                    field_loads.push((name.clone(), ty.clone(), ModuleFieldLoad::Unsupported));
+                    continue;
+                };
+                needs_metadata = true;
+                ModuleFieldLoad::MetadataGroup {
+                    inner,
+                    group,
+                    gate,
+                    default: attr.default,
+                }
+            } else if let Some(suffix) = attr.key {
+                if metadata_accessor(ty).is_none() {
+                    unsupported = true;
+                    field_loads.push((name.clone(), ty.clone(), ModuleFieldLoad::Unsupported));
+                    continue;
+                }
+                needs_metadata = true;
+                ModuleFieldLoad::MetadataKey {
+                    suffix,
+                    default: attr.default,
+                    ty: ty.clone(),
+                }
+            } else if let Some(alias) = attr.alias {
+                let ty_s = quote!(#ty).to_string();
+                if ty_s == "Tensor" {
+                    ModuleFieldLoad::Tensor { alias: Some(alias) }
+                } else if ty_s == "Option < Tensor >" {
+                    ModuleFieldLoad::OptionTensor { alias: Some(alias) }
+                } else {
+                    needs_marker = true;
+                    ModuleFieldLoad::NestedModule {
+                        ty: ty.clone(),
+                        alias: Some(alias),
+                    }
+                }
+            } else if let Some(suffix) = attr.key {
+                let _ = suffix;
+                ModuleFieldLoad::Unsupported
+            } else {
+                ModuleFieldLoad::Unsupported
+            }
+        } else {
+            let ty_s = quote!(#ty).to_string();
+            if ty_s == "Tensor" {
+                if no_param {
+                    ModuleFieldLoad::Unsupported
+                } else {
+                    ModuleFieldLoad::Tensor { alias: None }
+                }
+            } else if ty_s == "Option < Tensor >" {
+                if no_param {
+                    ModuleFieldLoad::Unsupported
+                } else {
+                    ModuleFieldLoad::OptionTensor { alias: None }
+                }
+            } else if let Some(elem) = vec_elem_any(ty) {
+                if quote!(#elem).to_string() == "Tensor" {
+                    ModuleFieldLoad::Unsupported
+                } else {
+                    needs_marker = true;
+                    ModuleFieldLoad::VecModule { ty: elem.clone() }
+                }
+            } else if type_is_default_scalar(ty) {
+                ModuleFieldLoad::DefaultInit
+            } else if matches!(ty, syn::Type::BareFn(_)) {
+                ModuleFieldLoad::Unsupported
+            } else {
+                needs_marker = true;
+                ModuleFieldLoad::NestedModule {
+                    ty: ty.clone(),
+                    alias: None,
+                }
+            }
+        };
+        if matches!(load, ModuleFieldLoad::Unsupported) {
+            unsupported = true;
+        }
+        field_loads.push((name.clone(), ty.clone(), load));
+    }
+    if unsupported {
+        return quote! {
+            fn __from_gguf_parts(
+                metadata: &::zyx::GGUFMetadata,
+                tensors: &::std::collections::HashMap<String, ::zyx::Tensor>,
+                prefix: &str,
+                dev: ::zyx::Dev,
+                cache: &mut ::std::collections::HashMap<String, ::zyx::Tensor>,
+            ) -> ::core::result::Result<Self, ::zyx::ZyxError> {
+                let _ = (metadata, tensors, prefix, dev, cache);
+                Err(::zyx::ZyxError::parse_error(
+                    format!("Module::from_gguf is not supported for `{}`", stringify!(#input)).into(),
+                ))
+            }
+        };
+    }
+    let marker_items = if needs_marker {
+        quote! {
+            trait __GgufFieldLoad: Sized {
+                fn __from_gguf_field(
+                    metadata: &::zyx::GGUFMetadata,
+                    tensors: &::std::collections::HashMap<String, ::zyx::Tensor>,
+                    prefix: &str,
+                    dev: ::zyx::Dev,
+                    cache: &mut ::std::collections::HashMap<String, ::zyx::Tensor>,
+                ) -> ::core::result::Result<Self, ::zyx::ZyxError> {
+                    let _ = (metadata, tensors, prefix, dev, cache);
+                    Err(::zyx::ZyxError::parse_error(
+                        "Module::from_gguf is not implemented for this field type".into(),
+                    ))
+                }
+            }
+            struct __GgufMarker<T>(::core::marker::PhantomData<T>);
+            impl<T: ::zyx::Module> __GgufMarker<T> {
+                fn __from_gguf_field(
+                    metadata: &::zyx::GGUFMetadata,
+                    tensors: &::std::collections::HashMap<String, ::zyx::Tensor>,
+                    prefix: &str,
+                    dev: ::zyx::Dev,
+                    cache: &mut ::std::collections::HashMap<String, ::zyx::Tensor>,
+                ) -> ::core::result::Result<T, ::zyx::ZyxError> {
+                    <T as ::zyx::Module>::__from_gguf_parts(metadata, tensors, prefix, dev, cache)
+                }
+            }
+            impl<T> __GgufFieldLoad for __GgufMarker<T> {}
+        }
+    } else {
+        quote!()
+    };
+    let mut body = quote! {
+        fn __load_tensor(
+            tensors: &::std::collections::HashMap<String, ::zyx::Tensor>,
+            dev: ::zyx::Dev,
+            cache: &mut ::std::collections::HashMap<String, ::zyx::Tensor>,
+            key: &str,
+        ) -> ::core::result::Result<::zyx::Tensor, ::zyx::ZyxError> {
+            if let Some(t) = cache.get(key) {
+                return Ok(t.clone());
+            }
+            let t = tensors
+                .get(key)
+                .ok_or_else(|| {
+                    ::zyx::ZyxError::parse_error(format!("gguf is missing tensor `{key}`").into())
+                })?
+                .to(dev)?;
+            cache.insert(key.to_string(), t.clone());
+            Ok(t)
+        }
+    };
+    if needs_metadata {
+        body = quote! {
+            #body
+            let __meta_prefix = format!("{}.", metadata.str("general.architecture")?);
+        };
+    }
+    let mut init_phase = quote!();
+    let mut computed_phase = quote!();
+    for (name, ty, load) in &field_loads {
+        match load {
+            ModuleFieldLoad::Tensor { alias } => {
+                let key_expr = match alias {
+                    Some(alias) => quote! {
+                        {
+                            let __normal = format!("{prefix}{}", stringify!(#name));
+                            if tensors.contains_key(&__normal) {
+                                __normal
+                            } else {
+                                format!("{prefix}{}", #alias)
+                            }
+                        }
+                    },
+                    None => quote!(format!("{prefix}{}", stringify!(#name))),
+                };
+                init_phase = quote! {
+                    #init_phase
+                    let #name: #ty = __load_tensor(tensors, dev, cache, &(#key_expr))?;
+                };
+            }
+            ModuleFieldLoad::OptionTensor { alias } => {
+                let key_expr = match alias {
+                    Some(alias) => quote! {
+                        {
+                            let __normal = format!("{prefix}{}", stringify!(#name));
+                            if tensors.contains_key(&__normal) {
+                                __normal
+                            } else {
+                                format!("{prefix}{}", #alias)
+                            }
+                        }
+                    },
+                    None => quote!(format!("{prefix}{}", stringify!(#name))),
+                };
+                init_phase = quote! {
+                    #init_phase
+                    let #name: #ty = {
+                        let __key = #key_expr;
+                        if tensors.contains_key(&__key) {
+                            Some(__load_tensor(tensors, dev, cache, &__key)?)
+                        } else {
+                            None
+                        }
+                    };
+                };
+            }
+            ModuleFieldLoad::NestedModule { ty: field_ty, alias } => {
+                let prefix_expr = match alias {
+                    Some(alias) => quote! {
+                        {
+                            let __normal = format!("{prefix}{}.", stringify!(#name));
+                            if tensors.keys().any(|__k| __k.starts_with(&__normal)) {
+                                __normal
+                            } else {
+                                format!("{prefix}{}.", #alias)
+                            }
+                        }
+                    },
+                    None => quote!(format!("{prefix}{}.", stringify!(#name))),
+                };
+                init_phase = quote! {
+                    #init_phase
+                    let #name: #ty = {
+                        let __field_prefix = #prefix_expr;
+                        __GgufMarker::<#field_ty>::__from_gguf_field(
+                            metadata, tensors, &__field_prefix, dev, cache
+                        )?
+                    };
+                };
+            }
+            ModuleFieldLoad::VecModule { ty: elem_ty } => {
+                init_phase = quote! {
+                    #init_phase
+                    let #name: #ty = {
+                        let __base = format!("{prefix}{}.", stringify!(#name));
+                        let mut __indices: ::std::vec::Vec<usize> = ::std::vec::Vec::new();
+                        for __key in tensors.keys() {
+                            if let Some(__rest) = __key.strip_prefix(&__base) {
+                                if let Some((__idx, _)) = __rest.split_once('.') {
+                                    if let Ok(__i) = __idx.parse::<usize>() {
+                                        __indices.push(__i);
+                                    }
+                                }
+                            }
+                        }
+                        __indices.sort_unstable();
+                        __indices.dedup();
+                        if !__indices.is_empty() {
+                            for (__pos, &__i) in __indices.iter().enumerate() {
+                                if __pos != __i {
+                                    return Err(::zyx::ZyxError::parse_error(
+                                        format!("gguf tensor indices for `{}` are not contiguous", stringify!(#name)).into(),
+                                    ));
+                                }
+                            }
+                        }
+                        let mut __vec = ::std::vec::Vec::with_capacity(__indices.len());
+                        for __i in __indices {
+                            let __field_prefix = format!("{prefix}{}.{}.", stringify!(#name), __i);
+                            __vec.push(
+                                __GgufMarker::<#elem_ty>::__from_gguf_field(
+                                    metadata, tensors, &__field_prefix, dev, cache
+                                )?
+                            );
+                        }
+                        __vec
+                    };
+                };
+            }
+            ModuleFieldLoad::Expr(expr) => {
+                computed_phase = quote! {
+                    #computed_phase
+                    let #name: #ty = { #expr };
+                };
+            }
+            ModuleFieldLoad::MetadataKey { suffix, default, ty: field_ty } => {
+                let accessor = metadata_accessor(field_ty).expect("checked metadata accessor");
+                let fallback = match default {
+                    Some(expr) => quote!({ #expr }),
+                    None => {
+                        if quote!(#field_ty).to_string().starts_with("Option <") {
+                            quote!(None)
+                        } else {
+                            quote!(return Err(::zyx::ZyxError::parse_error(
+                                format!("gguf metadata is missing `{}`", __key).into()
+                            )))
+                        }
+                    }
+                };
+                computed_phase = quote! {
+                    #computed_phase
+                    let #name: #ty = {
+                        let __key = format!("{__meta_prefix}{}", #suffix);
+                        if metadata.contains_key(&__key) {
+                            #accessor
+                        } else {
+                            #fallback
+                        }
+                    };
+                };
+            }
+            ModuleFieldLoad::MetadataGroup { inner, group, gate, default } => {
+                let fallback = match default {
+                    Some(expr) => quote!({ #expr }),
+                    None => quote!(None),
+                };
+                computed_phase = quote! {
+                    #computed_phase
+                    let #name: #ty = {
+                        let __gate = format!("{__meta_prefix}{}", #gate);
+                        if metadata.contains_key(&__gate) {
+                            Some(#inner::from_gguf_with_prefix(
+                                metadata,
+                                &format!("{__meta_prefix}{}.", #group),
+                            )?)
+                        } else {
+                            #fallback
+                        }
+                    };
+                };
+            }
+            ModuleFieldLoad::DefaultInit => {
+                computed_phase = quote! {
+                    #computed_phase
+                    let #name: #ty = ::core::default::Default::default();
+                };
+            }
+            ModuleFieldLoad::Unsupported => {}
+        }
+    }
+    quote! {
+        fn __from_gguf_parts(
+            metadata: &::zyx::GGUFMetadata,
+            tensors: &::std::collections::HashMap<String, ::zyx::Tensor>,
+            prefix: &str,
+            dev: ::zyx::Dev,
+            cache: &mut ::std::collections::HashMap<String, ::zyx::Tensor>,
+        ) -> ::core::result::Result<Self, ::zyx::ZyxError> {
+            #marker_items
+            #body
+            #init_phase
+            #computed_phase
+            Ok(Self { #(#field_names),* })
+        }
+    }
 }
 
 fn derive_module(input: &DeriveInput) -> TokenStream {
@@ -200,6 +675,7 @@ fn derive_module(input: &DeriveInput) -> TokenStream {
         }
     }
 
+    let gguf_parts = module_gguf_parts(input);
     let expanded = quote! {
         impl #impl_generics zyx::Module for #struct_name #ty_generics #where_clause {
             fn iter<'a>(&'a self) -> impl Iterator<Item = &'a zyx::Tensor> {
@@ -219,6 +695,8 @@ fn derive_module(input: &DeriveInput) -> TokenStream {
                 #mut_field_iterators
                 res.into_iter()
             }
+
+            #gguf_parts
         }
     };
 
@@ -462,6 +940,8 @@ enum GgufArg {
     Group(syn::LitStr),
     /// Key whose presence turns a group on.
     Gate(syn::LitStr),
+    /// Alternative tensor prefix used when the normal one is absent.
+    Alias(syn::LitStr),
 }
 
 impl syn::parse::Parse for GgufArg {
@@ -483,9 +963,12 @@ impl syn::parse::Parse for GgufArg {
         if name == "gate" {
             return Ok(Self::Gate(input.parse()?));
         }
+        if name == "alias" {
+            return Ok(Self::Alias(input.parse()?));
+        }
         Err(syn::Error::new(
             name.span(),
-            "unknown `gguf` attribute; expected a key string, `skip`, `group = \"...\"`, `gate = \"...\"` or `default = <value>`",
+            "unknown `gguf` attribute; expected a key string, `skip`, `group = \"...\"`, `gate = \"...\"`, `alias = \"...\"` or `default = <value>`",
         ))
     }
 }
@@ -539,6 +1022,12 @@ fn gguf_field(attrs: &[syn::Attribute], name: &syn::Ident) -> syn::Result<GgufFi
                     return Err(syn::Error::new_spanned(lit, "duplicate `gguf` gate"));
                 }
                 gate = Some(lit.value());
+            }
+            GgufArg::Alias(lit) => {
+                return Err(syn::Error::new_spanned(
+                    lit,
+                    "`alias` is only supported on `#[derive(Module)]` fields",
+                ));
             }
         }
     }

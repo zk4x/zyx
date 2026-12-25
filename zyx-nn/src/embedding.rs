@@ -10,14 +10,25 @@ use zyx_derive::Module;
 pub struct Embedding {
     /// Vocabulary size
     #[no_param]
+    #[gguf(skip, default = Tensor::from(weight.resolve_shape()[0]))]
     pub vocab_size: Tensor,
     /// Embedding size
     #[no_param]
+    #[gguf(skip, default = Tensor::from(weight.resolve_shape()[1]))]
     pub embed_size: Tensor,
     /// Weight
     pub weight: Tensor,
     /// Arange
     #[no_param]
+    #[gguf(skip, default = {
+        let vocab = weight.resolve_shape()[0];
+        Tensor::arange(0, vocab, 1)?.reshape([
+            Tensor::from(1i64),
+            Tensor::from(1i64),
+            Tensor::from(vocab),
+            Tensor::from(1i64),
+        ])?
+    })]
     pub arange: Tensor,
 }
 

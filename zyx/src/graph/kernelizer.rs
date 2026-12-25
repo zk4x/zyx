@@ -1932,9 +1932,17 @@ impl Kernelizer<'_> {
             if let Op::Kernel(ref inner) = self.ops[nid].op {
                 let class_of = inner.outputs[0].0;
                 let info = Box::new((inner.program_id, inner.time));
-                let ops = inner.outputs.iter().map(|x| x.0).collect();
-                let inputs = self.push_op(Op::Stack { ops: inner.inputs.clone() });
-                let outputs = self.push_op(Op::Stack { ops });
+                let ops: Box<[OpId]> = inner.outputs.iter().map(|x| x.0).collect();
+                let inputs = if inner.inputs.is_empty() {
+                    OpId::NULL
+                } else {
+                    self.push_op(Op::Stack { ops: inner.inputs.clone() })
+                };
+                let outputs = if ops.is_empty() {
+                    OpId::NULL
+                } else {
+                    self.push_op(Op::Stack { ops })
+                };
                 // The twin joins the FIRST output class (the Index accessor
                 // heading it), mirroring backend kernel twins whose
                 // `class_of` is the output class — downstream discovery of
@@ -1966,10 +1974,12 @@ impl Kernelizer<'_> {
             for nid in self.graph_class_nodes(self.graph_id, cid) {
                 match &self.ops[nid].op {
                     Op::Program { inputs: kin, .. } => {
-                        let Op::Stack { ref ops } = self.ops[*kin].op else {
-                            unreachable!()
-                        };
-                        kernel_inputs.extend(ops.iter().copied());
+                        if !kin.is_null() {
+                            let Op::Stack { ref ops } = self.ops[*kin].op else {
+                                unreachable!()
+                            };
+                            kernel_inputs.extend(ops.iter().copied());
+                        }
                     }
                     Op::ToDevice { x, .. } => {
                         kernel_inputs.insert(*x);

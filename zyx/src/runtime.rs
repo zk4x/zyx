@@ -1859,6 +1859,10 @@ impl Runtime {
     pub(crate) fn compile_graph(&mut self, gid: GraphId, output_set: &BTreeSet<OpId>) -> Result<Plan, ZyxError> {
         debug_assert!(self.graphs.contains_id(gid));
 
+        if crate::debug_mask().egraph() {
+            self.debug();
+        }
+
         let mut kz = Kernelizer::new(self, gid);
         kz.lower_custom_kernels();
         let graph_ops = kz.graphs[gid].ops.clone();
@@ -1873,7 +1877,9 @@ impl Runtime {
                 match &kz.ops[nid].op {
                     Op::Program { info, inputs, .. } => {
                         pool_kernel_outputs.entry(info.0.dev.pool()).or_default().insert(cid);
-                        if let Op::Stack { ops } = &kz.ops[*inputs].op {
+                        if !inputs.is_null()
+                            && let Op::Stack { ops } = &kz.ops[*inputs].op
+                        {
                             for &p in ops {
                                 if kz.graph_class_nodes(gid, p).any(|n| matches!(&kz.ops[n].op, Op::ToDevice { .. })) {
                                     memory_outputs.insert(p);
@@ -1896,6 +1902,8 @@ impl Runtime {
             active.extend(memory_outputs.iter().copied());
             kz.fill_gaps(&active, output_set);
         }
+        kz.fuse_softmax();
+        kz.fuse_attention();
 
         let kids: Vec<JitKernelId> = kz.jit_kernels.iter().map(|(kid, _)| kid).collect();
         for kid in kids.iter().copied() {
@@ -2108,8 +2116,16 @@ impl Runtime {
                 let (dev_prog, timing) = kz.rt.get_or_autotune(kernel, &full_args, &mut_bytes)?;
                 drop(fresh);
                 let prog = ProgramId { dev: dev_id, program_id: dev_prog };
-                let inputs = kz.push_op(Op::Stack { ops: ek.loads.clone().into_boxed_slice() });
-                let outputs = kz.push_op(Op::Stack { ops: ek.stores.clone().into_boxed_slice() });
+                let inputs = if ek.loads.is_empty() {
+                    OpId::NULL
+                } else {
+                    kz.push_op(Op::Stack { ops: ek.loads.clone().into_boxed_slice() })
+                };
+                let outputs = if ek.stores.is_empty() {
+                    OpId::NULL
+                } else {
+                    kz.push_op(Op::Stack { ops: ek.stores.clone().into_boxed_slice() })
+                };
                 kz.rt.mint_node(gid, Op::Program { inputs, outputs, info: Box::new((prog, timing)) }, class_of);
                 tuned = true;
             }
@@ -2137,7 +2153,9 @@ impl Runtime {
                 match &kz.ops[nid].op {
                     Op::Program { inputs, outputs, .. } => {
                         for &stack in [inputs, outputs].iter() {
-                            if let Op::Stack { ops } = &kz.ops[*stack].op {
+                            if !stack.is_null()
+                                && let Op::Stack { ops } = &kz.ops[*stack].op
+                            {
                                 transfer_classes.extend(ops.iter().copied());
                             }
                         }
@@ -2160,6 +2178,35 @@ impl Runtime {
         let nodes = kz.extract(gid, output_set, &leaf_pools, &class_bytes);
         let nodes = kz.add_memory_ops(&leaf_buffers, &nodes, &class_bytes);
 
+        if crate::debug_mask().egraph() {
+            let mut kernels = 0usize;
+            let mut transfers = 0usize;
+            for &nid in &nodes {
+                match &kz.ops[nid].op {
+                    Op::Program { .. } => kernels += 1,
+                    Op::ToDevice { .. } => transfers += 1,
+                    _ => {}
+                }
+            }
+            let line = "─".repeat(60);
+            println!("\n{line}");
+            println!("  Picked Nodes: {kernels} kernels launched, {transfers} ToDevice");
+            println!("{line}");
+            for &nid in &nodes {
+                match &kz.ops[nid].op {
+                    Op::Program { inputs, outputs, info } => {
+                        let (prog, time) = &**info;
+                        println!("  Kernel {nid:?}: dev={:?} time={time} inputs={inputs:?} outputs={outputs:?}", prog.dev);
+                    }
+                    Op::ToDevice { x, device, time } => {
+                        println!("  ToDevice {nid:?}: x={x:?} dev={device:?} time={time}");
+                    }
+                    other => println!("  Other {nid:?}: {other:?}"),
+                }
+            }
+            println!("{line}\n");
+        }
+
         let mut aliases: Vec<(OpId, OpId, DType, Vec<OpId>)> = Vec::new();
         for &cid in &relevant_classes {
             for nid in kz.class_nodes(cid) {
@@ -2175,7 +2222,9 @@ impl Runtime {
         let mut store_pool: Map<OpId, Pool> = Map::default();
         for &nid in &nodes {
             if let Op::Program { outputs, ref info, .. } = kz.ops[nid].op {
-                if let Op::Stack { ops } = &kz.ops[outputs].op {
+                if !outputs.is_null()
+                    && let Op::Stack { ops } = &kz.ops[outputs].op
+                {
                     for &oc in ops {
                         store_pool.insert(oc, info.0.dev.pool());
                     }
@@ -2202,13 +2251,23 @@ impl Runtime {
         for &nid in &nodes {
             match kz.ops[nid].op.clone() {
                 Op::Program { inputs, outputs, ref info, .. } => {
-                    let Op::Stack { ops: inputs } = kz.ops[inputs].op.clone() else {
-                        unreachable!()
+                    let inputs: Vec<OpId> = if inputs.is_null() {
+                        Vec::new()
+                    } else {
+                        let Op::Stack { ops } = kz.ops[inputs].op.clone() else {
+                            unreachable!()
+                        };
+                        ops.into_vec()
                     };
-                    let Op::Stack { ops: outputs } = kz.ops[outputs].op.clone() else {
-                        unreachable!()
+                    let outputs: Vec<OpId> = if outputs.is_null() {
+                        Vec::new()
+                    } else {
+                        let Op::Stack { ops } = kz.ops[outputs].op.clone() else {
+                            unreachable!()
+                        };
+                        ops.into_vec()
                     };
-                    let mut args: Vec<OpId> = inputs.to_vec();
+                    let mut args: Vec<OpId> = inputs;
                     let mut specs = Vec::new();
                     for &oc in outputs.iter() {
                         args.push(oc);

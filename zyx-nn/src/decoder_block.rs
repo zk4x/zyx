@@ -20,6 +20,26 @@ use zyx_derive::Module;
 #[derive(Debug, Clone, Module)]
 #[cfg_attr(feature = "py", pyo3::pyclass)]
 pub struct DecoderBlock {
+    #[gguf("embedding_length", default = 0)]
+    n_embd_meta: i64,
+    #[gguf("attention.head_count", default = 1)]
+    num_heads: i64,
+    #[gguf("attention.head_count_kv", default = None)]
+    kv_heads_meta: Option<i64>,
+    #[gguf("attention.key_length", default = None)]
+    head_dim_meta: Option<i64>,
+    #[gguf("context_length", default = 4096)]
+    max_pos_meta: i64,
+    #[gguf("rope.freq_base", default = 10000.0)]
+    rope_theta_meta: f64,
+    #[gguf(group = "rope.scaling", gate = "rope.scaling.type", default = None)]
+    rope_scaling_meta: Option<RopeScaling>,
+    #[gguf(skip, default = 4096)]
+    max_context_meta: i64,
+    #[gguf(skip, default = kv_heads_meta.unwrap_or(num_heads))]
+    n_kv_heads: i64,
+    #[gguf(skip, default = head_dim_meta.unwrap_or_else(|| if num_heads > 0 { n_embd_meta / num_heads } else { 0 }))]
+    head_dim: i64,
     /// Query projection
     pub attn_q: Linear,
     /// Key projection
@@ -41,17 +61,91 @@ pub struct DecoderBlock {
     /// Key cache, `[max_context, n_kv_head, head_dim]`. Owned state: written
     /// in place by every forward pass, so it must be realized alongside the
     /// outputs.
+    #[gguf(skip, default = Tensor::zeros(
+        [max_context_meta, n_kv_heads, head_dim],
+        attn_q.weight.dtype(),
+    ).contiguous()?)]
     pub cache_k: Tensor,
     /// Value cache, same shape as [`Self::cache_k`].
+    #[gguf(skip, default = Tensor::zeros(
+        [max_context_meta, n_kv_heads, head_dim],
+        attn_q.weight.dtype(),
+    ).contiguous()?)]
     pub cache_v: Tensor,
+    #[gguf(skip, default = Self::rope_cos(
+        head_dim,
+        max_pos_meta,
+        rope_theta_meta,
+        rope_scaling_meta,
+        attn_q.weight.dtype(),
+    )?)]
     cos: Tensor,
+    #[gguf(skip, default = Self::rope_sin(
+        head_dim,
+        max_pos_meta,
+        rope_theta_meta,
+        rope_scaling_meta,
+        attn_q.weight.dtype(),
+    )?)]
     sin: Tensor,
-    num_heads: i64,
-    n_kv_heads: i64,
-    head_dim: i64,
 }
 
 impl DecoderBlock {
+    fn rope_cos(
+        head_dim: i64,
+        max_position_embeddings: i64,
+        theta: f64,
+        scaling: Option<RopeScaling>,
+        dtype: DType,
+    ) -> Result<Tensor, ZyxError> {
+        Ok(Self::rope_tables(head_dim, max_position_embeddings, theta, scaling, dtype)?.0)
+    }
+
+    fn rope_sin(
+        head_dim: i64,
+        max_position_embeddings: i64,
+        theta: f64,
+        scaling: Option<RopeScaling>,
+        dtype: DType,
+    ) -> Result<Tensor, ZyxError> {
+        Ok(Self::rope_tables(head_dim, max_position_embeddings, theta, scaling, dtype)?.1)
+    }
+
+    fn rope_tables(
+        head_dim: i64,
+        max_position_embeddings: i64,
+        theta: f64,
+        scaling: Option<RopeScaling>,
+        dtype: DType,
+    ) -> Result<(Tensor, Tensor), ZyxError> {
+        let mut inv_freq: Vec<f32> =
+            (0..head_dim).step_by(2).map(|i| 1.0 / theta.powf(i as f64 / head_dim as f64) as f32).collect();
+        if let Some(scaling) = &scaling {
+            let low_wavelen = scaling.original_max_position_embeddings as f64 / scaling.low_freq_factor;
+            let high_wavelen = scaling.original_max_position_embeddings as f64 / scaling.high_freq_factor;
+            for freq in inv_freq.iter_mut() {
+                let wavelen = 2.0 * std::f64::consts::PI / *freq as f64;
+                if wavelen > low_wavelen {
+                    *freq = (*freq as f64 / scaling.factor) as f32;
+                } else if wavelen < high_wavelen {
+                    // Unchanged: high frequencies keep the original spacing.
+                } else {
+                    let smooth = (scaling.original_max_position_embeddings as f64 / wavelen - scaling.low_freq_factor)
+                        / (scaling.high_freq_factor - scaling.low_freq_factor);
+                    *freq = ((1.0 - smooth) * *freq as f64 / scaling.factor + smooth * *freq as f64) as f32;
+                }
+            }
+        }
+        let inv_len = inv_freq.len() as i64;
+        let inv_freq = Tensor::from(inv_freq).reshape([1, inv_len]).unwrap();
+        let t = Tensor::arange(0u32, max_position_embeddings as u32, 1)
+            .unwrap()
+            .cast(DType::F32)
+            .reshape([max_position_embeddings, 1])
+            .unwrap();
+        let freqs = t.matmul(&inv_freq).unwrap();
+        Ok((freqs.cos().cast(dtype), freqs.sin().cast(dtype)))
+    }
     /// Builds the block with random projections and a zeroed cache.
     ///
     /// `head_dim`, `max_position_embeddings`, `theta` and `scaling` parametrise
@@ -80,42 +174,22 @@ impl DecoderBlock {
         }
         let q_dim = n_head * head_dim;
         let kv_dim = n_kv_head * head_dim;
-        // Rotary frequency table, `[max_position_embeddings, head_dim / 2]`:
-        // `cos`/`sin` of `position * inv_freq`, with llama-3's piecewise
-        // rescale of the low-frequency band when `scaling` is set.
-        let mut inv_freq: Vec<f32> =
-            (0..head_dim).step_by(2).map(|i| 1.0 / theta.powf(i as f64 / head_dim as f64) as f32).collect();
-        if let Some(scaling) = &scaling {
-            let low_wavelen = scaling.original_max_position_embeddings as f64 / scaling.low_freq_factor;
-            let high_wavelen = scaling.original_max_position_embeddings as f64 / scaling.high_freq_factor;
-            for freq in inv_freq.iter_mut() {
-                let wavelen = 2.0 * std::f64::consts::PI / *freq as f64;
-                if wavelen > low_wavelen {
-                    *freq = (*freq as f64 / scaling.factor) as f32;
-                } else if wavelen < high_wavelen {
-                    // Unchanged: high frequencies keep the original spacing.
-                } else {
-                    let smooth = (scaling.original_max_position_embeddings as f64 / wavelen - scaling.low_freq_factor)
-                        / (scaling.high_freq_factor - scaling.low_freq_factor);
-                    *freq = ((1.0 - smooth) * *freq as f64 / scaling.factor + smooth * *freq as f64) as f32;
-                }
-            }
-        }
-        let inv_len = inv_freq.len() as i64;
-        let inv_freq = Tensor::from(inv_freq).reshape([1, inv_len]).unwrap();
-        let t = Tensor::arange(0u32, max_position_embeddings as u32, 1)
-            .unwrap()
-            .cast(DType::F32)
-            .reshape([max_position_embeddings, 1])
-            .unwrap();
-        let freqs = t.matmul(&inv_freq).unwrap();
-        let cos = freqs.cos().cast(dtype);
-        let sin = freqs.sin().cast(dtype);
+        let (cos, sin) = Self::rope_tables(head_dim, max_position_embeddings, theta, scaling, dtype)?;
         let mut attn_norm = RMSNorm::new(n_embd, dtype);
         attn_norm.eps = eps;
         let mut ffn_norm = RMSNorm::new(n_embd, dtype);
         ffn_norm.eps = eps;
         Ok(DecoderBlock {
+            n_embd_meta: n_embd,
+            num_heads: n_head,
+            kv_heads_meta: Some(n_kv_head),
+            head_dim_meta: Some(head_dim),
+            max_pos_meta: max_position_embeddings,
+            rope_theta_meta: theta,
+            rope_scaling_meta: scaling,
+            max_context_meta: max_context,
+            n_kv_heads: n_kv_head,
+            head_dim,
             attn_q: Linear::new(n_embd, q_dim, false, dtype)?,
             attn_k: Linear::new(n_embd, kv_dim, false, dtype)?,
             attn_v: Linear::new(n_embd, kv_dim, false, dtype)?,
@@ -129,9 +203,6 @@ impl DecoderBlock {
             cache_v: Tensor::zeros([max_context, n_kv_head, head_dim], dtype).contiguous()?,
             cos,
             sin,
-            num_heads: n_head,
-            n_kv_heads: n_kv_head,
-            head_dim,
         })
     }
 

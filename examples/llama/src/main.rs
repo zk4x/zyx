@@ -10,7 +10,7 @@ use clap::Parser;
 use llama::Llama;
 use rand::{distr::Distribution, SeedableRng};
 use tokenizers::Tokenizer;
-use zyx::{DType, Tensor, ZyxError};
+use zyx::{DType, Module, Tensor, ZyxError};
 
 fn parse_dtype(s: &str) -> Result<DType, String> {
     match s.to_lowercase().as_str() {
@@ -307,7 +307,7 @@ fn main() -> Result<(), ZyxError> {
         .unwrap_or_else(|| "tokenizer.json".to_string());
     let tokenizer = Tokenizer::from_file(&tokenizer_file).unwrap();
 
-    let model = Llama::from_gguf(&weight_file, args.dtype, args.max_context).unwrap();
+    let model = Llama::from_gguf(&weight_file).unwrap();
 
     let prompt = args.prompt.clone().unwrap_or_else(|| "Hello".to_string());
     let mut pipeline = TextGeneration::new(

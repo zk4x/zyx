@@ -120,6 +120,7 @@ use std::{hash::BuildHasherDefault, hash::Hash};
 
 mod accumulator_loop;
 mod algebraic;
+mod attention;
 pub mod autotune;
 mod cost;
 pub use cost::Features;

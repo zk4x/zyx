@@ -12,7 +12,7 @@
 //! takes tens of seconds, which has no place in CI until it is much faster.
 
 use llama::Llama;
-use zyx::{DType, Tensor, ZyxError};
+use zyx::{DType, Module, Tensor, ZyxError};
 
 /// `"The capital of France is"` (BOS + 5 tokens) from the GGUF tokenizer.
 const PROMPT: [u32; 6] = [128000, 791, 6864, 315, 9822, 374];
@@ -24,7 +24,7 @@ const EXPECTED: [u32; 5] = [12366, 13, 578, 6864, 315];
 pub fn e2e() -> Result<(), ZyxError> {
     let dir =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/models/llama-3.2-3b");
-    let mut model = Llama::from_gguf(dir.join("Llama-3.2-3B-Instruct-f16.gguf"), DType::F16, 4096)?;
+    let mut model = Llama::from_gguf(dir.join("Llama-3.2-3B-Instruct-f16.gguf"))?;
 
     let prompt = Tensor::from(PROMPT.to_vec()).reshape([1, PROMPT.len() as i64])?;
     // Two passes: the first compiles/autotunes every kernel (and checks the

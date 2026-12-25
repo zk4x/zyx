@@ -3,7 +3,7 @@
 
 use std::{collections::HashMap, ffi::OsStr, fs::File, io::Seek, path::Path};
 
-use crate::{DType, Map, Tensor, ZyxError, shape::Dim};
+use crate::{DType, Dev, Map, Tensor, ZyxError, shape::Dim};
 
 /// Module trait
 pub trait Module {
@@ -18,6 +18,45 @@ pub trait Module {
 
     /// From tensors
     fn iter_tensors_mut(&mut self) -> impl Iterator<Item = (String, &mut Tensor)>;
+
+    /// Load a module directly from a GGUF checkpoint.
+    ///
+    /// Tensor parameters are loaded from the checkpoint and moved to the first
+    /// available non-CPU device. Non-parameter fields are built from GGUF
+    /// metadata or field defaults according to the `Module` derive attributes.
+    ///
+    /// # Errors
+    ///
+    /// Errors if the checkpoint cannot be read, a required tensor or metadata
+    /// key is missing, or a field type does not support GGUF loading.
+    fn from_gguf(path: impl AsRef<Path>) -> Result<Self, ZyxError>
+    where
+        Self: Sized,
+    {
+        let (metadata, tensors) = Tensor::load_gguf(path)?;
+        let dev = Dev::all()
+            .into_iter()
+            .find(|d| !matches!(d, Dev::C | Dev::Host))
+            .unwrap_or(Dev::C);
+        let mut cache = HashMap::new();
+        Self::__from_gguf_parts(&metadata, &tensors, "", dev, &mut cache)
+    }
+
+    /// Internal loader shared by nested modules; `from_gguf` is the public entry.
+    #[doc(hidden)]
+    fn __from_gguf_parts(
+        metadata: &GGUFMetadata,
+        tensors: &HashMap<String, Tensor>,
+        prefix: &str,
+        dev: Dev,
+        cache: &mut HashMap<String, Tensor>,
+    ) -> Result<Self, ZyxError>
+    where
+        Self: Sized,
+    {
+        let _ = (metadata, tensors, prefix, dev, cache);
+        Err(ZyxError::parse_error("Module::from_gguf is not implemented for this type".into()))
+    }
 
     /// Set parameters, removes them from params, skips parameters that are not found in params.
     fn set_params(&mut self, params: &mut HashMap<String, Tensor>) {
