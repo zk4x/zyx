@@ -58,71 +58,6 @@ enum OutStep {
     },
 }
 
-/// Replay shape/scalar classes into the kernel, creating every Variable param
-/// first so head-order params match `loads`.
-fn replay_scalars(kz: &Kernelizer<'_>, needed: &[OpId], kernel: &mut Kernel, loads: &mut Vec<OpId>) -> Option<Map<OpId, OpId>> {
-    let order = kz.symbolic_postorder(needed).ok()?;
-    let mut map: Map<OpId, OpId> = Map::default();
-    for &c in &order {
-        if let Op::Param { dtype, shape, id: cons_id, .. } = &kz.ops[c].op {
-            if !shape.is_null() || *dtype != crate::kernel::IDX_T {
-                return None;
-            }
-            let op_id = kernel.variable(crate::kernel::IDX_T);
-            if let Op::Param { id, .. } = &mut kernel.ops[op_id].op {
-                *id = *cons_id + 1;
-            }
-            kernel.set_param_bounds(op_id, (0, Dim::MAX));
-            loads.push(c);
-            map.insert(c, op_id);
-        }
-    }
-    for &c in &order {
-        if map.contains_key(&c) {
-            continue;
-        }
-        let op_id = match &kz.ops[c].op {
-            Op::Const(value) => kernel.push_back(Op::Const(*value)),
-            Op::Cast { x, dtype } => {
-                let a = *map.get(x)?;
-                kernel.cast(a, *dtype)
-            }
-            Op::Bitcast { x, dtype } => {
-                let a = *map.get(x)?;
-                kernel.bitcast(a, *dtype)
-            }
-            Op::Unary { x, uop } => {
-                let a = *map.get(x)?;
-                kernel.unary(a, *uop)
-            }
-            Op::Binary { x, y, bop } => {
-                let (a, b) = (*map.get(x)?, *map.get(y)?);
-                kernel.binary(a, b, *bop)
-            }
-            Op::Select { cond, if_true, if_false } => {
-                let (cnd, t, f) = (*map.get(cond)?, *map.get(if_true)?, *map.get(if_false)?);
-                kernel.select(cnd, t, f)
-            }
-            Op::Stack { ops } => {
-                let os: Vec<OpId> = ops.iter().map(|o| map.get(o).copied()).collect::<Option<_>>()?;
-                kernel.stack(&os)
-            }
-            Op::Index { vec, idx } => {
-                let Op::Stack { ops } = &kz.ops[*vec].op else {
-                    return None;
-                };
-                let selected = *ops.get(*idx)?;
-                let mapped = *map.get(&selected)?;
-                map.insert(c, mapped);
-                continue;
-            }
-            _ => return None,
-        };
-        map.insert(c, op_id);
-    }
-    Some(map)
-}
-
 fn peel_id(kz: &Kernelizer<'_>, mut cid: OpId) -> OpId {
     let pat = Pat::any([
         Pat::cast(Pat::bind('x'), 'd'),
@@ -774,7 +709,22 @@ fn build_attention_kernel(kz: &Kernelizer<'_>, out: OpId, out_steps: &[OutStep],
         None => None,
     };
 
-    let map = replay_scalars(kz, &all_dims, &mut kernel, &mut loads)?;
+    let order = kz.symbolic_postorder(&all_dims).ok()?;
+    let mut map: Map<OpId, OpId> = Map::default();
+    for &c in &order {
+        if let Op::Param { dtype, shape, id: cons_id, .. } = &kz.ops[c].op {
+            if !shape.is_null() || *dtype != crate::kernel::IDX_T {
+                return None;
+            }
+            let op_id = kernel.variable(crate::kernel::IDX_T);
+            if let Op::Param { id, .. } = &mut kernel.ops[op_id].op {
+                *id = *cons_id + 1;
+            }
+            kernel.set_param_bounds(op_id, (0, Dim::MAX));
+            loads.push(c);
+            map.insert(c, op_id);
+        }
+    }
 
     // Data params after all Variable dim params.
     let mut leaf_params: Map<OpId, OpId> = Map::default();
@@ -804,6 +754,52 @@ fn build_attention_kernel(kz: &Kernelizer<'_>, out: OpId, out_steps: &[OutStep],
         id: m.output.0 + 1,
         bounds: 0,
     });
+
+    // Replay derived scalar expressions after all params so the kernel head
+    // satisfies the verifier's parameter-order invariant.
+    for &c in &order {
+        if map.contains_key(&c) {
+            continue;
+        }
+        let op_id = match &kz.ops[c].op {
+            Op::Const(value) => kernel.push_back(Op::Const(*value)),
+            Op::Cast { x, dtype } => {
+                let a = *map.get(x)?;
+                kernel.cast(a, *dtype)
+            }
+            Op::Bitcast { x, dtype } => {
+                let a = *map.get(x)?;
+                kernel.bitcast(a, *dtype)
+            }
+            Op::Unary { x, uop } => {
+                let a = *map.get(x)?;
+                kernel.unary(a, *uop)
+            }
+            Op::Binary { x, y, bop } => {
+                let (a, b) = (*map.get(x)?, *map.get(y)?);
+                kernel.binary(a, b, *bop)
+            }
+            Op::Select { cond, if_true, if_false } => {
+                let (cnd, t, f) = (*map.get(cond)?, *map.get(if_true)?, *map.get(if_false)?);
+                kernel.select(cnd, t, f)
+            }
+            Op::Stack { ops } => {
+                let os: Vec<OpId> = ops.iter().map(|o| map.get(o).copied()).collect::<Option<_>>()?;
+                kernel.stack(&os)
+            }
+            Op::Index { vec, idx } => {
+                let Op::Stack { ops } = &kz.ops[*vec].op else {
+                    return None;
+                };
+                let selected = *ops.get(*idx)?;
+                let mapped = *map.get(&selected)?;
+                map.insert(c, mapped);
+                continue;
+            }
+            _ => return None,
+        };
+        map.insert(c, op_id);
+    }
 
     let b_dim = dim_of(&map, q_shape[0]);
     let h_dim = dim_of(&map, q_shape[1]);

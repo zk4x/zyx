@@ -16,10 +16,16 @@
 ## HARD RULE: NO EDITS ON A QUESTION TURN
 - If the user's latest message is a question, complaint, reproach, or
   puzzle — including a trailing `?`, `which ...?`, `why ...?`, `so?`,
-  "Since when ...?", "I told you ...", "you didn't ..." — the turn is a
-  QUESTION TURN. Make ZERO file mutations of any kind, including tests,
-  temporary instrumentation, comments, `eprintln`, or AGENTS.md itself.
-  Reads, builds, and runs are allowed to answer; reply and stop.
+  "Since when ...?", "I told you ...", "you didn't ...", or a meta/eta
+  question like "How long till you add it?", "when will ...?", "is it
+  done?" — the turn is a QUESTION TURN. Make ZERO file mutations of any
+  kind, including tests, temporary instrumentation, comments, `eprintln`,
+  `cargo fmt`/any formatter, or AGENTS.md itself. Reads, builds, and runs
+  are allowed to answer; reply and stop. The tree must be byte-identical
+  at the end of a question turn.
+- A question about work ordered in an earlier turn never authorizes
+  continuing that work, formatting it, cleaning it up, or reverting it in
+  the question turn. Answer only; wait for a later explicit verb.
 - An earlier order in the conversation does NOT carry through a question
   turn. It is parked until the user restates an explicit verb (`fix`,
   `remove`, `rewrite`, `add`, `proceed`, ...) in a later message that

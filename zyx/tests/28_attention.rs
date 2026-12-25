@@ -8,7 +8,7 @@
 //! element, two passes over the cache, register accumulators and serial loops.
 
 use zyx::{
-    DType, Tensor, ZyxError,
+    DType, Tape, Tensor, ZyxError, f16,
     kernel::{BeamSearch, Dev, Kernel, MemScope, OpId, ParamKind},
 };
 
@@ -213,5 +213,102 @@ fn attention_scalar_search() -> Result<(), ZyxError> {
             }
         }
     }
+    Ok(())
+}
+
+/// `DecoderBlock::forward`'s GQA repeat at llama-3.2-3B decode geometry:
+/// `[1, 8, T, 128] -> [1, 24, T, 128]`.
+fn llama_repeat_kv(xs: Tensor, n_rep: i64) -> Result<Tensor, ZyxError> {
+    let [b, n_kv, seq, hd] = xs.dims::<4>()?;
+    xs.unsqueeze(2)?.expand([-1i64, -1, n_rep, -1, -1])?.reshape([b, n_kv * n_rep, seq, hd])
+}
+
+/// Llama-3.2-3B decode attention through the graph/fused matcher:
+/// `B=1, S=1, H=24, KV=8, D=128`, F16 q/K/V (the F16 K/V cache), no mask
+/// (`seq_len <= 1`), GQA repeat 8 -> 24, softmax, F16 probs @ V, then the
+/// `[1, 1, 3072]` output. Cache storage is the real 4096 rows; the symbolic
+/// `cache_len` reads the first 100 rows.
+#[test]
+fn llama_decode_attention_graph() -> Result<(), ZyxError> {
+    const LB: i64 = 1;
+    const LH: i64 = 24;
+    const LKV: i64 = 8;
+    const LS: i64 = 1;
+    const LD: i64 = 128;
+    const LCTX: i64 = 4096;
+    const LT: i64 = 100;
+    const LREP: i64 = LH / LKV;
+    let Some(dev) = Dev::all().into_iter().find(|d| !matches!(d, Dev::C | Dev::Host)) else {
+        return Ok(());
+    };
+
+    let q_host: Vec<f32> = (0..LB * LH * LS * LD)
+        .map(|i| (((i * 17 + 3 * 29) % 23) as f32 - 11.0) / 11.0)
+        .collect();
+    let mut k_host = vec![f16::from_f32(0.0); (LCTX * LKV * LD) as usize];
+    let mut v_host = vec![f16::from_f32(0.0); (LCTX * LKV * LD) as usize];
+    for i in 0..LT * LKV * LD {
+        k_host[i as usize] = f16::from_f32((((i * 19 + 5 * 31) % 23) as f32 - 11.0) / 11.0);
+        v_host[i as usize] = f16::from_f32((((i * 13 + 7 * 37) % 23) as f32 - 11.0) / 11.0);
+    }
+
+    let q = Tensor::from_vec(q_host.clone(), [LB, LH, LS, LD])?.to(dev)?;
+    let cache_k = Tensor::from_vec(k_host.clone(), [LCTX, LKV, LD])?.to(dev)?;
+    let cache_v = Tensor::from_vec(v_host.clone(), [LCTX, LKV, LD])?.to(dev)?;
+
+    let tape = Tape::empty();
+    tape.add(&q)?;
+    tape.add(&cache_k)?;
+    tape.add(&cache_v)?;
+
+    let cache_len = Tensor::variable(LT);
+    let k = cache_k.narrow(0, 0i64, cache_len.clone())?.unsqueeze(0)?.transpose(1, 2)?;
+    let v = cache_v.narrow(0, 0i64, cache_len.clone())?.unsqueeze(0)?.transpose(1, 2)?;
+    let k = llama_repeat_kv(k, LREP)?;
+    let v = llama_repeat_kv(v, LREP)?.contiguous()?;
+
+    let scale = Tensor::from(1.0f32 / (LD as f32).sqrt()).cast(DType::F32);
+    let attn = q.cast(k.dtype()).matmul(k.transpose(2, 3)?)?.cast(DType::F32) * scale;
+    let probs = attn.softmax([-1])?.cast(v.dtype()).contiguous()?;
+    let out = probs.matmul(&v)?.cast(DType::F32).transpose(1, 2)?;
+    let out = out.reshape([LB, LS, LH * LD])?;
+    tape.realize([&out])?;
+
+    let got: Vec<f32> = out.try_into()?;
+    let scale = 1.0f32 / (LD as f32).sqrt();
+    let mut want = vec![0.0f32; (LB * LH * LS * LD) as usize];
+    for h in 0..LH {
+        let kv = h / LREP;
+        let scores: Vec<f32> = (0..LT)
+            .map(|t| {
+                let mut dot = 0.0f32;
+                for d in 0..LD {
+                    let qi = ((h * LD + d) as usize).min(q_host.len() - 1);
+                    let qv = f16::from_f32(q_host[qi]).to_f32();
+                    let kvv = k_host[((t * LKV + kv) * LD + d) as usize].to_f32();
+                    dot += qv * kvv;
+                }
+                dot * scale
+            })
+            .collect();
+        let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+        let sum: f32 = exps.iter().sum();
+        for t in 0..LT {
+            let p = f16::from_f32(exps[t as usize] / sum).to_f32();
+            for d in 0..LD {
+                let vv = v_host[((t * LKV + kv) * LD + d) as usize].to_f32();
+                want[(h * LD + d) as usize] += p * vv;
+            }
+        }
+    }
+    assert_eq!(got.len(), want.len(), "llama decode attention length");
+    let mut worst = 0.0f32;
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        let err = (g - w).abs();
+        worst = worst.max(err);
+        assert!(err <= 0.02 + 0.02 * w.abs(), "llama decode attention[{i}]: got {g}, expected {w} (err {err})");
+    }
+    println!("llama_decode_attention_graph: {} values, max |err| {worst:.3e}", got.len());
     Ok(())
 }

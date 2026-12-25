@@ -139,6 +139,7 @@ mod local_reduce;
 mod local_staging;
 mod merge;
 mod mma;
+mod online_sftmx;
 mod ops;
 mod pad;
 mod pat;
