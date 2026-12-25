@@ -18,6 +18,7 @@ Same arena as the zyx example so the numbers are comparable:
 replay: both capture the whole step once and replay it without tracing.
 """
 
+import sys
 import time
 
 import numpy as np
@@ -47,7 +48,7 @@ def cross_entropy_one_hot(logits, targets):
 
 
 def main():
-    device = torch.device("cuda")
+    device = torch.device(sys.argv[1] if len(sys.argv) > 1 else "cuda")
     train_dataset = load_file("data/mnist_dataset.safetensors")
     train_x = train_dataset["train_x"].float().to(device)
     train_y = train_dataset["train_y"].long().to(device)

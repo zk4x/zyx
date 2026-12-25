@@ -221,26 +221,17 @@ impl SlabId for CudaGraphId {
     }
 }
 
-/// A captured partition executable: the instantiated graph plus the
-/// launch-arg slots and their device pointers at last capture. The
-/// slots fix the comparison order; the pointers detect the steady
-/// state (identical pointers + vars: relaunch with no work at all).
+/// A captured partition executable plus the original graph whose kernel
+/// nodes it was instantiated from. The graph stays alive so every replay can
+/// patch changed scalar arguments and grid extents in place through
+/// `cuGraphExecKernelNodeSetParams`, then relaunch without recapturing.
 pub(super) struct CapturedGraph {
     exec: CUgraphExec,
+    graph: CUgraph,
+    /// Kernel-node handles, one per launch command in capture order.
+    nodes: Vec<CUgraphNode>,
     /// Launch-arg slots per kernel launch, in capture order.
     node_args: Vec<Vec<OpId>>,
-    /// Device pointers of buffer slots at last capture, flat in the
-    /// same order as `node_args` (one entry per buffer slot).
-    ptrs: Vec<u64>,
-    /// Scalar values at last capture.
-    vars: Vec<(OpId, Constant)>,
-    /// Sync events recorded into this capture, one per command index:
-    /// fresh per capture, since a capture may only wait on events
-    /// recorded inside itself (waiting on a stale occurrence is
-    /// CUDA_ERROR_STREAM_CAPTURE_ISOLATION). They stay alive with the
-    /// executable — the baked event nodes reference them on every
-    /// relaunch — and die with it.
-    events: Vec<CUevent>,
 }
 
 /// Worker reply to `Replay`: freshly allocated chunks plus the captured
@@ -421,11 +412,20 @@ pub(super) struct CudaFns {
     cuMemcpyPeerAsync: unsafe extern "C" fn(CUdeviceptr, CUcontext, CUdeviceptr, CUcontext, usize, CUstream) -> CUDAStatus,
     cuStreamBeginCapture: unsafe extern "C" fn(CUstream, CUstreamCaptureMode) -> CUDAStatus,
     cuStreamEndCapture: unsafe extern "C" fn(CUstream, *mut CUgraph) -> CUDAStatus,
+    cuGraphCreate: unsafe extern "C" fn(*mut CUgraph, c_uint) -> CUDAStatus,
+    cuGraphAddKernelNode: unsafe extern "C" fn(
+        *mut CUgraphNode,
+        CUgraph,
+        *const CUgraphNode,
+        usize,
+        *const CUDA_KERNEL_NODE_PARAMS,
+    ) -> CUDAStatus,
     cuGraphInstantiate: unsafe extern "C" fn(*mut CUgraphExec, CUgraph, *mut c_void, *mut c_char, usize) -> CUDAStatus,
     cuGraphLaunch: unsafe extern "C" fn(CUgraphExec, CUstream) -> CUDAStatus,
     cuGraphExecDestroy: unsafe extern "C" fn(CUgraphExec) -> CUDAStatus,
     cuGraphDestroy: unsafe extern "C" fn(CUgraph) -> CUDAStatus,
-    cuGraphExecUpdate: unsafe extern "C" fn(CUgraphExec, CUgraph, *mut CUgraphExecUpdateResultInfo) -> CUDAStatus,
+    cuGraphExecKernelNodeSetParams:
+        unsafe extern "C" fn(CUgraphExec, CUgraphNode, *const CUDA_KERNEL_NODE_PARAMS) -> CUDAStatus,
     cuMemcpyDtoDAsync: unsafe extern "C" fn(CUdeviceptr, CUdeviceptr, usize, CUstream) -> CUDAStatus,
 }
 
@@ -556,13 +556,22 @@ fn load_driver() -> Result<(Arc<Library>, Vec<i32>, CudaFns), BackendError> {
         *unsafe { cuda.get(b"cuStreamBeginCapture_v2\0") }?;
     let cuStreamEndCapture: unsafe extern "C" fn(CUstream, *mut CUgraph) -> CUDAStatus =
         *unsafe { cuda.get(b"cuStreamEndCapture\0") }?;
+    let cuGraphCreate: unsafe extern "C" fn(*mut CUgraph, c_uint) -> CUDAStatus = *unsafe { cuda.get(b"cuGraphCreate\0") }?;
+    let cuGraphAddKernelNode: unsafe extern "C" fn(
+        *mut CUgraphNode,
+        CUgraph,
+        *const CUgraphNode,
+        usize,
+        *const CUDA_KERNEL_NODE_PARAMS,
+    ) -> CUDAStatus = *unsafe { cuda.get(b"cuGraphAddKernelNode_v2\0") }?;
     let cuGraphInstantiate: unsafe extern "C" fn(*mut CUgraphExec, CUgraph, *mut c_void, *mut c_char, usize) -> CUDAStatus =
         *unsafe { cuda.get(b"cuGraphInstantiate_v2\0") }?;
     let cuGraphLaunch: unsafe extern "C" fn(CUgraphExec, CUstream) -> CUDAStatus = *unsafe { cuda.get(b"cuGraphLaunch\0") }?;
     let cuGraphExecDestroy: unsafe extern "C" fn(CUgraphExec) -> CUDAStatus = *unsafe { cuda.get(b"cuGraphExecDestroy\0") }?;
     let cuGraphDestroy: unsafe extern "C" fn(CUgraph) -> CUDAStatus = *unsafe { cuda.get(b"cuGraphDestroy\0") }?;
-    let cuGraphExecUpdate: unsafe extern "C" fn(CUgraphExec, CUgraph, *mut CUgraphExecUpdateResultInfo) -> CUDAStatus =
-        *unsafe { cuda.get(b"cuGraphExecUpdate_v2\0") }?;
+    let cuGraphExecKernelNodeSetParams:
+        unsafe extern "C" fn(CUgraphExec, CUgraphNode, *const CUDA_KERNEL_NODE_PARAMS) -> CUDAStatus =
+        *unsafe { cuda.get(b"cuGraphExecKernelNodeSetParams_v2\0") }?;
     let cuMemcpyDtoDAsync: unsafe extern "C" fn(CUdeviceptr, CUdeviceptr, usize, CUstream) -> CUDAStatus =
         *unsafe { cuda.get(b"cuMemcpyDtoDAsync_v2\0") }?;
     //let cuCtxDestroy: unsafe extern "C" fn(CUcontext) -> CUDAStatus = *unsafe { cuda.get(b"cuCtxDestroy_v2\0") }?;
@@ -622,11 +631,13 @@ fn load_driver() -> Result<(Arc<Library>, Vec<i32>, CudaFns), BackendError> {
         cuMemcpyPeerAsync,
         cuStreamBeginCapture,
         cuStreamEndCapture,
+        cuGraphCreate,
+        cuGraphAddKernelNode,
         cuGraphInstantiate,
         cuGraphLaunch,
         cuGraphExecDestroy,
         cuGraphDestroy,
-        cuGraphExecUpdate,
+        cuGraphExecKernelNodeSetParams,
         cuMemcpyDtoDAsync,
     };
     let lib = Arc::new(cuda);
@@ -671,11 +682,13 @@ fn spawn_worker(
         cuStreamWaitEvent,
         cuStreamBeginCapture,
         cuStreamEndCapture,
+        cuGraphCreate,
+        cuGraphAddKernelNode,
         cuGraphInstantiate,
         cuGraphLaunch,
         cuGraphExecDestroy,
         cuGraphDestroy,
-        cuGraphExecUpdate,
+        cuGraphExecKernelNodeSetParams,
         cuMemcpyDtoDAsync,
         ..
     } = fns;
@@ -719,12 +732,6 @@ fn spawn_worker(
             }
             return;
         }
-        // Execution events, one per replay-command index: cross-stream
-        // edges become record/wait pairs. Grown to the largest partition
-        // seen and reused across replays — every wait is preceded by a
-        // fresh record in the same submit loop, so reuse is safe.
-        let mut events: Vec<CUevent> = Vec::new();
-
         // Per-axis max grid extents, checked against every evaluated
         // grid dimension before launching (see gws_from_kernel for the
         // compile-time counterpart covering constant dims).
@@ -1115,279 +1122,143 @@ fn spawn_worker(
                         for st in &streams {
                             unsafe { (cuStreamSynchronize)(st.stream) }.check(ErrorStatus::KernelSync)?;
                         }
-                        // One event per command index (aliases never record;
-                        // waits only reference launches).
-                        while events.len() < cmds.len() {
-                            let mut ev: CUevent = ptr::null_mut();
-                            unsafe { (cuEventCreate)(&mut ev, 0) }.check(ErrorStatus::KernelSync)?;
-                            events.push(ev);
-                        }
-                        // Cross-stream edge as a record/wait pair by command
-                        // index. During capture both calls bake into the
-                        // graph; on the direct path they order live streams.
-                        let wait_for = |idx: usize, stream: CUstream| -> Result<(), BackendError> {
-                            for &p in &waits[idx] {
-                                unsafe { (cuStreamWaitEvent)(stream, events[p], 0) }.check(ErrorStatus::KernelLaunch)?;
-                            }
-                            Ok(())
-                        };
-                        let mark_done = |idx: usize, stream: CUstream| -> Result<(), BackendError> {
-                            unsafe { (cuEventRecord)(events[idx], stream) }.check(ErrorStatus::KernelLaunch)?;
-                            Ok(())
-                        };
-                        // Fast tier: identical pointers and scalars — the
-                        // executable is untouched, stream order alone
-                        // serializes: relaunch with no other work.
+                        // Existing graph: only the slot bindings, symbolic
+                        // scalar values and grid extents change between
+                        // replays. Patch every kernel node in place and
+                        // relaunch; never recapture or run cuGraphExecUpdate
+                        // on the per-token hot path.
                         if let Some(id) = graph
-                            && let Some(g) = graphs.get(id)
-                            && g.vars == vars
+                            && graphs.contains_id(id)
                         {
-                            let mut current = Vec::with_capacity(g.ptrs.len());
-                            for arg_slots in &g.node_args {
-                                let mut buffer_ptrs: Vec<u64> = Vec::new();
-                                let mut scalar_values: Vec<Box<[u8]>> = Vec::new();
-                                params_of(arg_slots, &mut buffer_ptrs, &mut scalar_values)?;
-                                current.extend_from_slice(&buffer_ptrs);
-                            }
-                            if current == g.ptrs {
-                                unsafe { (cuGraphLaunch)(g.exec, streams[0].stream) }.check(ErrorStatus::KernelLaunch)?;
-                                return Ok(ReplayResult { fresh, graph });
-                            }
-                        }
-                        // Recapture: re-record the partition into a fresh
-                        // temp graph under current addresses, grids, and
-                        // scalars, plus the metadata for the fast tier.
-                        // Launches take their assigned streams; cross-stream
-                        // edges are event pairs baked into the recording.
-                        // Relaunch pins the executable to streams[0] (the
-                        // launch vehicle — internal concurrency is encoded).
-                        // Fresh sync events for this capture: the
-                        // worker-persistent `events` carry stale
-                        // occurrences from other partitions' executions
-                        // (or this partition's own prior launches), and
-                        // waiting on those inside a capture violates
-                        // stream-capture isolation. Fresh events have no
-                        // prior record, and every edge points at an
-                        // earlier launch, so each wait references a
-                        // record from this same capture — legal. Created
-                        // before BeginCapture (never inside it). One extra
-                        // trailing event is the fork root (index
-                        // `cmds.len()`): side streams enter capture only
-                        // via an entry wait on the origin stream.
-                        let mut cap_events: Vec<CUevent> = Vec::with_capacity(cmds.len() + 1);
-                        for _ in 0..cmds.len() + 1 {
-                            let mut ev: CUevent = ptr::null_mut();
-                            if let Err(e) = unsafe { (cuEventCreate)(&mut ev, 0) }.check(ErrorStatus::KernelSync) {
-                                for old in cap_events {
-                                    let _ = unsafe { (cuEventDestroy)(old) };
-                                }
-                                return Err(e);
-                            }
-                            cap_events.push(ev);
-                        }
-                        let entry = cmds.len();
-                        let recaptured = (|| -> Result<(CUgraph, Vec<Vec<OpId>>, Vec<u64>), BackendError> {
-                            unsafe { (cuStreamBeginCapture)(streams[0].stream, 0) }.check(ErrorStatus::KernelLaunch)?;
-                            // Fork root first: a record on a stream that
-                            // never entered capture is a non-captured
-                            // event, and waiting on one later is an
-                            // isolation error — every side stream forks
-                            // from this record (entry wait below).
-                            unsafe { (cuEventRecord)(cap_events[entry], streams[0].stream) }.check(ErrorStatus::KernelLaunch)?;
-                            let mut entered = vec![false; streams.len()];
-                            let mut node_args: Vec<Vec<OpId>> = Vec::new();
-                            let mut ptrs: Vec<u64> = Vec::new();
-                            // Capture-local edge pair: same record/wait
-                            // shape as the direct path, but over the fresh
-                            // events above so the baked nodes are
-                            // self-consistent on relaunch.
-                            let wait_for = |idx: usize, stream: CUstream| -> Result<(), BackendError> {
-                                for &p in &waits[idx] {
-                                    unsafe { (cuStreamWaitEvent)(stream, cap_events[p], 0) }.check(ErrorStatus::KernelLaunch)?;
-                                }
-                                Ok(())
-                            };
-                            let mark_done = |idx: usize, stream: CUstream| -> Result<(), BackendError> {
-                                unsafe { (cuEventRecord)(cap_events[idx], stream) }.check(ErrorStatus::KernelLaunch)?;
-                                Ok(())
-                            };
+                            let g = graphs.get(id).expect("replay: cached graph is missing");
+                            let exec = g.exec;
+                            let mut launch_idx = 0usize;
                             for (idx, cmd) in cmds.iter().enumerate() {
                                 let Cmd::Launch { program, args, .. } = cmd else { continue };
+                                let node = *g.nodes.get(launch_idx).ok_or_else(|| BackendError {
+                                    status: ErrorStatus::KernelLaunch,
+                                    context: "replay: graph node count changed".into(),
+                                })?;
                                 let CUDAProgram { function, .. } = &programs[program.program_id];
                                 let function = *function;
                                 let (grid, block) = geometry_of(program.program_id, args)?;
                                 let mut buffer_ptrs = Vec::new();
                                 let mut scalar_values = Vec::new();
                                 let mut kernel_params = params_of(args, &mut buffer_ptrs, &mut scalar_values)?;
-                                ptrs.extend_from_slice(&buffer_ptrs);
-                                let stream = streams[queues[idx]].stream;
-                                // Entry: the side stream's first launch
-                                // forks from the origin record — this wait
-                                // is what places the stream in capture mode.
-                                // Without it the stream's records execute
-                                // eagerly (non-captured events).
-                                let q = queues[idx];
-                                if q != 0 && !entered[q] {
-                                    entered[q] = true;
-                                    unsafe { (cuStreamWaitEvent)(stream, cap_events[entry], 0) }
-                                        .check(ErrorStatus::KernelLaunch)?;
-                                }
-                                wait_for(idx, stream)?;
-                                unsafe {
-                                    (cuLaunchKernel)(
-                                        function,
-                                        grid[0],
-                                        grid[1],
-                                        grid[2],
-                                        block[0],
-                                        block[1],
-                                        block[2],
-                                        0,
-                                        stream,
-                                        kernel_params.as_mut_ptr(),
-                                        ptr::null_mut(),
-                                    )
-                                }
-                                .check(ErrorStatus::KernelLaunch)?;
-                                mark_done(idx, stream)?;
-                                node_args.push(args.clone());
-                            }
-                            // Exit/join: every side stream that entered
-                            // capture must rejoin the origin before
-                            // EndCapture (UNJOINED otherwise). The origin
-                            // waits on each entered side stream's last
-                            // recorded event.
-                            for (q, &entered_q) in entered.iter().enumerate().skip(1) {
-                                if !entered_q {
-                                    continue;
-                                }
-                                let mut last = None;
-                                for (idx, cmd) in cmds.iter().enumerate().rev() {
-                                    if matches!(cmd, Cmd::Launch { .. }) && queues[idx] == q {
-                                        last = Some(idx);
-                                        break;
-                                    }
-                                }
-                                let Some(l) = last else { continue };
-                                unsafe { (cuStreamWaitEvent)(streams[0].stream, cap_events[l], 0) }
+                                let node_params = CUDA_KERNEL_NODE_PARAMS {
+                                    func: function,
+                                    grid_dim_x: grid[0],
+                                    grid_dim_y: grid[1],
+                                    grid_dim_z: grid[2],
+                                    block_dim_x: block[0],
+                                    block_dim_y: block[1],
+                                    block_dim_z: block[2],
+                                    shared_mem_bytes: 0,
+                                    kernel_params: kernel_params.as_mut_ptr(),
+                                    extra: ptr::null_mut(),
+                                    kern: ptr::null_mut(),
+                                    ctx: ptr::null_mut(),
+                                };
+                                unsafe { (cuGraphExecKernelNodeSetParams)(exec, node, &node_params) }
                                     .check(ErrorStatus::KernelLaunch)?;
+                                launch_idx += 1;
+                                let _ = idx;
                             }
+                            if launch_idx != g.nodes.len() {
+                                return Err(BackendError {
+                                    status: ErrorStatus::KernelLaunch,
+                                    context: "replay: graph launch count changed".into(),
+                                });
+                            }
+                            unsafe { (cuGraphLaunch)(exec, streams[0].stream) }.check(ErrorStatus::KernelLaunch)?;
+                            return Ok(ReplayResult { fresh, graph });
+                        }
+                        // First replay: build the graph explicitly from the
+                        // scheduled command order. Same-queue commands are
+                        // chained in stream order; cross-queue RAW/WAR/WAW
+                        // edges come directly from `waits`, so no stream
+                        // capture or event nodes are needed.
+                        let built = (|| -> Result<(CUgraph, CUgraphExec, Vec<CUgraphNode>, Vec<Vec<OpId>>), BackendError> {
                             let mut graph_raw: CUgraph = ptr::null_mut();
-                            unsafe { (cuStreamEndCapture)(streams[0].stream, &raw mut graph_raw) }
-                                .check(ErrorStatus::KernelLaunch)?;
-                            Ok((graph_raw, node_args, ptrs))
-                        })();
-                        // Update tier: an entry exists — swap the fresh
-                        // recording into the live executable. The
-                        // previous launch is async on several streams now:
-                        // drain them all, updating a running executable
-                        // is not allowed.
-                        if let Some(id) = graph
-                            && graphs.contains_id(id)
-                        {
-                            for st in &streams {
-                                unsafe { (cuStreamSynchronize)(st.stream) }.check(ErrorStatus::KernelSync)?;
-                            }
-                            let (tmp, node_args, ptrs) = match recaptured {
-                                Ok(t) => t,
+                            unsafe { (cuGraphCreate)(&raw mut graph_raw, 0) }.check(ErrorStatus::KernelLaunch)?;
+                            let inner = (|| -> Result<(Vec<CUgraphNode>, Vec<Vec<OpId>>), BackendError> {
+                                let mut cmd_nodes: Vec<CUgraphNode> = vec![ptr::null_mut(); cmds.len()];
+                                let mut last_on_queue: Vec<CUgraphNode> = vec![ptr::null_mut(); streams.len()];
+                                let mut nodes: Vec<CUgraphNode> = Vec::new();
+                                let mut node_args: Vec<Vec<OpId>> = Vec::new();
+                                for (idx, cmd) in cmds.iter().enumerate() {
+                                    let Cmd::Launch { program, args, .. } = cmd else { continue };
+                                    let CUDAProgram { function, .. } = &programs[program.program_id];
+                                    let function = *function;
+                                    let (grid, block) = geometry_of(program.program_id, args)?;
+                                    let mut buffer_ptrs = Vec::new();
+                                    let mut scalar_values = Vec::new();
+                                    let mut kernel_params = params_of(args, &mut buffer_ptrs, &mut scalar_values)?;
+                                    let q = queues[idx];
+                                    let mut deps: Vec<CUgraphNode> = Vec::new();
+                                    let prev = last_on_queue[q];
+                                    if !prev.is_null() {
+                                        deps.push(prev);
+                                    }
+                                    for &p in &waits[idx] {
+                                        if let Some(&dep) = cmd_nodes.get(p)
+                                            && !dep.is_null()
+                                            && !deps.contains(&dep)
+                                        {
+                                            deps.push(dep);
+                                        }
+                                    }
+                                    let node_params = CUDA_KERNEL_NODE_PARAMS {
+                                        func: function,
+                                        grid_dim_x: grid[0],
+                                        grid_dim_y: grid[1],
+                                        grid_dim_z: grid[2],
+                                        block_dim_x: block[0],
+                                        block_dim_y: block[1],
+                                        block_dim_z: block[2],
+                                        shared_mem_bytes: 0,
+                                        kernel_params: kernel_params.as_mut_ptr(),
+                                        extra: ptr::null_mut(),
+                                        kern: ptr::null_mut(),
+                                        ctx: ptr::null_mut(),
+                                    };
+                                    let mut node: CUgraphNode = ptr::null_mut();
+                                    unsafe {
+                                        (cuGraphAddKernelNode)(
+                                            &raw mut node,
+                                            graph_raw,
+                                            deps.as_ptr(),
+                                            deps.len(),
+                                            &node_params,
+                                        )
+                                    }
+                                    .check(ErrorStatus::KernelLaunch)?;
+                                    cmd_nodes[idx] = node;
+                                    last_on_queue[q] = node;
+                                    nodes.push(node);
+                                    node_args.push(args.clone());
+                                }
+                                Ok((nodes, node_args))
+                            })();
+                            let (nodes, node_args) = match inner {
+                                Ok(v) => v,
                                 Err(e) => {
-                                    // Retire the entry fully: the failed
-                                    // recording's fresh events die with it,
-                                    // and so does the stale executable (a
-                                    // failed recapture invalidates the graph).
-                                    for ev in cap_events {
-                                        let _ = unsafe { (cuEventDestroy)(ev) };
-                                    }
-                                    let old = unsafe { graphs.remove_and_return(id) };
-                                    let _ = unsafe { (cuGraphExecDestroy)(old.exec) }.check(ErrorStatus::Deinitialization);
-                                    for ev in old.events {
-                                        let _ = unsafe { (cuEventDestroy)(ev) };
-                                    }
+                                    let _ = unsafe { (cuGraphDestroy)(graph_raw) };
                                     return Err(e);
                                 }
                             };
-                            let exec = graphs.get(id).expect("replay: cached graph is missing").exec;
-                            let mut info = CUgraphExecUpdateResultInfo {
-                                result: 0,
-                                error_node: ptr::null_mut(),
-                                error_from_node: ptr::null_mut(),
-                            };
-                            let updated =
-                                unsafe { (cuGraphExecUpdate)(exec, tmp, &raw mut info) }.check(ErrorStatus::KernelLaunch).is_ok()
-                                    && info.result == 0;
-                            if updated {
-                                unsafe { (cuGraphDestroy)(tmp) }.check(ErrorStatus::Deinitialization)?;
-                                if let Some(g) = graphs.get_mut(id) {
-                                    // The updated executable references the
-                                    // fresh recording's events now: swap them
-                                    // in, destroy the previous set (drained
-                                    // above, no longer referenced).
-                                    let old = std::mem::replace(&mut g.events, cap_events);
-                                    for ev in old {
-                                        let _ = unsafe { (cuEventDestroy)(ev) };
-                                    }
-                                    g.node_args = node_args;
-                                    g.ptrs = ptrs;
-                                    g.vars = vars.clone();
-                                }
-                                unsafe { (cuGraphLaunch)(exec, streams[0].stream) }.check(ErrorStatus::KernelLaunch)?;
-                                return Ok(ReplayResult { fresh, graph });
-                            }
-                            // Topology changed: replace the executable
-                            // under the same id, keep the temp only on
-                            // success so a failure keeps no half state.
-                            unsafe { (cuGraphExecDestroy)(exec) }.check(ErrorStatus::Deinitialization)?;
-                            let mut new_exec: CUgraphExec = ptr::null_mut();
+                            let mut exec: CUgraphExec = ptr::null_mut();
                             if let Err(e) =
-                                unsafe { (cuGraphInstantiate)(&raw mut new_exec, tmp, ptr::null_mut(), ptr::null_mut(), 0) }
+                                unsafe { (cuGraphInstantiate)(&raw mut exec, graph_raw, ptr::null_mut(), ptr::null_mut(), 0) }
                                     .check(ErrorStatus::KernelLaunch)
                             {
-                                unsafe { (cuGraphDestroy)(tmp) }.check(ErrorStatus::Deinitialization)?;
-                                for ev in cap_events {
-                                    let _ = unsafe { (cuEventDestroy)(ev) };
-                                }
-                                let old = unsafe { graphs.remove_and_return(id) };
-                                for ev in old.events {
-                                    let _ = unsafe { (cuEventDestroy)(ev) };
-                                }
+                                let _ = unsafe { (cuGraphDestroy)(graph_raw) };
                                 return Err(e);
                             }
-                            unsafe { (cuGraphDestroy)(tmp) }.check(ErrorStatus::Deinitialization)?;
-                            if let Some(g) = graphs.get_mut(id) {
-                                // Drained above: the previous set is dead,
-                                // destroy it before overwriting the entry.
-                                let old = std::mem::take(&mut g.events);
-                                for ev in old {
-                                    let _ = unsafe { (cuEventDestroy)(ev) };
-                                }
-                                *g = CapturedGraph { exec: new_exec, node_args, ptrs, vars: vars.clone(), events: cap_events };
-                            }
-                            unsafe { (cuGraphLaunch)(new_exec, streams[0].stream) }.check(ErrorStatus::KernelLaunch)?;
-                            return Ok(ReplayResult { fresh, graph });
-                        }
-                        // Capture path: no entry — instantiate the fresh
-                        // recording and store it.
-                        let (tmp, node_args, ptrs) = match recaptured {
-                            Ok(t) => t,
-                            Err(e) => {
-                                for ev in cap_events {
-                                    let _ = unsafe { (cuEventDestroy)(ev) };
-                                }
-                                return Err(e);
-                            }
-                        };
-                        let mut exec: CUgraphExec = ptr::null_mut();
-                        if let Err(e) = unsafe { (cuGraphInstantiate)(&raw mut exec, tmp, ptr::null_mut(), ptr::null_mut(), 0) }
-                            .check(ErrorStatus::KernelLaunch)
-                        {
-                            unsafe { (cuGraphDestroy)(tmp) }.check(ErrorStatus::Deinitialization)?;
-                            for ev in cap_events {
-                                let _ = unsafe { (cuEventDestroy)(ev) };
-                            }
-                            return Err(e);
-                        }
-                        unsafe { (cuGraphDestroy)(tmp) }.check(ErrorStatus::Deinitialization)?;
-                        let id = graphs.push(CapturedGraph { exec, node_args, ptrs, vars: vars.clone(), events: cap_events });
+                            Ok((graph_raw, exec, nodes, node_args))
+                        })();
+                        let (graph_raw, exec, nodes, node_args) = built?;
+                        let id = graphs.push(CapturedGraph { exec, graph: graph_raw, nodes, node_args });
                         unsafe { (cuGraphLaunch)(exec, streams[0].stream) }.check(ErrorStatus::KernelLaunch)?;
                         Ok(ReplayResult { fresh, graph: Some(id) })
                     })();
@@ -1475,16 +1346,13 @@ fn spawn_worker(
                     let _ = reply.send(result);
                 }
                 CUDACommand::DestroyGraph { id } => {
-                    // Tolerant: an unknown id is already gone (recapture
-                    // replaced it, or the worker never stored it). Drain:
-                    // the handle may drop while its launch is in flight.
+                    // Tolerant: an unknown id is already gone. Drain: the
+                    // handle may drop while its launch is in flight.
                     let _ = unsafe { (cuStreamSynchronize)(streams[0].stream) }.check(ErrorStatus::KernelSync);
                     if graphs.contains_id(id) {
                         let old = unsafe { graphs.remove_and_return(id) };
                         let _ = unsafe { (cuGraphExecDestroy)(old.exec) }.check(ErrorStatus::Deinitialization);
-                        for ev in old.events {
-                            let _ = unsafe { (cuEventDestroy)(ev) };
-                        }
+                        let _ = unsafe { (cuGraphDestroy)(old.graph) }.check(ErrorStatus::Deinitialization);
                     }
                 }
                 CUDACommand::ReleaseProgram { program_id } => {
@@ -2509,17 +2377,24 @@ enum CUgraphNodeType {
     MemAlloc = 11,
     MemFree = 12,
 }
-/// Kernel-node params for capture-free node updates. v2 layout (CUDA 12+):
-/// the trailing `kern`/`ctx` are only referenced when `func` is NULL —
-/// `cuGraphExecUpdate` result info: only the status word is read here.
-/// Full header layout (`CUgraphExecUpdateResultInfo_v1`); `result == 0`
-/// is `CU_GRAPH_EXEC_UPDATE_SUCCESS`.
+/// Kernel-node params for graph construction and capture-free node updates.
+/// v2 layout (CUDA 12+): the trailing `kern`/`ctx` are only referenced when
+/// `func` is NULL.
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
-struct CUgraphExecUpdateResultInfo {
-    result: u32,
-    error_node: CUgraphNode,
-    error_from_node: CUgraphNode,
+struct CUDA_KERNEL_NODE_PARAMS {
+    func: CUfunction,
+    grid_dim_x: u32,
+    grid_dim_y: u32,
+    grid_dim_z: u32,
+    block_dim_x: u32,
+    block_dim_y: u32,
+    block_dim_z: u32,
+    shared_mem_bytes: u32,
+    kernel_params: *mut *mut c_void,
+    extra: *mut *mut c_void,
+    kern: *mut c_void,
+    ctx: *mut c_void,
 }
 #[allow(unused)]
 #[repr(u32)]

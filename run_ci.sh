@@ -37,7 +37,7 @@ run_tests() {
             sel="--test $name"
         fi
         start=$(date +%s)
-        if (cd "$dir" && ZYX_DEV="$dev" timeout -k 5 "$cap" cargo test $sel --quiet -- --skip mnist); then
+        if (cd "$dir" && ZYX_DEV="$dev" timeout -k 5 "$cap" cargo test $sel --quiet); then
             echo "ci: $crate $name: ok ($(( $(date +%s) - start ))s)"
         else
             rc=$?

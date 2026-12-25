@@ -106,6 +106,10 @@ fn main() -> Result<(), ZyxError> {
     // optimizer state are captured once, and `net ∪ optim ∪ loss` as outputs
     // is what makes the plan keep the in-place `assign` stores.
     let tape = Tape::new(&net)?;
+    // The warm-up realized the momentum buffers as backing leaves; promote
+    // them into the trace so SGD's in-place `assign` stores them in this tape
+    // instead of assigning a tape expression into an unrelated leaf.
+    tape.extend(optim.iter())?;
     tape.add(&train_x)?;
     tape.add(&train_y)?;
     // `freeze` only accepts tape leaves as declared inputs; promoting the
