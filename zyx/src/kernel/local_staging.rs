@@ -450,6 +450,16 @@ impl Kernel {
                         op_id = self.next_op(op_id);
                         continue;
                     };
+                    // A tile invariant across an enclosing loop would be
+                    // refilled on every iteration of that loop because the
+                    // fill sits inside the stripped loop; leave such loads to
+                    // the outer loop's own staging.
+                    let enclosing_invariant =
+                        open.iter().rev().skip_while(|&&l| l != loop_id).skip(1).any(|&l| !map.contains_key(&l));
+                    if enclosing_invariant {
+                        op_id = self.next_op(op_id);
+                        continue;
+                    }
                     let Op::Loop { len: loop_len } = *self.at(loop_id) else {
                         unreachable!()
                     };

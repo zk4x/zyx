@@ -29,7 +29,10 @@ use crate::{
     slab::Slab,
 };
 
-use super::{AllocPlan, ChunkId, Cmd, DTypeCapability, DeviceInfo, DeviceProgramId, GwsDim, LaunchArg, Placement, Pool, Shard};
+use super::{
+    AllocPlan, Buffer, ChunkId, ChunkPool, Cmd, DTypeCapability, DeviceInfo, DeviceProgramId, GwsDim, LaunchArg, MemCtx,
+    Placement, Pool, Shard,
+};
 
 /// One initialized Vulkan memory pool per ordinal (process-wide table).
 type PoolTable = Vec<Mutex<VulkanMemoryPool>>;
@@ -414,11 +417,6 @@ enum VulkanCommand {
     /// Free every free-list buffer at once (submit + full drain first).
     /// The only VRAM reclamation; every released id becomes invalid.
     Dispose,
-    /// All-or-nothing claim of free-list ids for stable addresses.
-    TryReuse {
-        buffer_ids: Set<ChunkId>,
-        reply: Sender<Result<bool, BackendError>>,
-    },
     /// Async copy into this pool's buffer (host-mapped memcpy on the worker,
     /// ordered against pending/in-flight GPU work). The staging chunk is
     /// caller-owned: the caller releases it after the reply, holding the
@@ -566,13 +564,6 @@ impl VulkanMemoryPool {
     pub(super) fn dispose(&mut self) {
         self.tx.send(VulkanCommand::Dispose).unwrap();
     }
-    /// Tries to reuse existing allocations, all or nothing: every id must
-    /// be on the free list (stable addresses) or nothing is claimed.
-    pub(super) fn try_reuse_allocations(&mut self, buffer_ids: &Set<ChunkId>) -> bool {
-        let (reply, reply_rx) = channel();
-        self.tx.send(VulkanCommand::TryReuse { buffer_ids: buffer_ids.clone(), reply }).unwrap();
-        reply_rx.recv().unwrap().unwrap_or(false)
-    }
     /// Blocking read-back (sync point).
     pub(super) fn pool_to_host(&mut self, src: ChunkId, dst: &mut [u8]) -> Result<(), BackendError> {
         self.pool_to_host_at(src, 0, dst)
@@ -598,11 +589,99 @@ struct VulkanProgram {
 
 /// A buffer in the Vulkan memory pool: a device buffer with mapped host pointer.
 #[derive(Debug)]
-pub(super) struct VulkanBuffer {
-    buf: VkBuffer,
-    mem: VkDeviceMemory,
-    ptr: *mut u8,
-    bytes: usize,
+pub(crate) struct VulkanBuffer {
+    pub(super) buf: VkBuffer,
+    pub(super) mem: VkDeviceMemory,
+    pub(super) ptr: *mut u8,
+}
+
+pub(crate) struct VulkanMemCtx {
+    device: VkDevice,
+    gpu: VkPhysicalDevice,
+    vkCreateBuffer:
+        unsafe extern "system" fn(VkDevice, *const VkBufferCreateInfo, *const std::ffi::c_void, *mut VkBuffer) -> VkResult,
+    vkGetBufferMemoryRequirements: unsafe extern "system" fn(VkDevice, VkBuffer, *mut VkMemoryRequirements),
+    vkGetPhysicalDeviceMemoryProperties: unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceMemoryProperties),
+    vkAllocateMemory: unsafe extern "system" fn(
+        VkDevice,
+        *const VkMemoryAllocateInfo,
+        *const std::ffi::c_void,
+        *mut VkDeviceMemory,
+    ) -> VkResult,
+    vkBindBufferMemory: unsafe extern "system" fn(VkDevice, VkBuffer, VkDeviceMemory, u64) -> VkResult,
+    vkMapMemory: unsafe extern "system" fn(VkDevice, VkDeviceMemory, u64, u64, u32, *mut *mut std::ffi::c_void) -> VkResult,
+    vkUnmapMemory: unsafe extern "system" fn(VkDevice, VkDeviceMemory),
+    vkDestroyBuffer: unsafe extern "system" fn(VkDevice, VkBuffer, *const std::ffi::c_void),
+    vkFreeMemory: unsafe extern "system" fn(VkDevice, VkDeviceMemory, *const std::ffi::c_void),
+}
+
+pub(super) fn alloc_buffer(ctx: &VulkanMemCtx, bytes: usize) -> Result<VulkanBuffer, BackendError> {
+    let size = bytes as u64;
+    let usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    let ci = VkBufferCreateInfo {
+        sType: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        pNext: std::ptr::null(),
+        flags: 0,
+        size,
+        usage,
+        sharingMode: VK_SHARING_MODE_EXCLUSIVE,
+        queueFamilyIndexCount: 0,
+        pQueueFamilyIndices: std::ptr::null(),
+    };
+    let mut buf = std::ptr::null_mut();
+    let res = unsafe { (ctx.vkCreateBuffer)(ctx.device, &ci, std::ptr::null(), &mut buf) };
+    if res != VK_SUCCESS {
+        return Err(BackendError { status: ErrorStatus::MemoryAllocation, context: format!("vkCreateBuffer: {res}").into() });
+    }
+    let mut req: VkMemoryRequirements = unsafe { std::mem::zeroed() };
+    unsafe { (ctx.vkGetBufferMemoryRequirements)(ctx.device, buf, &mut req) };
+    let mem_type = find_mem_type(
+        ctx.gpu,
+        req.memoryTypeBits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        ctx.vkGetPhysicalDeviceMemoryProperties,
+    )
+    .ok_or_else(|| BackendError { status: ErrorStatus::MemoryAllocation, context: "no suitable memory type".into() })?;
+    let alloc = VkMemoryAllocateInfo {
+        sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        pNext: std::ptr::null(),
+        allocationSize: req.size,
+        memoryTypeIndex: mem_type,
+    };
+    let mut mem = std::ptr::null_mut();
+    let res = unsafe { (ctx.vkAllocateMemory)(ctx.device, &alloc, std::ptr::null(), &mut mem) };
+    if res != VK_SUCCESS {
+        let _ = unsafe { (ctx.vkDestroyBuffer)(ctx.device, buf, std::ptr::null()) };
+        return Err(BackendError { status: ErrorStatus::MemoryAllocation, context: format!("vkAllocateMemory: {res}").into() });
+    }
+    let res = unsafe { (ctx.vkBindBufferMemory)(ctx.device, buf, mem, 0) };
+    if res != VK_SUCCESS {
+        unsafe {
+            (ctx.vkDestroyBuffer)(ctx.device, buf, std::ptr::null());
+            (ctx.vkFreeMemory)(ctx.device, mem, std::ptr::null());
+        }
+        return Err(BackendError { status: ErrorStatus::MemoryAllocation, context: format!("vkBindBufferMemory: {res}").into() });
+    }
+    let mut ptr = std::ptr::null_mut();
+    let res = unsafe { (ctx.vkMapMemory)(ctx.device, mem, 0, size, 0, &mut ptr) };
+    if res != VK_SUCCESS {
+        unsafe {
+            (ctx.vkDestroyBuffer)(ctx.device, buf, std::ptr::null());
+            (ctx.vkFreeMemory)(ctx.device, mem, std::ptr::null());
+        }
+        return Err(BackendError { status: ErrorStatus::MemoryAllocation, context: format!("vkMapMemory: {res}").into() });
+    }
+    Ok(VulkanBuffer { buf, mem, ptr: ptr.cast::<u8>() })
+}
+
+pub(super) fn free_buffer(ctx: &VulkanMemCtx, buffer: VulkanBuffer) {
+    if !buffer.ptr.is_null() {
+        unsafe { (ctx.vkUnmapMemory)(ctx.device, buffer.mem) };
+    }
+    unsafe {
+        (ctx.vkDestroyBuffer)(ctx.device, buffer.buf, std::ptr::null());
+        (ctx.vkFreeMemory)(ctx.device, buffer.mem, std::ptr::null());
+    }
 }
 
 // ── Device ───────────────────────────────────────────────────────────────────
@@ -906,7 +985,7 @@ fn submit_window(
     device: VkDevice,
     cmd_pool: VkCommandPool,
     desc_pool: VkDescriptorPool,
-    buffers: &Slab<ChunkId, VulkanBuffer>,
+    buffers: &ChunkPool,
     programs: &Slab<DeviceProgramId, VulkanProgram>,
     max_grid: &[Dim],
     inflight: &mut Vec<InFlight>,
@@ -992,10 +1071,14 @@ fn submit_window(
                     push_off += size;
                 }
                 ResolvedArg::Buffer { chunk, offset, len } => {
-                    debug_assert!(buffers.contains_id(*chunk), "vulkan launch arg addresses an unknown buffer");
-                    let resolved = &buffers[*chunk];
+                    debug_assert!(buffers.chunks.contains_id(*chunk), "vulkan launch arg addresses an unknown buffer");
+                    let chunk_entry = &buffers.chunks[*chunk];
+                    let resolved = chunk_entry.buffer.vulkan();
                     debug_assert!(!resolved.buf.is_null(), "vulkan launch arg addresses a null buffer");
-                    debug_assert!(offset.saturating_add(*len) <= resolved.bytes, "vulkan launch arg region overruns its chunk");
+                    debug_assert!(
+                        offset.saturating_add(*len) <= chunk_entry.bytes,
+                        "vulkan launch arg region overruns its chunk"
+                    );
                     buf_infos.push(VkDescriptorBufferInfo { buffer: resolved.buf, offset: *offset as u64, range: *len as u64 });
                 }
             }
@@ -1761,6 +1844,7 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
             name: name.clone().into_boxed_str(),
         };
 
+        let pool_id = Pool::Vulkan(u16::try_from(pools.len()).expect("So many Vulkan devices..."));
         std::thread::spawn({
             let free_bytes_atomic = Arc::clone(&free_bytes_atomic);
             let dev_info = Arc::new(dev_info.clone());
@@ -1804,98 +1888,21 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                     return;
                 }
 
-                let mut buffers: Slab<ChunkId, VulkanBuffer> = Slab::new();
-                // Free-list ids for stable-address reuse (`Release`
-                // inserts, `TryReuse`/`Allocate` claim, `Dispose` frees),
-                // keyed by the reserved byte size. Exact size only: a
-                // smaller request never takes a larger block, so a big
-                // buffer cannot be spent on a small output and then be
-                // missing for the big one (CUDA and tinygrad do the same).
-                // Slab entries stay so ChunkIds are monotonic and never
-                // alias a different buffer.
-                let mut free_set: Map<usize, Vec<ChunkId>> = Map::default();
-                // The byte size a buffer actually reserves; the free-list key
-                // on every path (allocate, release, replay), so an exact-size
-                // hit means the same reservation.
-                let reserved = |bytes: usize| (bytes + 3) & !3;
+                let mut chunks = ChunkPool::new(pool_id, Arc::clone(&free_bytes_atomic));
+                let mut mem_ctx = MemCtx::Vulkan(VulkanMemCtx {
+                    device,
+                    gpu,
+                    vkCreateBuffer,
+                    vkGetBufferMemoryRequirements,
+                    vkGetPhysicalDeviceMemoryProperties,
+                    vkAllocateMemory,
+                    vkBindBufferMemory,
+                    vkMapMemory,
+                    vkUnmapMemory,
+                    vkDestroyBuffer,
+                    vkFreeMemory,
+                });
                 let mut programs: Slab<DeviceProgramId, VulkanProgram> = Slab::new();
-
-                macro_rules! send_or_continue {
-                    ($expr:expr, $tx:expr) => {
-                        match $expr {
-                            Ok(v) => v,
-                            Err(e) => {
-                                let _ = $tx.send(Err(e));
-                                continue;
-                            }
-                        }
-                    };
-                }
-
-                let create_buffer = |size: u64| -> Result<(VkBuffer, VkDeviceMemory, *mut u8), BackendError> {
-                    let usage =
-                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-                    let ci = VkBufferCreateInfo {
-                        sType: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                        pNext: std::ptr::null(),
-                        flags: 0,
-                        size,
-                        usage,
-                        sharingMode: VK_SHARING_MODE_EXCLUSIVE,
-                        queueFamilyIndexCount: 0,
-                        pQueueFamilyIndices: std::ptr::null(),
-                    };
-                    let mut buf = std::ptr::null_mut();
-                    let res = unsafe { vkCreateBuffer(device, &ci, std::ptr::null(), &mut buf) };
-                    if res != VK_SUCCESS {
-                        return Err(BackendError {
-                            status: ErrorStatus::MemoryAllocation,
-                            context: format!("vkCreateBuffer: {res}").into(),
-                        });
-                    }
-                    let mut req: VkMemoryRequirements = unsafe { std::mem::zeroed() };
-                    unsafe { vkGetBufferMemoryRequirements(device, buf, &mut req) };
-                    let mem_type = find_mem_type(
-                        gpu,
-                        req.memoryTypeBits,
-                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                        vkGetPhysicalDeviceMemoryProperties,
-                    )
-                    .ok_or_else(|| BackendError {
-                        status: ErrorStatus::MemoryAllocation,
-                        context: "no suitable memory type".into(),
-                    })?;
-                    let alloc = VkMemoryAllocateInfo {
-                        sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-                        pNext: std::ptr::null(),
-                        allocationSize: req.size,
-                        memoryTypeIndex: mem_type,
-                    };
-                    let mut mem = std::ptr::null_mut();
-                    let res = unsafe { vkAllocateMemory(device, &alloc, std::ptr::null(), &mut mem) };
-                    if res != VK_SUCCESS {
-                        return Err(BackendError {
-                            status: ErrorStatus::MemoryAllocation,
-                            context: format!("vkAllocateMemory: {res}").into(),
-                        });
-                    }
-                    let res = unsafe { vkBindBufferMemory(device, buf, mem, 0) };
-                    if res != VK_SUCCESS {
-                        return Err(BackendError {
-                            status: ErrorStatus::MemoryAllocation,
-                            context: format!("vkBindBufferMemory: {res}").into(),
-                        });
-                    }
-                    let mut ptr = std::ptr::null_mut();
-                    let res = unsafe { vkMapMemory(device, mem, 0, size, 0, &mut ptr) };
-                    if res != VK_SUCCESS {
-                        return Err(BackendError {
-                            status: ErrorStatus::MemoryAllocation,
-                            context: format!("vkMapMemory: {res}").into(),
-                        });
-                    }
-                    Ok((buf, mem, ptr.cast::<u8>()))
-                };
 
                 // Pending micro-batch window: launches accumulate here in
                 // program order until MICRO_BATCH_WINDOW is reached (or a
@@ -1906,11 +1913,6 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                 // fence signals (swept each loop iteration, drained at sync
                 // points and buffer releases).
                 let mut inflight: Vec<InFlight> = Vec::new();
-                // Same-replay deaths: their last readers may still be in
-                // flight, so they join the free list only at the next
-                // full drain (Replay opening, PoolToHost, LaunchTimed,
-                // Dispose), when completion is proven. No polling, ever.
-                let mut pending_free: Vec<ChunkId> = Vec::new();
                 // First async submission error since the last sync point.
                 let mut last_error: Option<BackendError> = None;
 
@@ -1929,131 +1931,16 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                     );
                     match cmd {
                         VulkanCommand::Allocate { bytes, reply } => {
-                            // Exact-size reuse first (stable addresses
-                            // across repeats: those bytes were already paid
-                            // for); else fresh.
-                            let size = (bytes + 3) & !3;
-                            if let Some(id) = free_set.get_mut(&(size as usize)).and_then(|ids| ids.pop()) {
-                                let _ = reply.send(Ok(id));
-                                continue;
-                            }
-                            let (buf, mem, ptr) = send_or_continue!(create_buffer(size as u64), reply);
-                            let id = buffers.push(VulkanBuffer { buf, mem, ptr, bytes: bytes as usize });
-                            free_bytes_atomic.fetch_sub(size as u64, Ordering::SeqCst);
-                            let _ = reply.send(Ok(id));
-                        }
-                        VulkanCommand::Release { buffer_id } => {
-                            // Put the id on the free list for
-                            // stable-address reuse. Frees nothing: VRAM is
-                            // reclaimed only by Dispose. A released id may
-                            // still be in flight (async replays release
-                            // early) — claims stay safe because every
-                            // CPU-side use (Copy, PoolToHost) and every
-                            // replay opening drains first, and GPU-side
-                            // order comes from the single in-order queue.
-                            if !buffers.contains_id(buffer_id) {
-                                debug_assert!(false, "release of unknown Vulkan buffer {buffer_id:?}");
-                                continue;
-                            }
-                            debug_assert!(
-                                !free_set.get(&reserved(buffers[buffer_id].bytes)).is_some_and(|ids| ids.contains(&buffer_id)),
-                                "double release of Vulkan buffer {buffer_id:?}"
-                            );
-                            free_set.entry(reserved(buffers[buffer_id].bytes)).or_default().push(buffer_id);
-                        }
-                        VulkanCommand::Dispose => {
-                            // The only reclamation: submit the pending
-                            // window, then drain every in-flight batch —
-                            // completion implies completion of every queued
-                            // use of every free buffer. Then destroy the
-                            // whole free list at once; every released id
-                            // becomes invalid.
+                            // Sync point before a host allocation can reuse or
+                            // free cached chunks: an async replay may still be
+                            // reading them.
                             if let Err(err) = submit_window(
                                 &mut pending,
                                 queue,
                                 device,
                                 cmd_pool,
                                 desc_pool,
-                                &buffers,
-                                &programs,
-                                &dev_info.max_global_work_dims,
-                                &mut inflight,
-                                debug_dev,
-                                vkAllocateDescriptorSets,
-                                vkUpdateDescriptorSets,
-                                vkAllocateCommandBuffers,
-                                vkBeginCommandBuffer,
-                                vkEndCommandBuffer,
-                                vkCmdBindPipeline,
-                                vkCmdPushConstants,
-                                vkCmdBindDescriptorSets,
-                                vkCmdDispatch,
-                                vkCreateFence,
-                                vkQueueSubmit,
-                            ) && last_error.is_none()
-                            {
-                                last_error = Some(err);
-                            }
-                            drain_all(
-                                &mut inflight,
-                                device,
-                                cmd_pool,
-                                desc_pool,
-                                vkWaitForFences,
-                                vkFreeCommandBuffers,
-                                vkFreeDescriptorSets,
-                                vkDestroyFence,
-                            );
-                            for id in pending_free.drain(..) {
-                                free_set.entry(reserved(buffers[id].bytes)).or_default().push(id);
-                            }
-                            for (_, ids) in core::mem::take(&mut free_set) {
-                                for buffer_id in ids {
-                                    let VulkanBuffer { buf, mem, ptr, bytes } = unsafe { buffers.remove_and_return(buffer_id) };
-                                    if !ptr.is_null() {
-                                        unsafe { vkUnmapMemory(device, mem) };
-                                    }
-                                    unsafe {
-                                        vkDestroyBuffer(device, buf, std::ptr::null());
-                                        vkFreeMemory(device, mem, std::ptr::null());
-                                    }
-                                    free_bytes_atomic.fetch_add(reserved(bytes) as u64, Ordering::SeqCst);
-                                }
-                            }
-                        }
-                        VulkanCommand::TryReuse { buffer_ids, reply } => {
-                            // All-or-nothing: every id must be on the free
-                            // list, else some address moved and the graph
-                            // must be retraced. Exact size, like `Allocate`.
-                            let ok = buffer_ids.iter().all(|id| {
-                                buffers.contains_id(*id)
-                                    && free_set.get(&reserved(buffers[*id].bytes)).is_some_and(|ids| ids.contains(id))
-                            });
-                            if ok {
-                                for id in &buffer_ids {
-                                    if let Some(ids) = free_set.get_mut(&reserved(buffers[*id].bytes)) {
-                                        ids.retain(|x| x != id);
-                                    }
-                                }
-                            }
-                            let _ = reply.send(Ok(ok));
-                        }
-                        VulkanCommand::Copy { src_ptr, bytes, dst_buf, dst_offset, reply } => {
-                            // Host-mapped memcpy done on the worker. Full
-                            // sync point (like PoolToHost): the destination
-                            // chunk may have been claimed from the free
-                            // list while its last reader was still in
-                            // flight (async replays release early), so only
-                            // a fence proves it safe to overwrite. Copies
-                            // are off the hot path — correctness over
-                            // pipelining here.
-                            if let Err(err) = submit_window(
-                                &mut pending,
-                                queue,
-                                device,
-                                cmd_pool,
-                                desc_pool,
-                                &buffers,
+                                &chunks,
                                 &programs,
                                 &dev_info.max_global_work_dims,
                                 &mut inflight,
@@ -2087,11 +1974,111 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                                 let _ = reply.send(Err(err));
                                 continue;
                             }
-                            for id in pending_free.drain(..) {
-                                free_set.entry(reserved(buffers[id].bytes)).or_default().push(id);
+                            chunks.note_complete();
+                            let _ = reply.send(chunks.allocate(&mut mem_ctx, bytes));
+                        }
+                        VulkanCommand::Release { buffer_id } => {
+                            chunks.release(buffer_id);
+                        }
+                        VulkanCommand::Dispose => {
+                            // Submit the pending window and drain every
+                            // in-flight batch before destroying cached chunks.
+                            if let Err(err) = submit_window(
+                                &mut pending,
+                                queue,
+                                device,
+                                cmd_pool,
+                                desc_pool,
+                                &chunks,
+                                &programs,
+                                &dev_info.max_global_work_dims,
+                                &mut inflight,
+                                debug_dev,
+                                vkAllocateDescriptorSets,
+                                vkUpdateDescriptorSets,
+                                vkAllocateCommandBuffers,
+                                vkBeginCommandBuffer,
+                                vkEndCommandBuffer,
+                                vkCmdBindPipeline,
+                                vkCmdPushConstants,
+                                vkCmdBindDescriptorSets,
+                                vkCmdDispatch,
+                                vkCreateFence,
+                                vkQueueSubmit,
+                            ) && last_error.is_none()
+                            {
+                                last_error = Some(err);
                             }
-                            let VulkanBuffer { ptr, .. } = buffers[dst_buf];
-                            assert!(dst_offset + bytes <= buffers[dst_buf].bytes, "Vulkan copy past destination extent");
+                            drain_all(
+                                &mut inflight,
+                                device,
+                                cmd_pool,
+                                desc_pool,
+                                vkWaitForFences,
+                                vkFreeCommandBuffers,
+                                vkFreeDescriptorSets,
+                                vkDestroyFence,
+                            );
+                            if let Some(err) = last_error.take()
+                                && debug_dev
+                            {
+                                println!("[vulkan] dispose drain error: {err:?}");
+                            }
+                            chunks.note_complete();
+                            chunks.dispose(&mut mem_ctx);
+                        }
+                        VulkanCommand::Copy { src_ptr, bytes, dst_buf, dst_offset, reply } => {
+                            // Host-mapped memcpy done on the worker. Full
+                            // sync point (like PoolToHost): the destination
+                            // chunk may have been claimed from the free
+                            // list while its last reader was still in
+                            // flight (async replays release early), so only
+                            // a fence proves it safe to overwrite. Copies
+                            // are off the hot path — correctness over
+                            // pipelining here.
+                            if let Err(err) = submit_window(
+                                &mut pending,
+                                queue,
+                                device,
+                                cmd_pool,
+                                desc_pool,
+                                &chunks,
+                                &programs,
+                                &dev_info.max_global_work_dims,
+                                &mut inflight,
+                                debug_dev,
+                                vkAllocateDescriptorSets,
+                                vkUpdateDescriptorSets,
+                                vkAllocateCommandBuffers,
+                                vkBeginCommandBuffer,
+                                vkEndCommandBuffer,
+                                vkCmdBindPipeline,
+                                vkCmdPushConstants,
+                                vkCmdBindDescriptorSets,
+                                vkCmdDispatch,
+                                vkCreateFence,
+                                vkQueueSubmit,
+                            ) && last_error.is_none()
+                            {
+                                last_error = Some(err);
+                            }
+                            drain_all(
+                                &mut inflight,
+                                device,
+                                cmd_pool,
+                                desc_pool,
+                                vkWaitForFences,
+                                vkFreeCommandBuffers,
+                                vkFreeDescriptorSets,
+                                vkDestroyFence,
+                            );
+                            if let Some(err) = last_error.take() {
+                                let _ = reply.send(Err(err));
+                                continue;
+                            }
+                            chunks.note_complete();
+                            let ptr = chunks.chunks[dst_buf].buffer.vulkan().ptr;
+                            assert!(dst_offset + bytes <= chunks.chunks[dst_buf].bytes, "Vulkan copy past destination extent");
                             unsafe { std::ptr::copy_nonoverlapping(src_ptr, ptr.add(dst_offset), bytes) };
                             // No release here: the caller releases the
                             // staging chunk after the reply, holding the
@@ -2109,7 +2096,7 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                                 device,
                                 cmd_pool,
                                 desc_pool,
-                                &buffers,
+                                &chunks,
                                 &programs,
                                 &dev_info.max_global_work_dims,
                                 &mut inflight,
@@ -2139,15 +2126,13 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                                 vkFreeDescriptorSets,
                                 vkDestroyFence,
                             );
-                            for id in pending_free.drain(..) {
-                                free_set.entry(reserved(buffers[id].bytes)).or_default().push(id);
-                            }
                             if let Some(err) = last_error.take() {
                                 let _ = reply.send(Err(err));
                                 continue;
                             }
-                            let VulkanBuffer { ptr, .. } = buffers[src];
-                            assert!(src_offset + bytes <= buffers[src].bytes, "Vulkan readback past source extent");
+                            chunks.note_complete();
+                            let ptr = chunks.chunks[src].buffer.vulkan().ptr;
+                            assert!(src_offset + bytes <= chunks.chunks[src].bytes, "Vulkan readback past source extent");
                             unsafe { std::ptr::copy_nonoverlapping(ptr.add(src_offset), dst, bytes) };
                             let _ = reply.send(Ok(()));
                         }
@@ -2345,7 +2330,7 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                                 device,
                                 cmd_pool,
                                 desc_pool,
-                                &buffers,
+                                &chunks,
                                 &programs,
                                 &dev_info.max_global_work_dims,
                                 &mut inflight,
@@ -2375,22 +2360,21 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                                 vkFreeDescriptorSets,
                                 vkDestroyFence,
                             );
-                            for id in pending_free.drain(..) {
-                                free_set.entry(reserved(buffers[id].bytes)).or_default().push(id);
-                            }
                             if let Some(err) = last_error.take() {
                                 let _ = reply.send(Err(err));
                                 continue;
                             }
+                            chunks.note_complete();
                             let resolved: Vec<ResolvedArg> = args.iter().map(resolve_arg).collect();
                             let start = Instant::now();
+                            chunks.note_submit();
                             let result = submit_window(
                                 &mut vec![Pending::Launch { program_id, args: resolved }],
                                 queue,
                                 device,
                                 cmd_pool,
                                 desc_pool,
-                                &buffers,
+                                &chunks,
                                 &programs,
                                 &dev_info.max_global_work_dims,
                                 &mut inflight,
@@ -2436,6 +2420,9 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                                     }),
                                 }
                             });
+                            if result.is_ok() {
+                                chunks.note_complete();
+                            }
                             let nanos = start.elapsed().as_nanos() as u64;
                             let _ = reply.send(result.map(|()| nanos));
                         }
@@ -2455,7 +2442,7 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                                 device,
                                 cmd_pool,
                                 desc_pool,
-                                &buffers,
+                                &chunks,
                                 &programs,
                                 &dev_info.max_global_work_dims,
                                 &mut inflight,
@@ -2489,8 +2476,9 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                                 let _ = reply.send(Err(err));
                                 continue;
                             }
-                            for id in pending_free.drain(..) {
-                                free_set.entry(reserved(buffers[id].bytes)).or_default().push(id);
+                            chunks.note_complete();
+                            if cmds.iter().any(|c| matches!(c, Cmd::Launch { .. })) {
+                                chunks.note_submit();
                             }
                             // Ownership split (OpenCL pattern): bound inputs
                             // and escaping defs are caller-side Placements
@@ -2508,12 +2496,6 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                                 // live region on the chunk).
                                 let mut fresh: Map<OpId, usize> = Map::default();
                                 let mut stashed: Map<OpId, (ChunkId, usize, usize)> = Map::default();
-                                // Proven-complete by the opening drain;
-                                // same-replay deaths park in the stash, then
-                                // pending_free — invisible to the scan by
-                                // construction. Cloned for iteration safety;
-                                // claims remove from both.
-                                let mut snapshot: Map<usize, Vec<ChunkId>> = free_set.clone();
                                 debug_assert_eq!(cmds.len(), allocs.len(), "replay alloc plan length mismatch");
                                 debug_assert_eq!(cmds.len(), deaths.len(), "replay death length mismatch");
                                 for (idx, cmd) in cmds.iter().enumerate() {
@@ -2542,27 +2524,8 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                                                                     .into(),
                                                             });
                                                         }
-                                                        // Exact-size reuse over
-                                                        // the snapshot only;
-                                                        // fresh VRAM last.
-                                                        let size = reserved(bytes as usize);
-                                                        let reused = snapshot.get_mut(&size).and_then(|ids| ids.pop());
-                                                        if let Some(id) = reused {
-                                                            if let Some(ids) = free_set.get_mut(&size) {
-                                                                ids.retain(|x| *x != id);
-                                                            }
-                                                            (id, 0, bytes as usize)
-                                                        } else {
-                                                            let (buf, mem, ptr) = create_buffer(size as u64)?;
-                                                            free_bytes_atomic.fetch_sub(size as u64, Ordering::SeqCst);
-                                                            let id = buffers.push(VulkanBuffer {
-                                                                buf,
-                                                                mem,
-                                                                ptr,
-                                                                bytes: bytes as usize,
-                                                            });
-                                                            (id, 0, bytes as usize)
-                                                        }
+                                                        let id = chunks.allocate(&mut mem_ctx, bytes)?;
+                                                        (id, 0, bytes as usize)
                                                     }
                                                 };
                                                 slot_chunk.insert(*slot, (chunk, offset, len));
@@ -2607,7 +2570,7 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                                                     device,
                                                     cmd_pool,
                                                     desc_pool,
-                                                    &buffers,
+                                                    &chunks,
                                                     &programs,
                                                     &dev_info.max_global_work_dims,
                                                     &mut inflight,
@@ -2652,18 +2615,17 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                                             // Alias-shared chunks die
                                             // twice; the chunk guard keeps
                                             // one entry.
-                                            if fresh.contains_key(dead)
-                                                && !stashed.values().any(|&c| c == region)
-                                                && !pending_free.contains(&region.0)
-                                            {
+                                            if fresh.contains_key(dead) && !stashed.values().any(|&c| c == region) {
                                                 stashed.insert(*dead, region);
                                             }
                                         }
                                     }
                                 }
                                 // Unclaimed stashes never had a taker:
-                                // park them for the next fence.
-                                pending_free.extend(stashed.drain().map(|(_, region)| region.0));
+                                // release them with this replay's timeline.
+                                for (_, region) in stashed.drain() {
+                                    chunks.release(region.0);
+                                }
                                 // Submit the remainder. Errors abort the
                                 // replay; submitted launches keep running
                                 // (async) and the caller propagates.
@@ -2673,7 +2635,7 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                                     device,
                                     cmd_pool,
                                     desc_pool,
-                                    &buffers,
+                                    &chunks,
                                     &programs,
                                     &dev_info.max_global_work_dims,
                                     &mut inflight,
@@ -2730,14 +2692,15 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                     vkFreeDescriptorSets,
                     vkDestroyFence,
                 );
-                for id in buffers.ids().collect::<Vec<_>>() {
-                    let VulkanBuffer { buf, mem, ptr, .. } = unsafe { buffers.remove_and_return(id) };
-                    if !ptr.is_null() {
-                        unsafe { vkUnmapMemory(device, mem) };
-                    }
-                    unsafe {
-                        vkDestroyBuffer(device, buf, std::ptr::null());
-                        vkFreeMemory(device, mem, std::ptr::null());
+                let vk_ctx = match &mut mem_ctx {
+                    MemCtx::Vulkan(ctx) => ctx,
+                    _ => unreachable!(),
+                };
+                for id in chunks.chunks.ids().collect::<Vec<_>>() {
+                    let chunk = unsafe { chunks.chunks.remove_and_return(id) };
+                    match chunk.buffer {
+                        Buffer::Vulkan(buffer) => free_buffer(vk_ctx, buffer),
+                        _ => unreachable!(),
                     }
                 }
                 for id in programs.ids().collect::<Vec<_>>() {

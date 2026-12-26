@@ -242,9 +242,7 @@ fn llama_decode_attention_graph() -> Result<(), ZyxError> {
         return Ok(());
     };
 
-    let q_host: Vec<f32> = (0..LB * LH * LS * LD)
-        .map(|i| (((i * 17 + 3 * 29) % 23) as f32 - 11.0) / 11.0)
-        .collect();
+    let q_host: Vec<f32> = (0..LB * LH * LS * LD).map(|i| (((i * 17 + 3 * 29) % 23) as f32 - 11.0) / 11.0).collect();
     let mut k_host = vec![f16::from_f32(0.0); (LCTX * LKV * LD) as usize];
     let mut v_host = vec![f16::from_f32(0.0); (LCTX * LKV * LD) as usize];
     for i in 0..LT * LKV * LD {

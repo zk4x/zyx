@@ -34,9 +34,10 @@ use crate::{
     error::{BackendError, ErrorStatus, ZyxError},
     kernel::{BOp, Kernel, MMADType, MMADims, MMALayout, Op, OpId, ParamKind, RangeKind, UOp},
     shape::Dim,
-    slab::SlabId,
+    slab::{Slab, SlabId},
 };
 use nanoserde::{DeBin, DeBinErr, DeJson, SerBin};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::{hash::BuildHasherDefault, mem::ManuallyDrop, sync::Arc, time::Instant};
 
@@ -707,6 +708,202 @@ pub(crate) enum PlanPartition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ChunkId(u64);
 
+/// One allocated chunk's backend payload. The shared [`ChunkPool`] owns the
+/// slab, size accounting, exact-size FIFO cache and timeline; backend modules
+/// only create and destroy the payload.
+#[derive(Debug)]
+pub(super) enum Buffer {
+    Cuda(cuda::CUDABuffer),
+    OpenCl(opencl::OpenCLBuffer),
+    Vulkan(vulkan::VulkanBuffer),
+    #[cfg(feature = "wgpu")]
+    Wgpu(wgpu::WGPUBuffer),
+    Host(host::HostBuffer),
+    TT(tenstorrent::DramChunk),
+}
+
+// SAFETY: backend handles are bare device pointers/handles. They are only
+// dereferenced/used by the owning backend's worker thread or under the pool's
+// mutex; the enum merely moves them between those synchronized contexts.
+unsafe impl Send for Buffer {}
+
+impl Buffer {
+    pub(super) fn cuda(&self) -> &cuda::CUDABuffer {
+        match self {
+            Buffer::Cuda(b) => b,
+            _ => unreachable!("expected a CUDA buffer"),
+        }
+    }
+    pub(super) fn opencl(&self) -> &opencl::OpenCLBuffer {
+        match self {
+            Buffer::OpenCl(b) => b,
+            _ => unreachable!("expected an OpenCL buffer"),
+        }
+    }
+    pub(super) fn vulkan(&self) -> &vulkan::VulkanBuffer {
+        match self {
+            Buffer::Vulkan(b) => b,
+            _ => unreachable!("expected a Vulkan buffer"),
+        }
+    }
+    #[cfg(feature = "wgpu")]
+    pub(super) fn wgpu(&self) -> &wgpu::WGPUBuffer {
+        match self {
+            Buffer::Wgpu(b) => b,
+            _ => unreachable!("expected a WGPU buffer"),
+        }
+    }
+    pub(super) fn host(&self) -> &host::HostBuffer {
+        match self {
+            Buffer::Host(b) => b,
+            _ => unreachable!("expected a host buffer"),
+        }
+    }
+    pub(super) fn tt(&self) -> &tenstorrent::DramChunk {
+        match self {
+            Buffer::TT(b) => b,
+            _ => unreachable!("expected a TT buffer"),
+        }
+    }
+}
+
+/// Worker-local context passed to the shared pool so physical allocation and
+/// destruction can reach the backend driver without per-backend free-list
+/// code in mod.rs.
+pub(super) enum MemCtx {
+    Cuda(cuda::CudaMemCtx),
+    OpenCl(opencl::OpenCLMemCtx),
+    Vulkan(vulkan::VulkanMemCtx),
+    #[cfg(feature = "wgpu")]
+    Wgpu(wgpu::WgpuMemCtx),
+    Host,
+    TT,
+}
+
+/// One chunk: backend payload plus its canonical reserved byte size.
+#[derive(Debug)]
+pub(super) struct Chunk {
+    pub(super) buffer: Buffer,
+    pub(super) bytes: usize,
+}
+
+#[derive(Debug)]
+struct Cached {
+    id: ChunkId,
+    freed_at: u64,
+}
+
+/// Shared allocator state for every backend. Mirrors tinygrad's allocator:
+/// exact-size FIFO cache, reuse gated on the device timeline having reached
+/// the chunk's release point, and freeing the whole cache on OOM before one
+/// retry. Physical create/destroy is dispatched through [`Pool`] methods.
+#[derive(Debug)]
+pub(super) struct ChunkPool {
+    pool: Pool,
+    pub(super) chunks: Slab<ChunkId, Chunk>,
+    cache: Map<usize, Vec<Cached>>,
+    free_bytes: Arc<AtomicU64>,
+    submitted: u64,
+    completed: u64,
+}
+
+impl ChunkPool {
+    pub(super) fn new(pool: Pool, free_bytes: Arc<AtomicU64>) -> Self {
+        Self { pool, chunks: Slab::new(), cache: Map::default(), free_bytes, submitted: 0, completed: 0 }
+    }
+
+    pub(super) fn free_bytes(&self) -> Dim {
+        self.free_bytes.load(Ordering::SeqCst) as Dim
+    }
+
+    /// Record one submitted device batch (tinygrad's timeline[1]).
+    pub(super) fn note_submit(&mut self) {
+        self.submitted += 1;
+    }
+
+    /// Record that every submitted batch has completed (timeline[0] reached
+    /// timeline[1]).
+    pub(super) fn note_complete(&mut self) {
+        self.completed = self.submitted;
+    }
+
+    pub(super) fn allocate(&mut self, ctx: &mut MemCtx, bytes: Dim) -> Result<ChunkId, BackendError> {
+        let n = usize::try_from(bytes).map_err(|_| BackendError {
+            status: ErrorStatus::MemoryAllocation,
+            context: "allocation size is negative or too large".into(),
+        })?;
+        let size = self.pool.reserved_size(n);
+        if let Some(entries) = self.cache.get_mut(&size)
+            && entries.first().is_some_and(|e| self.completed >= e.freed_at)
+        {
+            let entry = entries.remove(0);
+            if entries.is_empty() {
+                self.cache.remove(&size);
+            }
+            return Ok(entry.id);
+        }
+        match self.alloc_fresh(ctx, size) {
+            Ok(id) => Ok(id),
+            Err(first) => {
+                if self.cache.is_empty() {
+                    return Err(first);
+                }
+                // tinygrad's OOM path: free the whole cache, synchronize the
+                // device, and retry the fresh allocation once.
+                self.pool.sync_for_free(ctx);
+                self.free_cache(ctx);
+                self.alloc_fresh(ctx, size)
+            }
+        }
+    }
+
+    fn alloc_fresh(&mut self, ctx: &mut MemCtx, size: usize) -> Result<ChunkId, BackendError> {
+        let buffer = self.pool.alloc_buffer(ctx, size, &self.free_bytes)?;
+        self.free_bytes.fetch_sub(size as u64, Ordering::SeqCst);
+        Ok(self.chunks.push(Chunk { buffer, bytes: size }))
+    }
+
+    /// Insert an already-filled live buffer (host `insert_host`).
+    pub(super) fn insert_live(&mut self, buffer: Buffer, bytes: usize) -> ChunkId {
+        self.free_bytes.fetch_sub(bytes as u64, Ordering::SeqCst);
+        self.chunks.push(Chunk { buffer, bytes })
+    }
+
+    pub(super) fn release(&mut self, id: ChunkId) {
+        if !self.chunks.contains_id(id) {
+            debug_assert!(false, "release of unknown buffer {id:?}");
+            return;
+        }
+        let bytes = self.chunks[id].bytes;
+        debug_assert!(
+            !self.cache.get(&bytes).is_some_and(|entries| entries.iter().any(|e| e.id == id)),
+            "double release of buffer {id:?}"
+        );
+        self.cache.entry(bytes).or_default().push(Cached { id, freed_at: self.submitted });
+    }
+
+    /// Free every cached chunk at once (tinygrad's `free_cache`). Live chunks
+    /// are untouched; every released id becomes invalid.
+    pub(super) fn dispose(&mut self, ctx: &mut MemCtx) {
+        self.pool.sync_for_free(ctx);
+        self.free_cache(ctx);
+    }
+
+    pub(super) fn free_cache(&mut self, ctx: &mut MemCtx) {
+        let cached = core::mem::take(&mut self.cache);
+        for (_, entries) in cached {
+            for entry in entries {
+                if !self.chunks.contains_id(entry.id) {
+                    continue;
+                }
+                let chunk = unsafe { self.chunks.remove_and_return(entry.id) };
+                self.free_bytes.fetch_add(chunk.bytes as u64, Ordering::SeqCst);
+                self.pool.free_buffer(ctx, chunk.buffer);
+            }
+        }
+    }
+}
+
 /// Global memory-pool handle. `Copy`, names both the backend and the ordinal,
 /// and resolves directly to that pool's global `Arc<Mutex<...>>` — no slab ids.
 ///
@@ -1270,9 +1467,65 @@ impl Pool {
         }
     }
 
+    /// Canonical reserved size for a request on this pool.
+    pub(super) fn reserved_size(self, bytes: usize) -> usize {
+        match self {
+            Pool::Vulkan(_) => (bytes + 3) & !3,
+            #[cfg(feature = "wgpu")]
+            Pool::WGPU(_) => wgpu::reserved_size(bytes),
+            _ => bytes,
+        }
+    }
+
+    /// Physical allocation for one fresh chunk; called by the shared pool.
+    pub(super) fn alloc_buffer(
+        self,
+        ctx: &mut MemCtx,
+        bytes: usize,
+        free_bytes: &Arc<AtomicU64>,
+    ) -> Result<Buffer, BackendError> {
+        if !matches!(self, Pool::Cuda(_)) && bytes as u64 > free_bytes.load(Ordering::SeqCst) {
+            return Err(BackendError { status: ErrorStatus::MemoryAllocation, context: "OOM".into() });
+        }
+        match (self, ctx) {
+            (Pool::Cuda(_), MemCtx::Cuda(c)) => cuda::alloc_buffer(c, bytes, free_bytes).map(Buffer::Cuda),
+            (Pool::OpenCL(_), MemCtx::OpenCl(c)) => opencl::alloc_buffer(c, bytes).map(Buffer::OpenCl),
+            (Pool::Vulkan(_), MemCtx::Vulkan(c)) => vulkan::alloc_buffer(c, bytes).map(Buffer::Vulkan),
+            #[cfg(feature = "wgpu")]
+            (Pool::WGPU(_), MemCtx::Wgpu(c)) => wgpu::alloc_buffer(c, bytes).map(Buffer::Wgpu),
+            (Pool::Host, MemCtx::Host) => Ok(Buffer::Host(host::alloc_buffer(bytes))),
+            (Pool::TT(_), MemCtx::TT) => tenstorrent::alloc_buffer(bytes).map(Buffer::TT),
+            _ => unreachable!("pool {self:?} allocated with the wrong backend memory context"),
+        }
+    }
+
+    /// Physical destruction of a chunk removed from the shared pool.
+    pub(super) fn free_buffer(self, ctx: &mut MemCtx, buffer: Buffer) {
+        match (ctx, buffer) {
+            (MemCtx::Cuda(c), Buffer::Cuda(b)) => cuda::free_buffer(c, b),
+            (MemCtx::OpenCl(c), Buffer::OpenCl(b)) => opencl::free_buffer(c, b),
+            (MemCtx::Vulkan(c), Buffer::Vulkan(b)) => vulkan::free_buffer(c, b),
+            #[cfg(feature = "wgpu")]
+            (MemCtx::Wgpu(c), Buffer::Wgpu(b)) => wgpu::free_buffer(c, b),
+            (_, Buffer::Host(_)) | (_, Buffer::TT(_)) => {}
+            _ => unreachable!("buffer freed with the wrong backend memory context"),
+        }
+    }
+
+    /// Drain device work before cached buffers are destroyed on dispose/OOM.
+    pub(super) fn sync_for_free(self, ctx: &mut MemCtx) {
+        match (self, ctx) {
+            (Pool::Cuda(_), MemCtx::Cuda(c)) => cuda::sync_for_free(c),
+            (Pool::OpenCL(_), MemCtx::OpenCl(c)) => opencl::sync_for_free(c),
+            (Pool::Vulkan(_), MemCtx::Vulkan(_)) | (Pool::Host, MemCtx::Host) | (Pool::TT(_), MemCtx::TT) => {}
+            #[cfg(feature = "wgpu")]
+            (Pool::WGPU(_), MemCtx::Wgpu(_)) => {}
+            _ => unreachable!("pool {self:?} synced with the wrong backend memory context"),
+        }
+    }
+
     /// Allocate a buffer. Lazily initializes the pool (and its device worker, if any).
     pub fn allocate(self, bytes: Dim) -> Result<ChunkId, BackendError> {
-        let bytes = bytes + 8; // for the extra element, why not
         let free = self.free_bytes();
         let (result, name) = match self {
             Pool::Host => (lock(self, host::pool()).allocate(bytes), "host"),
@@ -1353,23 +1606,6 @@ impl Pool {
                     lock(self, &pool).release(buffer_id);
                 }
             }
-        }
-    }
-
-    /// Tries to reuse existing allocations, all or nothing: every id must
-    /// be on the backend's free list (stable addresses) or nothing is
-    /// claimed. `false` invalidates the requesting graph (retrace).
-    pub fn try_reuse_allocations(self, buffer_ids: &Set<ChunkId>) -> bool {
-        match self {
-            Pool::Host => lock(self, host::pool()).try_reuse_allocations(buffer_ids),
-            Pool::Disk => false,
-            Pool::Cuda(id) => cuda::pool(id).map(|p| lock(self, p).try_reuse_allocations(buffer_ids)).unwrap_or(false),
-            Pool::OpenCL(id) => opencl::pool(id).map(|p| lock(self, p).try_reuse_allocations(buffer_ids)).unwrap_or(false),
-            Pool::Vulkan(id) => vulkan::pool(id).map(|p| lock(self, p).try_reuse_allocations(buffer_ids)).unwrap_or(false),
-
-            Pool::TT(id) => tenstorrent::pool(id).map(|p| lock(self, p).try_reuse_allocations(buffer_ids)).unwrap_or(false),
-            #[cfg(feature = "wgpu")]
-            Pool::WGPU(id) => wgpu::pool(id).map(|p| lock(self, &p).try_reuse_allocations(buffer_ids)).unwrap_or(false),
         }
     }
 

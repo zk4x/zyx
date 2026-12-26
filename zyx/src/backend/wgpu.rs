@@ -1,9 +1,9 @@
 // Copyright (C) 2025 zk4x
 // SPDX-License-Identifier: LGPL-3.0-only WITH Classpath-exception-2.0
 
-use super::{BackendError, ChunkId, DeviceInfo, ErrorStatus, GwsDim, LaunchArg, Placement, Pool};
+use super::{BackendError, ChunkId, ChunkPool, DeviceInfo, ErrorStatus, GwsDim, LaunchArg, MemCtx, Placement, Pool};
 use crate::{
-    DType, Map, Set,
+    DType,
     backend::{DTypeCapability, DeviceProgramId},
     kernel::{GPUOp, Kernel, Op, ParamKind},
     shape::Dim,
@@ -12,7 +12,7 @@ use crate::{
 use nanoserde::DeJson;
 use pollster::FutureExt;
 use std::{
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, atomic::AtomicU64},
     time::Instant,
 };
 use wgpu::{BindGroupLayout, BufferDescriptor, BufferUsages, ComputePipeline, PowerPreference, ShaderModule, wgt::PollType};
@@ -33,21 +33,39 @@ impl Default for WGPUConfig {
 #[derive(Debug)]
 pub struct WGPUBuffer {
     buffer: wgpu::Buffer,
-    bytes: Dim,
+}
+
+pub(crate) struct WgpuMemCtx {
+    device: Arc<wgpu::Device>,
+}
+
+pub(super) fn reserved_size(bytes: usize) -> usize {
+    let align = wgpu::COPY_BUFFER_ALIGNMENT as usize;
+    (bytes + align - 1) / align * align
+}
+
+pub(super) fn alloc_buffer(ctx: &WgpuMemCtx, bytes: usize) -> Result<WGPUBuffer, BackendError> {
+    let buffer = ctx.device.create_buffer(&BufferDescriptor {
+        label: None,
+        size: bytes as u64,
+        usage: BufferUsages::from_bits_truncate(
+            BufferUsages::STORAGE.bits() | BufferUsages::COPY_SRC.bits() | BufferUsages::COPY_DST.bits(),
+        ),
+        mapped_at_creation: false,
+    });
+    Ok(WGPUBuffer { buffer })
+}
+
+pub(super) fn free_buffer(_ctx: &WgpuMemCtx, buffer: WGPUBuffer) {
+    buffer.buffer.destroy();
 }
 
 #[derive(Debug)]
 pub struct WGPUMemoryPool {
-    free_bytes: Dim,
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     adapter: wgpu::Adapter,
-    buffers: Slab<ChunkId, WGPUBuffer>,
-    // Ids available for stable-address reuse, keyed by the exact (aligned)
-    // byte size. A smaller request never takes a larger block, so a big
-    // buffer cannot be spent on a small output and then be missing for the
-    // big one (CUDA and tinygrad do the same).
-    free_set: Map<usize, Vec<ChunkId>>,
+    pub(super) chunks: ChunkPool,
     dev_info: DeviceInfo,
 }
 
@@ -209,13 +227,12 @@ pub(super) fn ensure_pool_table(config: &WGPUConfig, debug_dev: bool) -> Result<
         ops[DType::F8E5M2 as usize] = DTypeCapability::none();
         ops
     };
+    let pool_id = Pool::WGPU(u16::try_from(pools.len()).expect("So many WGPU devices..."));
     pools.push(Mutex::new(WGPUMemoryPool {
-        free_bytes: 1_000_000_000,
         device,
         queue,
         adapter: wgpu_adapter,
-        buffers: Slab::new(),
-        free_set: Map::default(),
+        chunks: ChunkPool::new(pool_id, Arc::new(AtomicU64::new(1_000_000_000))),
         dev_info: DeviceInfo {
             compute: 1024 * 1024 * 1024 * 1024,
             max_global_work_dims: vec![100_000; 3],
@@ -260,81 +277,26 @@ pub(super) fn device_count() -> u16 {
 }
 
 impl WGPUMemoryPool {
-    pub const fn free_bytes(&self) -> Dim {
-        self.free_bytes
+    pub fn free_bytes(&self) -> Dim {
+        self.chunks.free_bytes()
+    }
+
+    fn mem_ctx(&self) -> MemCtx {
+        MemCtx::Wgpu(WgpuMemCtx { device: Arc::clone(&self.device) })
     }
 
     pub fn allocate(&mut self, bytes: Dim) -> Result<ChunkId, BackendError> {
-        let align = wgpu::COPY_BUFFER_ALIGNMENT as Dim;
-        let bytes = (bytes + align - 1) / align * align;
-        // Exact-size reuse first (stable addresses across repeats — those
-        // bytes were already paid for); else fresh.
-        if let Some(id) = self.free_set.get_mut(&(bytes as usize)).and_then(|ids| ids.pop()) {
-            return Ok(id);
-        }
-        if bytes > self.free_bytes {
-            return Err(BackendError { status: ErrorStatus::MemoryAllocation, context: "".into() });
-        }
-        let buffer = self.device.create_buffer(&BufferDescriptor {
-            label: None,
-            size: bytes as u64,
-            usage: BufferUsages::from_bits_truncate(
-                BufferUsages::STORAGE.bits() | BufferUsages::COPY_SRC.bits() | BufferUsages::COPY_DST.bits(),
-            ),
-            mapped_at_creation: false,
-        });
-        self.free_bytes -= bytes;
-        Ok(self.buffers.push(WGPUBuffer { buffer, bytes }))
+        let mut ctx = self.mem_ctx();
+        self.chunks.allocate(&mut ctx, bytes)
     }
 
-    /// Put a buffer into the free list for stable-address reuse. Frees
-    /// nothing; VRAM is reclaimed only by [`WGPUMemoryPool::dispose`]. The
-    /// mod.rs dispatch flushes the pending window before calling this, so no
-    /// unsubmitted launch still uses the buffer.
     pub fn release(&mut self, buffer_id: ChunkId) {
-        if !self.buffers.contains_id(buffer_id) {
-            debug_assert!(false, "release of unknown WGPU buffer {buffer_id:?}");
-            return;
-        }
-        debug_assert!(
-            !self.free_set.get(&(self.buffers[buffer_id].bytes as usize)).is_some_and(|ids| ids.contains(&buffer_id)),
-            "double release of WGPU buffer {buffer_id:?}"
-        );
-        let bytes = self.buffers[buffer_id].bytes as usize;
-        self.free_set.entry(bytes).or_default().push(buffer_id);
+        self.chunks.release(buffer_id);
     }
 
-    /// Tries to reuse existing allocations, all or nothing: every id must
-    /// be on the free list (stable addresses) or nothing is claimed.
-    pub fn try_reuse_allocations(&mut self, buffer_ids: &Set<ChunkId>) -> bool {
-        let ok = buffer_ids
-            .iter()
-            .all(|id| self.free_set.get(&(self.buffers[*id].bytes as usize)).is_some_and(|ids| ids.contains(id)));
-        if ok {
-            for id in buffer_ids {
-                if let Some(ids) = self.free_set.get_mut(&(self.buffers[*id].bytes as usize)) {
-                    ids.retain(|x| x != id);
-                }
-            }
-        }
-        ok
-    }
-
-    /// Free all buffers in the free list at once: destroy every free buffer
-    /// and give the bytes back. wgpu defers driver-level destruction behind
-    /// in-flight work itself.
     pub fn dispose(&mut self) {
-        for (_, ids) in core::mem::take(&mut self.free_set) {
-            for id in ids {
-                if let Some(buffer) = self.buffers.get(id) {
-                    self.free_bytes += buffer.bytes;
-                }
-                if self.buffers.contains_id(id) {
-                    let entry = unsafe { self.buffers.remove_and_return(id) };
-                    entry.buffer.destroy();
-                }
-            }
-        }
+        let mut ctx = self.mem_ctx();
+        self.chunks.dispose(&mut ctx);
     }
 
     /// Blocking read-back (sync point: drains the queue via poll(Wait)).
@@ -345,8 +307,8 @@ impl WGPUMemoryPool {
     }
     pub fn pool_to_host_at(&mut self, src: ChunkId, src_offset: usize, dst: &mut [u8]) -> Result<(), BackendError> {
         // Get the source buffer
-        assert!(src_offset + dst.len() <= self.buffers[src].bytes as usize, "WGPU readback past source extent");
-        let src = &self.buffers[src].buffer;
+        assert!(src_offset + dst.len() <= self.chunks.chunks[src].bytes, "WGPU readback past source extent");
+        let src = &self.chunks.chunks[src].buffer.wgpu().buffer;
 
         // Create a temporary download buffer to receive data from the GPU
         let download_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -548,7 +510,11 @@ impl WGPUDevice {
             unreachable!("WGPU copy destination pool is not WGPU")
         };
         let dst_pool = super::lock(self.memory_pool, pool(id)?);
-        self.queue.write_buffer(&dst_pool.buffers[dst_shard.chunk].buffer, dst_shard.offset as u64, stage_slice);
+        self.queue.write_buffer(
+            &dst_pool.chunks.chunks[dst_shard.chunk].buffer.wgpu().buffer,
+            dst_shard.offset as u64,
+            stage_slice,
+        );
         // Staging is caller-owned: release it through the held guard
         // (Pool::release would re-lock the held host pool).
         hpool.release(stage);
@@ -596,7 +562,7 @@ impl WGPUDevice {
                 .enumerate()
                 .filter_map(|(bind_id, arg)| {
                     let LaunchArg::Buffer { chunk, .. } = arg else { return None };
-                    let buffer = &memory_pool.buffers[*chunk].buffer;
+                    let buffer = &memory_pool.chunks.chunks[*chunk].buffer.wgpu().buffer;
                     Some(wgpu::BindGroupEntry { binding: u32::try_from(bind_id).unwrap(), resource: buffer.as_entire_binding() })
                 })
                 .collect();

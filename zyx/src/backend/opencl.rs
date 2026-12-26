@@ -10,7 +10,8 @@
 #![allow(clippy::unused_self)]
 
 use super::{
-    AllocPlan, ChunkId, Cmd, DTypeCapability, DeviceInfo, DeviceProgramId, GwsDim, LaunchArg, ParamKind, Placement, Pool, Shard,
+    AllocPlan, ChunkId, ChunkPool, Cmd, DTypeCapability, DeviceInfo, DeviceProgramId, GwsDim, LaunchArg, MemCtx, ParamKind,
+    Placement, Pool, Shard,
 };
 use crate::{
     DType,
@@ -74,9 +75,34 @@ pub struct OpenCLMemoryPool {
 }
 
 #[derive(Debug)]
-pub struct OpenCLBuffer {
+pub(crate) struct OpenCLBuffer {
     pub ptr: *mut c_void,
-    pub bytes: Dim,
+}
+
+pub(crate) struct OpenCLMemCtx {
+    context: *mut c_void,
+    queues: Vec<*mut c_void>,
+    clCreateBuffer: unsafe extern "C" fn(*mut c_void, cl_bitfield, usize, *mut c_void, *mut OpenCLStatus) -> *mut c_void,
+    clReleaseMemObject: unsafe extern "C" fn(*mut c_void) -> OpenCLStatus,
+    clFinish: unsafe extern "C" fn(*mut c_void) -> OpenCLStatus,
+}
+
+pub(super) fn alloc_buffer(ctx: &OpenCLMemCtx, bytes: usize) -> Result<OpenCLBuffer, BackendError> {
+    let mut status = OpenCLStatus::CL_SUCCESS;
+    let buffer = unsafe { (ctx.clCreateBuffer)(ctx.context, CL_MEM_READ_WRITE, bytes, ptr::null_mut(), &raw mut status) };
+    status.check(ErrorStatus::MemoryAllocation)?;
+    Ok(OpenCLBuffer { ptr: buffer })
+}
+
+pub(super) fn free_buffer(ctx: &OpenCLMemCtx, buffer: OpenCLBuffer) {
+    debug_assert!(!buffer.ptr.is_null(), "deallocating null buffer is invalid");
+    let _ = unsafe { (ctx.clReleaseMemObject)(buffer.ptr) }.check(ErrorStatus::MemoryDeallocation);
+}
+
+pub(super) fn sync_for_free(ctx: &OpenCLMemCtx) {
+    for queue in &ctx.queues {
+        let _ = unsafe { (ctx.clFinish)(*queue) }.check(ErrorStatus::MemoryDeallocation);
+    }
 }
 
 #[derive(Debug)]
@@ -115,11 +141,6 @@ enum Command {
     /// Free every free-list buffer at once (hard sync first). The only
     /// VRAM reclamation; every released id becomes invalid.
     Dispose,
-    /// All-or-nothing claim of free-list ids for stable addresses.
-    TryReuse {
-        buffer_ids: Set<ChunkId>,
-        reply: Sender<Result<bool, BackendError>>,
-    },
     /// Blocking read-back: the reply is sent after the data arrived in
     /// host memory. Sync point — every queue drains first.
     PoolToHost {
@@ -534,30 +555,22 @@ pub(super) fn ensure_pool_table(config: &OpenCLConfig, debug_dev: bool) -> Resul
                         return;
                     }
 
-                    let mut buffers: Slab<ChunkId, OpenCLBuffer> = Slab::new();
-                    // Free-list ids for stable-address reuse (`Release`
-                    // inserts, `TryReuse`/`Allocate` claim, `Dispose` frees),
-                    // keyed by the exact byte size. A smaller request never
-                    // takes a larger block, so a big buffer cannot be spent on
-                    // a small output and then be missing for the big one
-                    // (CUDA and tinygrad do the same). Slab entries stay so
-                    // ChunkIds are monotonic and never alias a different
-                    // buffer.
-                    let mut free_set: Map<usize, Vec<ChunkId>> = Map::default();
+                    let mut chunks = ChunkPool::new(worker_pool, Arc::clone(&free_bytes_atomic));
+                    let mut mem_ctx = MemCtx::OpenCl(OpenCLMemCtx {
+                        context,
+                        queues: queues.iter().map(|q| q.queue).collect(),
+                        clCreateBuffer,
+                        clReleaseMemObject,
+                        clFinish,
+                    });
                     let mut programs: Slab<DeviceProgramId, OpenCLProgram> = Slab::new();
 
                     // Submission state, all worker-local. `held` retains one
                     // event per replay command (null for aliases) across the
                     // async gap: every queue-touching command drains first
                     // (previous launches complete), then releases these
-                    // exactly once. `pending_free` holds same-replay deaths
-                    // aside: their last readers may still be in flight, so
-                    // they join the free list only at the next drain, when
-                    // completion is proven. Fresh allocation scans a
-                    // snapshot of the free list taken after that drain —
-                    // every scanned chunk is complete, no polling ever.
+                    // exactly once.
                     let mut held: Vec<*mut c_void> = Vec::new();
-                    let mut pending_free: Vec<ChunkId> = Vec::new();
 
                     // Unblock SIGABRT so it can be delivered (absorbed by the no-op handler)
                     const SIG_UNBLOCK: i32 = 1;
@@ -571,54 +584,12 @@ pub(super) fn ensure_pool_table(config: &OpenCLConfig, debug_dev: bool) -> Resul
                     'work_thread_loop: while let Ok(cmd) = rx.recv() {
                         match cmd {
                             Command::Allocate { bytes, reply } => {
-                                // Exact-size reuse first (stable addresses
-                                // across repeats — those bytes were already
-                                // paid for); else fresh.
-                                if let Some(id) = free_set.get_mut(&(bytes as usize)).and_then(|ids| ids.pop()) {
-                                    let _ = reply.send(Ok(id));
-                                    continue;
-                                }
-                                if bytes > free_bytes_atomic.load(Ordering::SeqCst) as i64 {
-                                    let _ = reply.send(Err(BackendError {
-                                        status: ErrorStatus::MemoryAllocation,
-                                        context: "Allocation failure".into(),
-                                    }));
-                                    continue 'work_thread_loop;
-                                }
-                                let mut status = OpenCLStatus::CL_SUCCESS;
-                                let buffer = unsafe {
-                                    clCreateBuffer(context, CL_MEM_READ_WRITE, bytes as usize, ptr::null_mut(), &raw mut status)
-                                };
-                                if let Err(e) = status.check(ErrorStatus::MemoryAllocation) {
-                                    let _ = reply.send(Err(e));
-                                    continue 'work_thread_loop;
-                                }
-                                free_bytes_atomic.fetch_sub(bytes as u64, Ordering::SeqCst);
-                                let id = buffers.push(OpenCLBuffer { ptr: buffer, bytes });
-                                let _ = reply.send(Ok(id));
+                                let _ = reply.send(chunks.allocate(&mut mem_ctx, bytes));
                             }
                             Command::Release { buffer_id } => {
-                                // Put the id on the free list for
-                                // stable-address reuse. Frees nothing: VRAM is
-                                // reclaimed only by Dispose.
-                                if !buffers.contains_id(buffer_id) {
-                                    debug_assert!(false, "release of unknown OpenCL buffer {buffer_id:?}");
-                                    continue;
-                                }
-                                debug_assert!(
-                                    !free_set
-                                        .get(&(buffers[buffer_id].bytes as usize))
-                                        .is_some_and(|ids| ids.contains(&buffer_id)),
-                                    "double release of OpenCL buffer {buffer_id:?}"
-                                );
-                                free_set.entry(buffers[buffer_id].bytes as usize).or_default().push(buffer_id);
+                                chunks.release(buffer_id);
                             }
                             Command::Dispose => {
-                                // The only reclamation: drain every in-order
-                                // queue, release the held events, merge
-                                // proven-complete deaths, then free the whole
-                                // list at once. Every released id becomes
-                                // invalid.
                                 for q in &queues {
                                     let _ = unsafe { (clFinish)(q.queue) }.check(ErrorStatus::MemoryDeallocation);
                                 }
@@ -627,35 +598,8 @@ pub(super) fn ensure_pool_table(config: &OpenCLConfig, debug_dev: bool) -> Resul
                                         let _ = unsafe { (clReleaseEvent)(event) }.check(ErrorStatus::Deinitialization);
                                     }
                                 }
-                                for id in pending_free.drain(..) {
-                                    free_set.entry(buffers[id].bytes as usize).or_default().push(id);
-                                }
-                                for (_, ids) in core::mem::take(&mut free_set) {
-                                    for buffer_id in ids {
-                                        let OpenCLBuffer { ptr, bytes } = buffers[buffer_id];
-                                        debug_assert!(!ptr.is_null(), "deallocating null buffer is invalid");
-                                        let _ = unsafe { clReleaseMemObject(ptr) }.check(ErrorStatus::MemoryDeallocation);
-                                        free_bytes_atomic.fetch_add(bytes as u64, Ordering::SeqCst);
-                                        buffers.remove(buffer_id);
-                                    }
-                                }
-                            }
-                            Command::TryReuse { buffer_ids, reply } => {
-                                // All-or-nothing: every id must be on the free
-                                // list, else some address moved and the graph
-                                // must be retraced. Exact size, like
-                                // `Allocate`.
-                                let ok = buffer_ids
-                                    .iter()
-                                    .all(|id| free_set.get(&(buffers[*id].bytes as usize)).is_some_and(|ids| ids.contains(id)));
-                                if ok {
-                                    for id in &buffer_ids {
-                                        if let Some(ids) = free_set.get_mut(&(buffers[*id].bytes as usize)) {
-                                            ids.retain(|x| x != id);
-                                        }
-                                    }
-                                }
-                                let _ = reply.send(Ok(ok));
+                                chunks.note_complete();
+                                chunks.dispose(&mut mem_ctx);
                             }
                             Command::Copy { src_pool, src_buf, src_ptr, src_offset, bytes, dst_buf, dst_offset, reply } => {
                                 // Blocking: drain every queue (prior launches
@@ -675,13 +619,11 @@ pub(super) fn ensure_pool_table(config: &OpenCLConfig, debug_dev: bool) -> Resul
                                         let _ = unsafe { (clReleaseEvent)(event) }.check(ErrorStatus::Deinitialization);
                                     }
                                 }
-                                for id in pending_free.drain(..) {
-                                    free_set.entry(buffers[id].bytes as usize).or_default().push(id);
-                                }
-                                let dst_ptr = buffers[dst_buf].ptr;
+                                chunks.note_complete();
+                                let dst_ptr = chunks.chunks[dst_buf].buffer.opencl().ptr;
                                 debug_assert!(!dst_ptr.is_null(), "copy into null memory. Internal bug.");
                                 let status = if src_pool == worker_pool {
-                                    let src_ptr = buffers[src_buf].ptr;
+                                    let src_ptr = chunks.chunks[src_buf].buffer.opencl().ptr;
                                     debug_assert!(!src_ptr.is_null(), "copy from null memory. Internal bug.");
                                     unsafe {
                                         (clEnqueueCopyBuffer)(
@@ -714,6 +656,9 @@ pub(super) fn ensure_pool_table(config: &OpenCLConfig, debug_dev: bool) -> Resul
                                     }
                                     .check(ErrorStatus::MemoryCopyH2P)
                                 };
+                                if status.is_ok() {
+                                    chunks.note_submit();
+                                }
                                 let _ = reply.send(status);
                             }
                             Command::PoolToHost { src, dst, bytes, reply } => {
@@ -730,10 +675,8 @@ pub(super) fn ensure_pool_table(config: &OpenCLConfig, debug_dev: bool) -> Resul
                                         let _ = unsafe { (clReleaseEvent)(event) }.check(ErrorStatus::Deinitialization);
                                     }
                                 }
-                                for id in pending_free.drain(..) {
-                                    free_set.entry(buffers[id].bytes as usize).or_default().push(id);
-                                }
-                                let OpenCLBuffer { ptr, .. } = buffers[src];
+                                chunks.note_complete();
+                                let ptr = chunks.chunks[src].buffer.opencl().ptr;
                                 debug_assert!(!ptr.is_null(), "Trying to read null memory. Internal bug.");
                                 let status = unsafe {
                                     (clEnqueueReadBuffer)(
@@ -832,18 +775,7 @@ pub(super) fn ensure_pool_table(config: &OpenCLConfig, debug_dev: bool) -> Resul
                                         let _ = unsafe { (clReleaseEvent)(event) }.check(ErrorStatus::Deinitialization);
                                     }
                                 }
-                                for id in pending_free.drain(..) {
-                                    free_set.entry(buffers[id].bytes as usize).or_default().push(id);
-                                }
-                                // Snapshot: everything in here is
-                                // drained-complete. Same-replay deaths park
-                                // in pending_free, invisible to the
-                                // fallback scan by construction — a reused
-                                // chunk's last reader may still be in
-                                // flight, and only a schedule edge (baked
-                                // reuse) or a fence (next replay) proves it
-                                // complete. No polling, ever.
-                                let mut snapshot: Map<usize, Vec<ChunkId>> = free_set.clone();
+                                chunks.note_complete();
                                 // Ownership split: bound inputs and escaping
                                 // defs are caller-side Placements (Drop
                                 // releases them). Intermediaries never become
@@ -861,6 +793,9 @@ pub(super) fn ensure_pool_table(config: &OpenCLConfig, debug_dev: bool) -> Resul
                                     // live region on the chunk).
                                     let mut fresh: Map<OpId, usize> = Map::default();
                                     let mut stashed: Map<OpId, (ChunkId, usize)> = Map::default();
+                                    if cmds.iter().any(|c| matches!(c, Cmd::Launch { .. })) {
+                                        chunks.note_submit();
+                                    }
                                     let mut cmd_events: Vec<*mut c_void> = vec![ptr::null_mut(); cmds.len()];
                                     debug_assert_eq!(cmds.len(), assign.len(), "replay queue assignment length mismatch");
                                     debug_assert_eq!(cmds.len(), waits.len(), "replay wait edge length mismatch");
@@ -894,40 +829,8 @@ pub(super) fn ensure_pool_table(config: &OpenCLConfig, debug_dev: bool) -> Resul
                                                                     .into(),
                                                                 });
                                                             }
-                                                            // Poll-free exact-size
-                                                            // reuse over the snapshot
-                                                            // only. Fresh VRAM
-                                                            // last — parallelism over
-                                                            // memory savings, always.
-                                                            let key = bytes as usize;
-                                                            let reused = snapshot.get_mut(&key).and_then(|ids| ids.pop());
-                                                            if let Some(id) = reused {
-                                                                if let Some(ids) = free_set.get_mut(&key) {
-                                                                    ids.retain(|x| *x != id);
-                                                                }
-                                                                (id, bytes as usize)
-                                                            } else {
-                                                                if bytes > free_bytes_atomic.load(Ordering::SeqCst) as i64 {
-                                                                    return Err(BackendError {
-                                                                        status: ErrorStatus::MemoryAllocation,
-                                                                        context: "Allocation failure".into(),
-                                                                    });
-                                                                }
-                                                                let mut status = OpenCLStatus::CL_SUCCESS;
-                                                                let buffer = unsafe {
-                                                                    clCreateBuffer(
-                                                                        context,
-                                                                        CL_MEM_READ_WRITE,
-                                                                        bytes as usize,
-                                                                        ptr::null_mut(),
-                                                                        &raw mut status,
-                                                                    )
-                                                                };
-                                                                status.check(ErrorStatus::MemoryAllocation)?;
-                                                                free_bytes_atomic.fetch_sub(bytes as u64, Ordering::SeqCst);
-                                                                let id = buffers.push(OpenCLBuffer { ptr: buffer, bytes });
-                                                                (id, bytes as usize)
-                                                            }
+                                                            let id = chunks.allocate(&mut mem_ctx, bytes)?;
+                                                            (id, bytes as usize)
                                                         }
                                                     };
                                                     slot_chunk.insert(*slot, (chunk, 0));
@@ -949,7 +852,7 @@ pub(super) fn ensure_pool_table(config: &OpenCLConfig, debug_dev: bool) -> Resul
                                                 }
                                                 cmd_events[idx] = submit_slots(
                                                     &programs,
-                                                    &buffers,
+                                                    &chunks,
                                                     program.program_id,
                                                     args,
                                                     &slot_chunk,
@@ -984,18 +887,17 @@ pub(super) fn ensure_pool_table(config: &OpenCLConfig, debug_dev: bool) -> Resul
                                                 // Alias-shared chunks die
                                                 // twice; the chunk guard
                                                 // keeps one entry.
-                                                if fresh.contains_key(dead)
-                                                    && !stashed.values().any(|&c| c == region)
-                                                    && !pending_free.contains(&region.0)
-                                                {
+                                                if fresh.contains_key(dead) && !stashed.values().any(|&c| c == region) {
                                                     stashed.insert(*dead, region);
                                                 }
                                             }
                                         }
                                     }
                                     // Unclaimed stashes never had a taker:
-                                    // park them for the next fence.
-                                    pending_free.extend(stashed.drain().map(|(_, region)| region.0));
+                                    // release them with this replay's timeline.
+                                    for (_, region) in stashed.drain() {
+                                        chunks.release(region.0);
+                                    }
                                     // This replay's events outlive the reply
                                     // (async): the next fence releases them.
                                     held = cmd_events;
@@ -1028,13 +930,11 @@ pub(super) fn ensure_pool_table(config: &OpenCLConfig, debug_dev: bool) -> Resul
                                         let _ = unsafe { (clReleaseEvent)(event) }.check(ErrorStatus::Deinitialization);
                                     }
                                 }
-                                for id in pending_free.drain(..) {
-                                    free_set.entry(buffers[id].bytes as usize).or_default().push(id);
-                                }
+                                chunks.note_complete();
                                 let start = Instant::now();
                                 let result = submit_launch(
                                     &programs,
-                                    &buffers,
+                                    &chunks,
                                     program_id,
                                     &args,
                                     &queues,
@@ -1042,10 +942,14 @@ pub(super) fn ensure_pool_table(config: &OpenCLConfig, debug_dev: bool) -> Resul
                                     clSetKernelArg,
                                 )
                                 .and_then(|event| {
+                                    chunks.note_submit();
                                     let status = unsafe { (clFinish)(queues[0].queue) }.check(ErrorStatus::KernelSync);
                                     let _ = unsafe { (clReleaseEvent)(event) }.check(ErrorStatus::Deinitialization);
                                     status
                                 });
+                                if result.is_ok() {
+                                    chunks.note_complete();
+                                }
                                 let nanos = start.elapsed().as_nanos() as u64;
                                 let _ = reply.send(result.map(|()| nanos));
                             }
@@ -1163,7 +1067,7 @@ fn enqueue_tracked(
 #[allow(clippy::too_many_arguments)]
 fn submit_slots(
     programs: &Slab<DeviceProgramId, OpenCLProgram>,
-    buffers: &Slab<ChunkId, OpenCLBuffer>,
+    buffers: &ChunkPool,
     program_id: DeviceProgramId,
     args: &[OpId],
     slot_chunk: &Map<OpId, (ChunkId, usize)>,
@@ -1198,7 +1102,7 @@ fn submit_slots(
         if let Some((chunk, offset)) = slot_chunk.get(slot) {
             // cl_mem is opaque: the region offset must be 0.
             debug_assert_eq!(*offset, 0, "OpenCL replay slot with nonzero offset");
-            mem_args.push(buffers[*chunk].ptr);
+            mem_args.push(buffers.chunks[*chunk].buffer.opencl().ptr);
             let value = mem_args.last().unwrap();
             params.push((core::ptr::from_ref(value).cast(), core::mem::size_of::<*mut c_void>()));
         } else if let Some(constant) = scalars.get(slot) {
@@ -1240,7 +1144,7 @@ fn submit_slots(
 #[allow(clippy::too_many_arguments)]
 fn submit_launch(
     programs: &Slab<DeviceProgramId, OpenCLProgram>,
-    buffers: &Slab<ChunkId, OpenCLBuffer>,
+    buffers: &ChunkPool,
     program_id: DeviceProgramId,
     args: &[LaunchArg],
     queues: &[OpenCLQueue],
@@ -1272,7 +1176,7 @@ fn submit_launch(
                 // cl_mem objects are opaque: no sub-buffer views, so the
                 // region offset must be 0 (Vulkan/CUDA apply it natively).
                 debug_assert_eq!(*offset, 0, "OpenCL launch arg with nonzero offset");
-                mem_args.push(buffers[*chunk].ptr);
+                mem_args.push(buffers.chunks[*chunk].buffer.opencl().ptr);
                 let value = mem_args.last().unwrap();
                 params.push((core::ptr::from_ref(value).cast(), core::mem::size_of::<*mut c_void>()));
             }
@@ -1326,14 +1230,6 @@ impl OpenCLMemoryPool {
     /// only VRAM reclamation; every released id becomes invalid.
     pub fn dispose(&mut self) {
         self.tx.send(Command::Dispose).unwrap();
-    }
-
-    /// Tries to reuse existing allocations, all or nothing: every id must
-    /// be on the free list (stable addresses) or nothing is claimed.
-    pub fn try_reuse_allocations(&mut self, buffer_ids: &Set<ChunkId>) -> bool {
-        let (reply, reply_rx) = channel();
-        self.tx.send(Command::TryReuse { buffer_ids: buffer_ids.clone(), reply }).unwrap();
-        reply_rx.recv().unwrap().unwrap_or(false)
     }
 
     /// Blocking read-back (sync point).
@@ -1631,10 +1527,9 @@ impl OpenCLDevice {
             #[cfg(unix)]
             Pool::Disk => {
                 // Straight from the file mapping, no staging buffer. The
-                // extent holds exact tensor bytes; the destination is
-                // over-allocated — never read past the extent. The chunk
-                // stays mapped across the blocking call (released
-                // caller-side after the reply).
+                // extent holds exact tensor bytes — never read past the
+                // extent. The chunk stays mapped across the blocking call
+                // (released caller-side after the reply).
                 let disk = super::disk::pool();
                 let dpool = super::lock(Pool::Disk, disk);
                 let (base, extent) = dpool.mapped_ptr(src_shard.chunk);

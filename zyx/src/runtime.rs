@@ -2036,10 +2036,8 @@ impl Runtime {
                                     let (_dt, len, cid) = ro_specs[ri];
                                     ri += 1;
                                     let bytes = bytes_alloc(dtype, len, cid);
-                                    let alloc_bytes = bytes + 8;
-                                    let needed = if pool_id == Pool::Host { alloc_bytes * 2 } else { alloc_bytes };
-                                    if pool_id.free_bytes() < needed
-                                        || (pool_id != Pool::Host && Pool::Host.free_bytes() < alloc_bytes)
+                                    let needed = if pool_id == Pool::Host { bytes * 2 } else { bytes };
+                                    if pool_id.free_bytes() < needed || (pool_id != Pool::Host && Pool::Host.free_bytes() < bytes)
                                     {
                                         fits = false;
                                         break;
@@ -2112,7 +2110,7 @@ impl Runtime {
                 }
                 let mut needed_mut: Dim = 0;
                 for &bytes in &mut_bytes {
-                    needed_mut += bytes + 8;
+                    needed_mut += bytes;
                 }
                 if pool_id.free_bytes() < needed_mut {
                     continue;

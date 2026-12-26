@@ -12,7 +12,7 @@
 // (`LD_LIBRARY_PATH`, the default directories), exactly as CUDA's driver is:
 // build/copy `libskamandros.so` somewhere on it and zyx finds it.
 
-use super::{ChunkId, Cmd, CmdQueue, Dev, DeviceInfo, DeviceProgramId, LaunchArg, Placement, Pool, Shard};
+use super::{ChunkId, ChunkPool, Cmd, CmdQueue, Dev, DeviceInfo, DeviceProgramId, LaunchArg, MemCtx, Placement, Pool, Shard};
 use crate::{
     DType, Map, Set, ZyxError,
     backend::DTypeCapability,
@@ -27,7 +27,7 @@ use crate::{
 use libloading::Library;
 use nanoserde::DeJson;
 use std::ffi::{CString, c_char, c_void};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, atomic::AtomicU64};
 
 // ── The C ABI of libskamandros.so ─────────────────────────────────────────────
 
@@ -276,9 +276,22 @@ fn initialize_backend() -> Result<TTGlobal, BackendError> {
 /// One allocation in the device's DRAM. `addr` is the opaque word the ABI's
 /// `ttMemAlloc` returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DramChunk {
-    addr: u64,
-    len: u64,
+pub(crate) struct DramChunk {
+    pub(super) addr: u64,
+}
+
+pub(super) fn alloc_buffer(bytes: usize) -> Result<DramChunk, BackendError> {
+    let len: u64 =
+        bytes.try_into().map_err(|_| io_error(ErrorStatus::MemoryAllocation, "DRAM allocation size too large".into()))?;
+    let ffi = skamandros()?;
+    let mut addr: u64 = 0;
+    let mut err: *mut c_char = std::ptr::null_mut();
+    // SAFETY: `addr` and `err` are writable; the library is loaded.
+    let code = unsafe { (ffi.mem_alloc)(len as usize, &mut addr, &mut err) };
+    if code != TT_OK {
+        return Err(abi_error(ffi, ErrorStatus::MemoryAllocation, code, err));
+    }
+    Ok(DramChunk { addr })
 }
 
 fn io_error(status: ErrorStatus, msg: String) -> BackendError {
@@ -287,87 +300,35 @@ fn io_error(status: ErrorStatus, msg: String) -> BackendError {
 
 #[derive(Debug)]
 pub struct TTMemoryPool {
-    total: u64,
-    free_bytes: Dim,
-    chunks: Slab<ChunkId, DramChunk>,
-    free_set: Set<ChunkId>,
+    pub(super) chunks: ChunkPool,
 }
 
 impl TTMemoryPool {
     fn new() -> Self {
-        Self { total: DRAM_BYTES, free_bytes: DRAM_BYTES as Dim, chunks: Slab::new(), free_set: Set::default() }
+        Self { chunks: ChunkPool::new(Pool::TT(0), Arc::new(AtomicU64::new(DRAM_BYTES))) }
     }
 
-    pub const fn free_bytes(&self) -> Dim {
-        self.free_bytes
+    pub fn free_bytes(&self) -> Dim {
+        self.chunks.free_bytes()
     }
 
-    /// Allocate `bytes` of device DRAM. Best-fit from the free list first, so
-    /// repeated graphs keep stable addresses, else a fresh `ttMemAlloc`.
+    /// Allocate `bytes` of device DRAM.
     pub fn allocate(&mut self, bytes: Dim) -> Result<ChunkId, BackendError> {
-        let best = self
-            .free_set
-            .iter()
-            .filter_map(|id| {
-                let len = self.chunks[*id].len as Dim;
-                (len >= bytes).then_some((len, *id))
-            })
-            .min();
-        if let Some((_, id)) = best {
-            self.free_set.remove(&id);
-            return Ok(id);
-        }
-        let len: u64 =
-            bytes.try_into().map_err(|_| io_error(ErrorStatus::MemoryAllocation, "DRAM allocation size too large".into()))?;
-        if len > self.free_bytes as u64 {
-            return Err(io_error(
-                ErrorStatus::MemoryAllocation,
-                format!("OOM: {len} bytes requested, {} bytes of {} free", self.free_bytes, self.total),
-            ));
-        }
-        let ffi = skamandros()?;
-        let mut addr: u64 = 0;
-        let mut err: *mut c_char = std::ptr::null_mut();
-        // SAFETY: `addr` and `err` are writable; the library is loaded.
-        let code = unsafe { (ffi.mem_alloc)(len as usize, &mut addr, &mut err) };
-        if code != TT_OK {
-            return Err(abi_error(ffi, ErrorStatus::MemoryAllocation, code, err));
-        }
-        self.free_bytes -= len as Dim;
-        Ok(self.chunks.push(DramChunk { addr, len }))
+        let mut ctx = MemCtx::TT;
+        self.chunks.allocate(&mut ctx, bytes)
     }
 
     /// Put one chunk on the free list (reclaimable only by [`Self::dispose`]).
     pub fn release(&mut self, buffer_id: ChunkId) {
-        if !self.chunks.contains_id(buffer_id) {
-            debug_assert!(false, "release of unknown DRAM chunk {buffer_id:?}");
-            return;
-        }
-        debug_assert!(!self.free_set.contains(&buffer_id), "double release of DRAM chunk {buffer_id:?}");
-        self.free_set.insert(buffer_id);
-    }
-
-    /// Claim existing allocations, all or nothing.
-    pub fn try_reuse_allocations(&mut self, buffer_ids: &Set<ChunkId>) -> bool {
-        let ok = buffer_ids.iter().all(|id| self.free_set.contains(id));
-        if ok {
-            for id in buffer_ids {
-                self.free_set.remove(id);
-            }
-        }
-        ok
+        self.chunks.release(buffer_id);
     }
 
     /// Forget every free chunk. `libskamandros` has no per-allocation free;
     /// the device's DRAM is released with the device (`ttRelease`), so a
     /// chunk removed here stays reserved until then.
     pub fn dispose(&mut self) {
-        for id in core::mem::take(&mut self.free_set) {
-            if let Some(chunk) = self.chunks.get(id) {
-                self.free_bytes += chunk.len as Dim;
-            }
-            self.chunks.remove(id);
-        }
+        let mut ctx = MemCtx::TT;
+        self.chunks.dispose(&mut ctx);
     }
 
     #[allow(unused)]
@@ -384,17 +345,22 @@ impl TTMemoryPool {
 
     /// The chunk's length in bytes.
     pub fn chunk_len(&self, id: ChunkId) -> usize {
-        usize::try_from(self.chunks[id].len).expect("DRAM chunk longer than a host slice")
+        self.chunks.chunks[id].bytes
     }
 
     /// The opaque ABI address of byte `off` in chunk `id`.
     pub fn addr(&self, id: ChunkId, off: usize) -> Result<u64, BackendError> {
-        let chunk = &self.chunks[id];
+        let chunk = &self.chunks.chunks[id];
         let off = u64::try_from(off).map_err(|_| io_error(ErrorStatus::MemoryCopyH2P, "DRAM offset does not fit u64".into()))?;
-        if off > chunk.len {
-            return Err(io_error(ErrorStatus::MemoryCopyH2P, format!("DRAM offset {off} exceeds chunk {}", chunk.len)));
+        if off > chunk.bytes as u64 {
+            return Err(io_error(ErrorStatus::MemoryCopyH2P, format!("DRAM offset {off} exceeds chunk {}", chunk.bytes)));
         }
-        chunk.addr.checked_add(off).ok_or_else(|| io_error(ErrorStatus::MemoryCopyH2P, "DRAM address overflows".into()))
+        chunk
+            .buffer
+            .tt()
+            .addr
+            .checked_add(off)
+            .ok_or_else(|| io_error(ErrorStatus::MemoryCopyH2P, "DRAM address overflows".into()))
     }
 
     /// Write `src` at byte `off` of chunk `id`.
@@ -434,10 +400,10 @@ impl TTMemoryPool {
     }
 
     fn check(&self, id: ChunkId, off: usize, len: usize) -> Result<(), String> {
-        let chunk = &self.chunks[id];
+        let chunk = &self.chunks.chunks[id];
         let end = (off as u64).checked_add(len as u64).ok_or_else(|| format!("DRAM access at {off} of {len} bytes overflows"))?;
-        if end > chunk.len {
-            return Err(format!("DRAM access {off}..{end} of chunk {id:?} exceeds its {} bytes", chunk.len));
+        if end > chunk.bytes as u64 {
+            return Err(format!("DRAM access {off}..{end} of chunk {id:?} exceeds its {} bytes", chunk.bytes));
         }
         Ok(())
     }

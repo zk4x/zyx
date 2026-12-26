@@ -66,8 +66,8 @@ macro_rules! send_or_continue {
 }
 
 use super::{
-    ChunkId, Cmd, DTypeCapability, Dev, DeviceInfo, DeviceProgramId, FragAxis, FragField, FragMap, GwsDim, LaunchArg, MMAVariant,
-    Placement, Pool, ProgramId, Shard, gws_from_kernel,
+    Buffer, ChunkId, ChunkPool, Cmd, DTypeCapability, Dev, DeviceInfo, DeviceProgramId, FragAxis, FragField, FragMap, GwsDim,
+    LaunchArg, MMAVariant, MemCtx, Placement, Pool, ProgramId, Shard, gws_from_kernel,
 };
 
 /// The tensor-core instruction table of an NVIDIA device with `mma.sync`.
@@ -149,9 +149,36 @@ pub struct CUDAMemoryPool {
 }
 
 #[derive(Debug)]
-pub(super) struct CUDABuffer {
+pub(crate) struct CUDABuffer {
     pub ptr: u64,
-    pub bytes: Dim,
+}
+
+pub(crate) struct CudaMemCtx {
+    fns: CudaFns,
+}
+
+pub(super) fn alloc_buffer(ctx: &CudaMemCtx, bytes: usize, free_bytes: &Arc<AtomicU64>) -> Result<CUDABuffer, BackendError> {
+    let mut ptr: CUdeviceptr = 0;
+    let alloc = unsafe { (ctx.fns.cuMemAlloc)(&raw mut ptr, bytes) };
+    if alloc == CUDAStatus::CUDA_ERROR_OUT_OF_MEMORY {
+        // Resync the free counter from the driver. It tracks total - allocated
+        // and over-reports when another process holds VRAM.
+        let (mut free, mut total) = (0usize, 0usize);
+        if unsafe { (ctx.fns.cuMemGetInfo)(&raw mut free, &raw mut total) } == CUDAStatus::CUDA_SUCCESS {
+            free_bytes.store(free as u64, Ordering::SeqCst);
+        }
+    }
+    alloc.check(ErrorStatus::MemoryAllocation)?;
+    assert!(ptr.is_multiple_of(8), "Memory is not 8-byte aligned!");
+    Ok(CUDABuffer { ptr })
+}
+
+pub(super) fn free_buffer(ctx: &CudaMemCtx, buffer: CUDABuffer) {
+    let _ = unsafe { (ctx.fns.cuMemFree)(buffer.ptr) }.check(ErrorStatus::MemoryDeallocation);
+}
+
+pub(super) fn sync_for_free(ctx: &CudaMemCtx) {
+    let _ = unsafe { (ctx.fns.cuCtxSynchronize)() }.check(ErrorStatus::KernelSync);
 }
 
 #[derive(Debug)]
@@ -251,13 +278,6 @@ enum CUDACommand {
     Dispose,
     Release {
         buffer_id: ChunkId,
-    },
-    /// Try to re-claim every id in the set from this pool's free list
-    /// (all-or-nothing): `Ok(true)` = stable addresses, `Ok(false)` =
-    /// slots changed, invalidate the graph and retrace.
-    TryReuse {
-        buffer_ids: Set<ChunkId>,
-        reply: Sender<Result<bool, BackendError>>,
     },
     /// Blocking read-back: the reply is sent after the data arrived in
     /// host memory. This is a sync point — all pending work is submitted
@@ -374,6 +394,7 @@ pub(super) struct CudaFns {
     cuDeviceTotalMem: unsafe extern "C" fn(*mut usize, CUdevice) -> CUDAStatus,
     cuDeviceGetAttribute: unsafe extern "C" fn(*mut c_int, CUdevice_attribute, CUdevice) -> CUDAStatus,
     cuCtxCreate: unsafe extern "C" fn(*mut CUcontext, c_uint, CUdevice) -> CUDAStatus,
+    cuCtxSynchronize: unsafe extern "C" fn() -> CUDAStatus,
     cuMemAlloc: unsafe extern "C" fn(*mut CUdeviceptr, usize) -> CUDAStatus,
     cuMemGetInfo: unsafe extern "C" fn(*mut usize, *mut usize) -> CUDAStatus,
     cuMemFree: unsafe extern "C" fn(CUdeviceptr) -> CUDAStatus,
@@ -494,6 +515,7 @@ fn load_driver() -> Result<(Arc<Library>, Vec<i32>, CudaFns), BackendError> {
         *unsafe { cuda.get(b"cuDeviceGetAttribute\0") }?;
     let cuCtxCreate: unsafe extern "C" fn(*mut CUcontext, c_uint, CUdevice) -> CUDAStatus =
         *unsafe { cuda.get(b"cuCtxCreate_v2\0") }?;
+    let cuCtxSynchronize: unsafe extern "C" fn() -> CUDAStatus = *unsafe { cuda.get(b"cuCtxSynchronize\0") }?;
     //let cuMemAllocAsync = *unsafe { cuda.get(b"cuMemAllocAsync\0") }?;
     let cuMemAlloc: unsafe extern "C" fn(*mut CUdeviceptr, usize) -> CUDAStatus = *unsafe { cuda.get(b"cuMemAlloc_v2\0") }?;
     let cuMemGetInfo: unsafe extern "C" fn(*mut usize, *mut usize) -> CUDAStatus = *unsafe { cuda.get(b"cuMemGetInfo_v2\0") }?;
@@ -605,6 +627,7 @@ fn load_driver() -> Result<(Arc<Library>, Vec<i32>, CudaFns), BackendError> {
         cuDeviceTotalMem,
         cuDeviceGetAttribute,
         cuCtxCreate,
+        cuCtxSynchronize,
         cuMemAlloc,
         cuMemGetInfo,
         cuMemFree,
@@ -750,14 +773,8 @@ fn spawn_worker(
             max_grid[axis] = i64::from(value);
         }
 
-        let mut buffers: Slab<ChunkId, CUDABuffer> = Slab::new();
-        // Unused buffers keyed by their exact byte size. Exact-size reuse (the
-        // same policy as tinygrad's `Allocator.cache`) is what keeps a small
-        // request from consuming a large block: a 1 KiB tensor can never squat
-        // the 188 MB `train_x` upload, so that upload reuses its own chunk on
-        // every step instead of forcing a fresh `cuMemAlloc`. No size classes,
-        // no splitting, no coalescing — sizes repeat, so the buckets converge.
-        let mut free_set: Map<usize, Vec<ChunkId>> = Map::default();
+        let mut chunks = ChunkPool::new(pool, Arc::clone(&free_bytes_atomic));
+        let mut mem_ctx = MemCtx::Cuda(CudaMemCtx { fns });
         let mut programs: Slab<DeviceProgramId, CUDAProgram> = Slab::new();
         // Captured partition executables by worker-side id. The
         // partition holds the live handle; a stale id recaptures, a
@@ -771,75 +788,17 @@ fn spawn_worker(
         'work_thread_loop: while let Ok(cmd) = rx.recv() {
             match cmd {
                 CUDACommand::Allocate { bytes, reply } => {
-                    // Exact-size reuse first (stable addresses across repeats —
-                    // those bytes were already paid for). A larger free block is
-                    // deliberately NOT taken: it stays available for the large
-                    // request it was allocated for.
-                    if let Some(id) = free_set.get_mut(&(bytes as usize)).and_then(|ids| ids.pop()) {
-                        free_bytes_atomic.fetch_sub(bytes as u64, Ordering::SeqCst);
-                        let _ = reply.send(Ok(id));
-                        continue;
-                    }
-                    let mut ptr: CUdeviceptr = 0;
-                    let alloc = unsafe { (cuMemAlloc)(&raw mut ptr, bytes as usize) };
-                    if alloc == CUDAStatus::CUDA_ERROR_OUT_OF_MEMORY {
-                        // Resync the free counter from the driver. It tracks
-                        // total - live and over-reports when another process
-                        // holds VRAM, so an OOM is the moment to correct it.
-                        let (mut free, mut total) = (0usize, 0usize);
-                        if unsafe { (cuMemGetInfo)(&raw mut free, &raw mut total) } == CUDAStatus::CUDA_SUCCESS {
-                            free_bytes_atomic.store(free as u64, Ordering::SeqCst);
-                        }
-                    }
-                    if let Err(err) = alloc.check(ErrorStatus::MemoryAllocation) {
-                        let _ = reply.send(Err(err));
-                        continue;
-                    }
-                    assert!(ptr.is_multiple_of(8), "Memory is not 8-byte aligned!");
-                    debug_assert!(free_bytes_atomic.load(Ordering::SeqCst) > bytes as u64);
-                    free_bytes_atomic.fetch_sub(bytes as u64, Ordering::SeqCst);
-                    let buffer_id = buffers.push(CUDABuffer { ptr, bytes });
-                    let _ = reply.send(Ok(buffer_id));
+                    let _ = reply.send(chunks.allocate(&mut mem_ctx, bytes));
                 }
                 CUDACommand::Release { buffer_id } => {
-                    // Put the id on the free list for stable-address reuse.
-                    // Frees nothing: VRAM is reclaimed only by Dispose.
-                    // The slab entry stays (tombstone) so ChunkIds are
-                    // monotonic and never alias a different buffer.
-                    if !buffers.contains_id(buffer_id) {
-                        debug_assert!(false, "release of unknown buffer {buffer_id:?}");
-                        continue;
-                    }
-                    let bytes = buffers[buffer_id].bytes as usize;
-                    debug_assert!(
-                        !free_set.get(&bytes).is_some_and(|ids| ids.contains(&buffer_id)),
-                        "double release of buffer {buffer_id:?}"
-                    );
-                    free_set.entry(bytes).or_default().push(buffer_id);
-                    // `free_bytes` is device_total - live: the chunk is no
-                    // longer owned by a tensor.
-                    free_bytes_atomic.fetch_add(bytes as u64, Ordering::SeqCst);
+                    chunks.release(buffer_id);
                 }
                 CUDACommand::Dispose => {
-                    todo!("Dispose drains the free list under a full device sync")
-                }
-                CUDACommand::TryReuse { buffer_ids, reply } => {
-                    // All-or-nothing: every id must be on the free list, else
-                    // some address moved and the graph must be retraced.
-                    let ok = buffer_ids.iter().all(|id| {
-                        buffers.contains_id(*id)
-                            && free_set.get(&(buffers[*id].bytes as usize)).is_some_and(|ids| ids.contains(id))
-                    });
-                    if ok {
-                        for id in &buffer_ids {
-                            let bytes = buffers[*id].bytes as usize;
-                            let ids = free_set.get_mut(&bytes).unwrap();
-                            let pos = ids.iter().position(|x| x == id).unwrap();
-                            ids.remove(pos);
-                            free_bytes_atomic.fetch_sub(bytes as u64, Ordering::SeqCst);
-                        }
+                    for st in &streams {
+                        let _ = unsafe { (cuStreamSynchronize)(st.stream) }.check(ErrorStatus::MemoryDeallocation);
                     }
-                    let _ = reply.send(Ok(ok));
+                    chunks.note_complete();
+                    chunks.dispose(&mut mem_ctx);
                 }
                 CUDACommand::PoolToHost { src, dst, bytes, reply } => {
                     // Sync point: drain all streams, then read back.
@@ -850,7 +809,8 @@ fn spawn_worker(
                             continue 'work_thread_loop;
                         }
                     }
-                    let Some(src_buf) = buffers.get(src) else {
+                    chunks.note_complete();
+                    let Some(src_chunk) = chunks.chunks.get(src) else {
                         let _ = reply.send(Err(BackendError {
                             status: ErrorStatus::MemoryCopyP2H,
                             context: "readback of unknown buffer".into(),
@@ -860,8 +820,9 @@ fn spawn_worker(
                     // Never read past the device buffer's allocation (the
                     // requested length comes from the dst side, which may
                     // carry a larger padded allocation).
-                    let bytes = bytes.min(src_buf.bytes);
-                    if let Err(err) = unsafe { (cuMemcpyDtoHAsync)(dst.cast(), src_buf.ptr, bytes as usize, streams[0].stream) }
+                    let bytes = bytes.min(src_chunk.bytes as i64);
+                    let src_ptr = src_chunk.buffer.cuda().ptr;
+                    if let Err(err) = unsafe { (cuMemcpyDtoHAsync)(dst.cast(), src_ptr, bytes as usize, streams[0].stream) }
                         .check(ErrorStatus::MemoryCopyP2H)
                     {
                         let _ = reply.send(Err(err));
@@ -884,6 +845,7 @@ fn spawn_worker(
                             continue 'work_thread_loop;
                         }
                     }
+                    chunks.note_complete();
                     let _ = reply.send(Ok(()));
                 }
                 CUDACommand::Compile { lws, gws, params, name, ptx, reply } => {
@@ -937,6 +899,7 @@ fn spawn_worker(
                             continue 'work_thread_loop;
                         }
                     }
+                    chunks.note_complete();
                     let mut start = ptr::null_mut();
                     let mut end = ptr::null_mut();
                     // Default event flags include timing support (needed by
@@ -952,7 +915,8 @@ fn spawn_worker(
                     }
                     let result = (|| -> Result<u64, BackendError> {
                         unsafe { (cuEventRecord)(start, streams[0].stream) }.check(ErrorStatus::KernelSync)?;
-                        submit_launch(&programs, &buffers, program_id, &args, streams[0].stream, &max_grid, cuLaunchKernel)?;
+                        submit_launch(&programs, &chunks, program_id, &args, streams[0].stream, &max_grid, cuLaunchKernel)?;
+                        chunks.note_submit();
                         unsafe { (cuEventRecord)(end, streams[0].stream) }.check(ErrorStatus::KernelSync)?;
                         unsafe { (cuEventSynchronize)(end) }.check(ErrorStatus::KernelSync)?;
                         let mut ms = 0f32;
@@ -961,6 +925,9 @@ fn spawn_worker(
                     })();
                     let _ = unsafe { (cuEventDestroy)(start) };
                     let _ = unsafe { (cuEventDestroy)(end) };
+                    if result.is_ok() {
+                        chunks.note_complete();
+                    }
                     let _ = reply.send(result);
                 }
                 CUDACommand::Replay { cmds, bound, vars, dims, queues, waits, graph, reply } => {
@@ -972,6 +939,15 @@ fn spawn_worker(
                         let mut slot_chunk: Map<OpId, (ChunkId, usize)> =
                             bound.into_iter().map(|(s, c, o)| (s, (c, o))).collect();
                         let mut scalars: Map<OpId, Constant> = vars_map.clone();
+                        if !dry_run {
+                            // Opening drain: the previous partition is complete
+                            // before this one's streams diverge (mirrors the copy
+                            // sync points; bound inputs need no edges because of it).
+                            for st in &streams {
+                                unsafe { (cuStreamSynchronize)(st.stream) }.check(ErrorStatus::KernelSync)?;
+                            }
+                            chunks.note_complete();
+                        }
                         let mut fresh: Vec<(OpId, ChunkId, usize)> = Vec::new();
                         for cmd in &cmds {
                             match cmd {
@@ -988,36 +964,7 @@ fn spawn_worker(
                                                 context: format!("replay allocated negative bytes for {slot:?}").into(),
                                             });
                                         }
-                                        // Exact-size reuse first: steady-state
-                                        // replays land on the same chunks, and
-                                        // a small output never takes a large
-                                        // block that a big copy needs.
-                                        let id = match free_set.get_mut(&(bytes as usize)).and_then(|ids| ids.pop()) {
-                                            Some(id) => {
-                                                free_bytes_atomic.fetch_sub(bytes as u64, Ordering::SeqCst);
-                                                id
-                                            }
-                                            None => {
-                                                let mut ptr: CUdeviceptr = 0;
-                                                let alloc = unsafe { (cuMemAlloc)(&raw mut ptr, bytes as usize) };
-                                                if alloc == CUDAStatus::CUDA_ERROR_OUT_OF_MEMORY {
-                                                    // Resync the free counter from the driver (see the
-                                                    // Allocate path): total - live over-reports when
-                                                    // another process holds VRAM.
-                                                    let (mut free, mut total) = (0usize, 0usize);
-                                                    if unsafe { (cuMemGetInfo)(&raw mut free, &raw mut total) }
-                                                        == CUDAStatus::CUDA_SUCCESS
-                                                    {
-                                                        free_bytes_atomic.store(free as u64, Ordering::SeqCst);
-                                                    }
-                                                }
-                                                alloc.check(ErrorStatus::MemoryAllocation)?;
-                                                assert!(ptr.is_multiple_of(8), "Memory is not 8-byte aligned!");
-                                                debug_assert!(free_bytes_atomic.load(Ordering::SeqCst) > bytes as u64);
-                                                free_bytes_atomic.fetch_sub(bytes as u64, Ordering::SeqCst);
-                                                buffers.push(CUDABuffer { ptr, bytes })
-                                            }
-                                        };
+                                        let id = chunks.allocate(&mut mem_ctx, bytes)?;
                                         slot_chunk.insert(*slot, (id, 0));
                                         fresh.push((*slot, id, bytes as usize));
                                     }
@@ -1032,6 +979,9 @@ fn spawn_worker(
                                 Cmd::Copy { .. } => unreachable!("copies are Copy partitions, never device runs"),
                             }
                         }
+                        if dry_run {
+                            return Ok(ReplayResult { fresh, graph: None });
+                        }
                         // Slot resolution straight from the buffer slab.
                         // No Placement values are ever constructed here:
                         // they own their chunk and would release it.
@@ -1040,7 +990,7 @@ fn spawn_worker(
                                 status: ErrorStatus::KernelLaunch,
                                 context: format!("replay: launch slot {slot:?} is unplaced").into(),
                             })?;
-                            buffers.get(*chunk).map(|b| b.ptr + *offset as u64).ok_or_else(|| BackendError {
+                            chunks.chunks.get(*chunk).map(|c| c.buffer.cuda().ptr + *offset as u64).ok_or_else(|| BackendError {
                                 status: ErrorStatus::KernelLaunch,
                                 context: format!("replay: unknown buffer for slot {slot:?}").into(),
                             })
@@ -1109,15 +1059,6 @@ fn spawn_worker(
                                 }
                                 Ok(([gx as u32, gy as u32, gz as u32], [lws[0], lws[1], lws[2]]))
                             };
-                        if dry_run {
-                            return Ok(ReplayResult { fresh, graph: None });
-                        }
-                        // Opening drain: the previous partition is complete
-                        // before this one's streams diverge (mirrors the copy
-                        // sync points; bound inputs need no edges because of it).
-                        for st in &streams {
-                            unsafe { (cuStreamSynchronize)(st.stream) }.check(ErrorStatus::KernelSync)?;
-                        }
                         // Existing graph: only the slot bindings, symbolic
                         // scalar values and grid extents change between
                         // replays. Patch every kernel node in place and
@@ -1167,6 +1108,7 @@ fn spawn_worker(
                                 });
                             }
                             unsafe { (cuGraphLaunch)(exec, streams[0].stream) }.check(ErrorStatus::KernelLaunch)?;
+                            chunks.note_submit();
                             return Ok(ReplayResult { fresh, graph });
                         }
                         // First replay: build the graph explicitly from the
@@ -1250,6 +1192,7 @@ fn spawn_worker(
                         let (graph_raw, exec, nodes, node_args) = built?;
                         let id = graphs.push(CapturedGraph { exec, graph: graph_raw, nodes, node_args });
                         unsafe { (cuGraphLaunch)(exec, streams[0].stream) }.check(ErrorStatus::KernelLaunch)?;
+                        chunks.note_submit();
                         Ok(ReplayResult { fresh, graph: Some(id) })
                     })();
                     let _ = reply.send(result);
@@ -1261,14 +1204,15 @@ fn spawn_worker(
                         for st in &streams {
                             unsafe { (cuStreamSynchronize)(st.stream) }.check(ErrorStatus::MemoryCopyP2P)?;
                         }
-                        let Some(dst_buf) = buffers.get(dst) else {
+                        chunks.note_complete();
+                        let Some(dst_chunk) = chunks.chunks.get(dst) else {
                             return Err(BackendError {
                                 status: ErrorStatus::MemoryCopyP2P,
                                 context: "upload into unknown buffer".into(),
                             });
                         };
-                        assert!(dst_offset + bytes as usize <= dst_buf.bytes as usize, "CUDA upload past destination extent");
-                        let dst_ptr = dst_buf.ptr + dst_offset as u64;
+                        assert!(dst_offset + bytes as usize <= dst_chunk.bytes, "CUDA upload past destination extent");
+                        let dst_ptr = dst_chunk.buffer.cuda().ptr + dst_offset as u64;
                         if std::env::var("ZYX_DRY_RUN").is_err() {
                             unsafe { (cuMemcpyHtoDAsync)(dst_ptr, src.cast(), bytes as usize, streams[0].stream) }
                                 .check(ErrorStatus::MemoryCopyP2P)?;
@@ -1283,22 +1227,20 @@ fn spawn_worker(
                         for st in &streams {
                             unsafe { (cuStreamSynchronize)(st.stream) }.check(ErrorStatus::MemoryCopyP2P)?;
                         }
-                        let Some(dst_buf) = buffers.get(dst) else {
+                        chunks.note_complete();
+                        let Some(dst_chunk) = chunks.chunks.get(dst) else {
                             return Err(BackendError {
                                 status: ErrorStatus::MemoryCopyP2P,
                                 context: "disk upload into unknown buffer".into(),
                             });
                         };
-                        assert!(
-                            dst_offset + bytes as usize <= dst_buf.bytes as usize,
-                            "CUDA disk upload past destination extent"
-                        );
+                        assert!(dst_offset + bytes as usize <= dst_chunk.bytes, "CUDA disk upload past destination extent");
                         // No pinning: the driver rejects registering file
                         // mappings, and async DMA needs none (registration
                         // is bandwidth-only, a measured optimization later).
                         // The caller clamps to the mapped extent already.
                         debug_assert!(bytes <= extent, "disk upload past the mapped extent");
-                        let dst_ptr = dst_buf.ptr + dst_offset as u64;
+                        let dst_ptr = dst_chunk.buffer.cuda().ptr + dst_offset as u64;
                         if std::env::var("ZYX_DRY_RUN").is_err() {
                             unsafe { (cuMemcpyHtoDAsync)(dst_ptr, ptr.cast(), bytes as usize, streams[0].stream) }
                                 .check(ErrorStatus::MemoryCopyP2P)?;
@@ -1313,11 +1255,12 @@ fn spawn_worker(
                         for st in &streams {
                             unsafe { (cuStreamSynchronize)(st.stream) }.check(ErrorStatus::MemoryCopyP2P)?;
                         }
-                        let (src_ptr, dst_ptr) = match (buffers.get(src), buffers.get(dst)) {
+                        chunks.note_complete();
+                        let (src_ptr, dst_ptr) = match (chunks.chunks.get(src), chunks.chunks.get(dst)) {
                             (Some(s), Some(d)) => {
-                                assert!(src_offset + bytes as usize <= s.bytes as usize, "CUDA copy past source extent");
-                                assert!(dst_offset + bytes as usize <= d.bytes as usize, "CUDA copy past destination extent");
-                                (s.ptr + src_offset as u64, d.ptr + dst_offset as u64)
+                                assert!(src_offset + bytes as usize <= s.bytes, "CUDA copy past source extent");
+                                assert!(dst_offset + bytes as usize <= d.bytes, "CUDA copy past destination extent");
+                                (s.buffer.cuda().ptr + src_offset as u64, d.buffer.cuda().ptr + dst_offset as u64)
                             }
                             _ => {
                                 return Err(BackendError {
@@ -1339,6 +1282,7 @@ fn spawn_worker(
                     // Tolerant: an unknown id is already gone. Drain: the
                     // handle may drop while its launch is in flight.
                     let _ = unsafe { (cuStreamSynchronize)(streams[0].stream) }.check(ErrorStatus::KernelSync);
+                    chunks.note_complete();
                     if graphs.contains_id(id) {
                         let old = unsafe { graphs.remove_and_return(id) };
                         let _ = unsafe { (cuGraphExecDestroy)(old.exec) }.check(ErrorStatus::Deinitialization);
@@ -1568,13 +1512,6 @@ impl CUDAMemoryPool {
         let (reply, reply_rx) = channel();
         self.tx.send(CUDACommand::Allocate { bytes, reply }).unwrap();
         reply_rx.recv().unwrap()
-    }
-
-    /// Tries to reuse existing allocations, all or nothing, returns true if possible, otherwise returns false
-    pub fn try_reuse_allocations(&mut self, buffer_ids: &Set<ChunkId>) -> bool {
-        let (reply, reply_rx) = channel();
-        self.tx.send(CUDACommand::TryReuse { buffer_ids: buffer_ids.clone(), reply }).unwrap();
-        reply_rx.recv().unwrap().unwrap_or(false)
     }
 
     /// Put single buffer into the free list
@@ -2014,8 +1951,7 @@ impl CUDADevice {
             Pool::Disk => {
                 // Direct DMA from the file mapping, executed fully on the
                 // worker (pin bracketing needs the worker's CUDA context).
-                // The extent holds exact tensor bytes; the destination is
-                // over-allocated (one extra element) — never read past the
+                // The extent holds exact tensor bytes — never read past the
                 // extent.
                 let disk = super::disk::pool();
                 let dpool = super::lock(Pool::Disk, disk);
@@ -2141,12 +2077,13 @@ fn print_sass(ptx: &[u8], cc: [c_int; 2]) {
 /// Resolves a launch arg region to a device pointer: chunk base plus the
 /// region offset. Debug-checked against the allocation size — the region
 /// must lie inside the chunk (best-fit slack is allowed, overrun is not).
-fn buffer_ptr(buffers: &Slab<ChunkId, CUDABuffer>, chunk: ChunkId, offset: usize, len: usize) -> Result<u64, BackendError> {
-    let buf = buffers
+fn buffer_ptr(chunks: &ChunkPool, chunk: ChunkId, offset: usize, len: usize) -> Result<u64, BackendError> {
+    let c = chunks
+        .chunks
         .get(chunk)
         .ok_or(BackendError { status: ErrorStatus::KernelLaunch, context: "launch arg addresses an unknown buffer".into() })?;
-    debug_assert!((offset + len) as u64 <= buf.bytes as u64, "launch arg region overruns its chunk");
-    Ok(buf.ptr + offset as u64)
+    debug_assert!(offset + len <= c.bytes, "launch arg region overruns its chunk");
+    Ok(c.buffer.cuda().ptr + offset as u64)
 }
 
 /// Resolves launch args against the buffer table and submits one kernel onto
@@ -2154,7 +2091,7 @@ fn buffer_ptr(buffers: &Slab<ChunkId, CUDABuffer>, chunk: ChunkId, offset: usize
 #[allow(clippy::too_many_arguments)]
 fn submit_launch(
     programs: &Slab<DeviceProgramId, CUDAProgram>,
-    buffers: &Slab<ChunkId, CUDABuffer>,
+    buffers: &ChunkPool,
     program_id: DeviceProgramId,
     args: &[LaunchArg],
     stream: CUstream,

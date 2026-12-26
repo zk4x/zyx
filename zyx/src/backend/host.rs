@@ -1,14 +1,9 @@
 // Copyright (C) 2025 zk4x
 // SPDX-License-Identifier: LGPL-3.0-only WITH Classpath-exception-2.0
 
-use super::{ChunkId, Placement, Pool};
-use crate::{
-    Set,
-    error::{BackendError, ErrorStatus},
-    shape::Dim,
-    slab::Slab,
-};
-use std::sync::{Mutex, OnceLock};
+use super::{Buffer, ChunkId, ChunkPool, MemCtx, Placement, Pool};
+use crate::{error::BackendError, shape::Dim};
+use std::sync::{Arc, Mutex, OnceLock, atomic::AtomicU64};
 
 // ── Global state ──────────────────────────────────────────────────────────────
 
@@ -22,9 +17,11 @@ pub struct HostBuffer {
 
 #[derive(Debug)]
 pub struct HostMemoryPool {
-    free_bytes: Dim,
-    buffers: Slab<ChunkId, HostBuffer>,
-    free_set: Set<ChunkId>,
+    pub(super) chunks: ChunkPool,
+}
+
+pub(super) fn alloc_buffer(bytes: usize) -> HostBuffer {
+    HostBuffer { data: vec![0u8; bytes].into_boxed_slice() }
 }
 
 /// Constructs the global host pool. Infallible — `Host` is always available.
@@ -34,7 +31,7 @@ pub(super) fn ensure_pool() -> HostMemoryPool {
         println!("[host] initialized");
         println!("[host] device total memory: {} MB", total_bytes / (1024 * 1024));
     }
-    HostMemoryPool { free_bytes: total_bytes as i64, buffers: Slab::new(), free_set: Set::default() }
+    HostMemoryPool { chunks: ChunkPool::new(Pool::Host, Arc::new(AtomicU64::new(total_bytes))) }
 }
 
 pub(super) fn pool() -> &'static Mutex<HostMemoryPool> {
@@ -71,8 +68,7 @@ pub(super) fn copy(src: &Placement, dst: &Placement, bytes: Dim) -> Result<(), B
         }
         Pool::Disk => {
             // Straight into the destination: the mapping is the source,
-            // no staging buffer. The destination is over-allocated (one
-            // extra element); the extent holds exact tensor bytes only.
+            // no staging buffer. The extent holds exact tensor bytes only.
             let disk = super::disk::pool();
             let mut dpool = super::lock(Pool::Disk, disk);
             let n = (bytes as usize).min(dpool.buffer_bytes(src_shard.chunk) as usize - src_shard.offset);
@@ -129,89 +125,48 @@ fn detect_host_memory_bytes() -> u64 {
 }
 
 impl HostMemoryPool {
-    pub const fn free_bytes(&self) -> Dim {
-        self.free_bytes
+    pub fn free_bytes(&self) -> Dim {
+        self.chunks.free_bytes()
     }
 
     pub fn allocate(&mut self, bytes: Dim) -> Result<ChunkId, BackendError> {
-        // Best-fit from the free list first (stable addresses across
-        // repeats — those bytes were already paid for); else fresh.
-        let best = self
-            .free_set
-            .iter()
-            .filter_map(|id| {
-                let len = self.buffers[*id].data.len() as Dim;
-                (len >= bytes).then_some((len, *id))
-            })
-            .min();
-        if let Some((_, id)) = best {
-            self.free_set.remove(&id);
-            return Ok(id);
-        }
-        let bytes: usize = bytes
-            .try_into()
-            .map_err(|_| BackendError { status: ErrorStatus::MemoryAllocation, context: "allocation size too large".into() })?;
-        if self.free_bytes < bytes as Dim {
-            return Err(BackendError { status: ErrorStatus::MemoryAllocation, context: "OOM".into() });
-        }
-        self.free_bytes -= bytes as Dim;
-        let buffer = vec![0u8; bytes].into_boxed_slice();
-        Ok(self.buffers.push(HostBuffer { data: buffer }))
+        let mut ctx = MemCtx::Host;
+        self.chunks.allocate(&mut ctx, bytes)
     }
 
     /// Insert an already-filled buffer.
     pub fn insert(&mut self, buf: Box<[u8]>) -> ChunkId {
-        self.free_bytes -= buf.len() as Dim;
-        self.buffers.push(HostBuffer { data: buf })
-    }
-
-    /// Tries to reuse existing allocations, all or nothing, returns true if possible, otherwise returns false
-    pub fn try_reuse_allocations(&mut self, buffer_ids: &Set<ChunkId>) -> bool {
-        let ok = buffer_ids.iter().all(|id| self.free_set.contains(id));
-        if ok {
-            for id in buffer_ids {
-                self.free_set.remove(id);
-            }
-        }
-        ok
+        let bytes = buf.len();
+        self.chunks.insert_live(Buffer::Host(HostBuffer { data: buf }), bytes)
     }
 
     /// Put single buffer into the free list
     pub fn release(&mut self, buffer_id: ChunkId) {
-        // Frees nothing: memory is reclaimed only by Dispose.
-        if !self.buffers.contains_id(buffer_id) {
-            debug_assert!(false, "release of unknown host buffer {buffer_id:?}");
-            return;
-        }
-        debug_assert!(!self.free_set.contains(&buffer_id), "double release of host buffer {buffer_id:?}");
-        self.free_set.insert(buffer_id);
+        self.chunks.release(buffer_id);
     }
 
     /// Free all buffers in the free list at once
     pub fn dispose(&mut self) {
-        // Synchronous pool, no in-flight work: drop every free buffer and
-        // give the bytes back.
-        for id in core::mem::take(&mut self.free_set) {
-            if let Some(buffer) = self.buffers.get(id) {
-                self.free_bytes += buffer.data.len() as Dim;
-            }
-            self.buffers.remove(id);
-        }
+        let mut ctx = MemCtx::Host;
+        self.chunks.dispose(&mut ctx);
     }
 
     pub fn pool_to_host(&mut self, src: ChunkId, dst: &mut [u8]) -> Result<(), BackendError> {
-        let buffer = &self.buffers[src];
-        let len = dst.len().min(buffer.data.len());
-        dst[..len].copy_from_slice(&buffer.data[..len]);
+        let buffer = self.get_buffer(src);
+        let len = dst.len().min(buffer.len());
+        dst[..len].copy_from_slice(&buffer[..len]);
         Ok(())
     }
 
     pub fn get_buffer(&self, id: ChunkId) -> &[u8] {
-        &self.buffers[id].data
+        &self.chunks.chunks[id].buffer.host().data
     }
 
     /// Get a mutable raw pointer to the buffer's data
     pub fn buffer_ptr_mut(&mut self, id: ChunkId) -> *mut u8 {
-        self.buffers[id].data.as_mut_ptr()
+        let Buffer::Host(buffer) = &mut self.chunks.chunks[id].buffer else {
+            unreachable!("host pool contains a non-host buffer")
+        };
+        buffer.data.as_mut_ptr() as *mut u8
     }
 }
