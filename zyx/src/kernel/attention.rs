@@ -349,7 +349,17 @@ impl Kernel {
                 if tile > info.max_local_threads || tile > u32::from(info.warp_size) {
                     continue;
                 }
-                for kv in [2u32, 4, 8, 16, 32] {
+                // Tuning happens at the current cache length (the first
+                // decode token for a model plan), where fewer KV lanes look
+                // cheapest. Keep at least 8 lanes whenever the block fits so
+                // the winner does not degrade as the context grows; smaller
+                // devices still get the 2/4-lane variants.
+                let kvs: &[u32] = if tile.saturating_mul(8) <= info.max_local_threads {
+                    &[8, 16, 32]
+                } else {
+                    &[2, 4, 8, 16, 32]
+                };
+                for &kv in kvs {
                     let threads = tile.saturating_mul(kv);
                     if threads > info.max_local_threads {
                         continue;

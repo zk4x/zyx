@@ -60,6 +60,11 @@ Device: NVIDIA GeForce RTX 2060 12GB, compute capability 7.5, driver 13.0,
 336 GB/s HBM. Phase total is the sum of the projection times, i.e. what one
 block of the phase costs in its matmuls.
 
+Framework note: the llama.cpp and torch rows rely on CUDA/cuBLAS (llama.cpp
+through its ggml-cuda backend); the `examples/llama` zyx release binary is
+**9.9 MB** and links neither `libcuda` nor cuBLAS, loading the CUDA driver
+through `libloading` and generating/autotuning its own kernels.
+
 Two numbers per row, because the two phases stress different limits:
 
 - **TFLOP/s** = `2*m*k*n / time` — useful for prefill, which is compute-bound.

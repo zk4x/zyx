@@ -212,7 +212,7 @@ impl Kernel {
             let op = &self.ops[op_id].op;
             if let &Op::Param { dtype, kind, .. } = op {
                 match kind {
-                    ParamKind::Variable => _ = writeln!(global_args, "  {} p{op_id},", dtype.cu()),
+                    ParamKind::Variable => _ = writeln!(global_args, "  const {}* p{op_id},", dtype.cu()),
                     ParamKind::Global => _ = writeln!(global_args, "  const {}* __restrict__ p{op_id},", dtype.cu()),
                     ParamKind::GlobalMut => _ = writeln!(global_args, "  {}* __restrict__ p{op_id},", dtype.cu()),
                 }
@@ -226,7 +226,7 @@ impl Kernel {
         global_args.pop();
         global_args.push('\n');
 
-        // Variable params are runtime scalars addressable directly as `p{op_id}`.
+        // Variable params are device-resident scalar slots pointer-addressed as `p{op_id}`.
         let mut var_params: Map<OpId, DType> = Map::with_hasher(BuildHasherDefault::new());
         let mut op_id = self.head;
         while !op_id.is_null() {
@@ -479,7 +479,7 @@ impl Kernel {
                             rcs.get(&op_id).unwrap_or_else(|| panic!("rcs missing for binary {op_id}: {:?}", self.ops[op_id].op));
                         let reg = new_reg(op_id, &mut reg_map, &mut registers, dtype.clone(), *rcount, loop_id);
                         if matches!(self.ops[x].op, Op::Param { kind: ParamKind::Variable, .. }) {
-                            _ = writeln!(source, "{indent}r{reg} = p{x};");
+                            _ = writeln!(source, "{indent}r{reg} = *p{x};");
                         } else {
                             let idx_id = lane_base.get(&op_id).copied().unwrap_or(src_idx);
                             let idx = get_var_addr(idx_id, &constants, &indices, &reg_map, loop_id, &var_params)?;
@@ -911,7 +911,7 @@ fn get_var(
     var_params: &Map<OpId, DType>,
 ) -> Result<String, BackendError> {
     if var_params.contains_key(&op_id) {
-        Ok(format!("p{op_id}"))
+        Ok(format!("(*p{op_id})"))
     } else if let Some(c) = constants.get(&op_id) {
         Ok(c.cu())
     } else if let Some(id) = indices.get(&op_id) {
@@ -948,7 +948,7 @@ fn get_var_addr(
     var_params: &Map<OpId, DType>,
 ) -> Result<String, BackendError> {
     if var_params.contains_key(&op_id) {
-        Ok(format!("p{op_id}"))
+        Ok(format!("(*p{op_id})"))
     } else if let Some(c) = constants.get(&op_id) {
         Ok(c.cu())
     } else if let Some(id) = indices.get(&op_id) {

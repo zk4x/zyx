@@ -584,8 +584,33 @@ fn eval_bound_expr(
         Op::Reshape { x, .. } => {
             let child_shape = kz.class_shape(cur);
             let parent_shape = kz.class_shape(*x);
-            let flat = flatten_index(k, map, coords, &child_shape);
-            let child = unflatten_index(k, map, flat, &parent_shape);
+            // A row-major reshape keeps the coordinates of a common trailing
+            // suffix unchanged. Reshaping only the prefixes keeps symbolic
+            // inner dims like the cache length out of the flat index, where
+            // unflattening them would emit runtime div/mod in inner loops.
+            let mut suffix = 0usize;
+            while suffix < child_shape.len() && suffix < parent_shape.len() {
+                let cd = child_shape[child_shape.len() - 1 - suffix];
+                let pd = parent_shape[parent_shape.len() - 1 - suffix];
+                let same = cd == pd
+                    || match (map.get(&cd).copied(), map.get(&pd).copied()) {
+                        (Some(a), Some(b)) if a == b => true,
+                        (Some(a), Some(b)) => {
+                            k.resolve_const(a).and_then(|c| c.as_dim()) == k.resolve_const(b).and_then(|c| c.as_dim())
+                                && k.resolve_const(a).and_then(|c| c.as_dim()).is_some()
+                        }
+                        _ => false,
+                    };
+                if !same {
+                    break;
+                }
+                suffix += 1;
+            }
+            let child_end = child_shape.len() - suffix;
+            let parent_end = parent_shape.len() - suffix;
+            let flat = flatten_index(k, map, &coords[..child_end], &child_shape[..child_end]);
+            let mut child = unflatten_index(k, map, flat, &parent_shape[..parent_end]);
+            child.extend_from_slice(&coords[child_end..]);
             eval_bound_expr(k, map, kz, leaf_params, *x, &child)
         }
         Op::Expand { x, .. } => {
@@ -917,7 +942,356 @@ fn build_attention_kernel(kz: &Kernelizer<'_>, out: OpId, out_steps: &[OutStep],
     Some(JitKernelData { kernel, outputs: Vec::new(), loads, stores: vec![m.output] })
 }
 
+#[derive(Clone)]
+struct NormMatch {
+    output: OpId,
+    x: OpId,
+    weight: OpId,
+    eps: f32,
+    out_dtype: DType,
+    out_shape: Vec<OpId>,
+}
+
+fn norm_unwrap_output(kz: &Kernelizer<'_>, out: OpId, dims: &mut Vec<OpId>) -> Option<(OpId, Vec<OutStep>)> {
+    let mut down = Vec::new();
+    let mut cur = out;
+    loop {
+        dims.extend(kz.class_shape(cur).iter().copied());
+        match &kz.ops[cur].op {
+            Op::Cast { x, dtype } => {
+                down.push(OutStep::Cast(*dtype));
+                cur = *x;
+            }
+            Op::Contiguous { x } | Op::Detach { x } => {
+                down.push(OutStep::Identity);
+                cur = *x;
+            }
+            _ => break,
+        }
+    }
+    down.reverse();
+    Some((cur, down))
+}
+
+fn match_rmsnorm(kz: &Kernelizer<'_>, out: OpId, dims: &mut Vec<OpId>) -> Option<(NormMatch, Vec<OutStep>)> {
+    let (root, steps) = norm_unwrap_output(kz, out, dims)?;
+    let out_shape = kz.class_shape(out);
+    let out_dtype = kz.class_dtype(out);
+    let rank = out_shape.len();
+    if rank == 0 {
+        return None;
+    }
+    let last_dim = out_shape[rank - 1];
+    if !shape_eq(kz, &kz.class_shape(root), &out_shape) {
+        return None;
+    }
+    let Op::Binary { x: lhs, y: rhs, bop: BOp::Mul } = kz.ops[root].op else {
+        return None;
+    };
+    let mut weight = None;
+    let mut prod = None;
+    for (cand, other) in [(lhs, rhs), (rhs, lhs)] {
+        if let Op::Expand { x: base, .. } = kz.ops[cand].op {
+            let base_shape = kz.class_shape(base);
+            if base_shape.len() == 1 && dim_eq(kz, base_shape[0], last_dim) {
+                weight = Some(base);
+                prod = Some(other);
+                break;
+            }
+        }
+    }
+    let (weight, prod) = (weight?, prod?);
+    if !shape_eq(kz, &kz.class_shape(prod), &out_shape) {
+        return None;
+    }
+    let Op::Binary { x: pa, y: pb, bop: BOp::Mul } = kz.ops[prod].op else {
+        return None;
+    };
+    let is_scale_expand = |cid: OpId| -> bool {
+        matches!(kz.ops[cid].op, Op::Expand { x, .. } if matches!(kz.ops[x].op, Op::Unary { uop: UOp::Rsqrt, .. }))
+    };
+    let (scale_exp, x_expr) = if is_scale_expand(pa) {
+        (pa, pb)
+    } else if is_scale_expand(pb) {
+        (pb, pa)
+    } else {
+        return None;
+    };
+    if !shape_eq(kz, &kz.class_shape(scale_exp), &out_shape) || !shape_eq(kz, &kz.class_shape(x_expr), &out_shape) {
+        return None;
+    }
+    let Op::Expand { x: rsqrt, .. } = kz.ops[scale_exp].op else {
+        return None;
+    };
+    let Op::Unary { x: add, uop: UOp::Rsqrt } = kz.ops[rsqrt].op else {
+        return None;
+    };
+    let Op::Binary { x: aa, y: ab, bop: BOp::Add } = kz.ops[add].op else {
+        return None;
+    };
+    let (mean_reshaped, eps_expr) = if scalar_const(kz, aa).is_some() {
+        (ab, aa)
+    } else if scalar_const(kz, ab).is_some() {
+        (aa, ab)
+    } else {
+        return None;
+    };
+    let Some(eps) = scalar_const(kz, eps_expr) else {
+        return None;
+    };
+    let eps = eps as f32;
+    let Op::Reshape { x: mean_div, .. } = kz.ops[mean_reshaped].op else {
+        return None;
+    };
+    if !shape_eq(kz, &kz.class_shape(mean_div), &out_shape[..rank - 1]) {
+        return None;
+    }
+    let Op::Binary { x: da, y: db, bop: BOp::Div } = kz.ops[mean_div].op else {
+        return None;
+    };
+    let (reduce, h_expr) = if scalar_const(kz, db).is_some() {
+        (da, db)
+    } else if scalar_const(kz, da).is_some() {
+        (db, da)
+    } else {
+        return None;
+    };
+    let Some(h_value) = scalar_const(kz, h_expr) else {
+        return None;
+    };
+    if let Some(last) = kz.resolve_symbolic_class(kz.graph_id, last_dim).and_then(|c| c.as_dim()) {
+        if (last as f64 - h_value).abs() > 0.5 {
+            return None;
+        }
+    }
+    let Op::Reduce { x: square, rop: BOp::Add, .. } = kz.ops[reduce].op else {
+        return None;
+    };
+    if !shape_eq(kz, &kz.class_shape(square), &out_shape) {
+        return None;
+    }
+    let Op::Binary { x: sa, y: sb, bop: BOp::Mul } = kz.ops[square].op else {
+        return None;
+    };
+    if sa != x_expr || sb != x_expr {
+        return None;
+    }
+    dims.extend(kz.class_shape(x_expr).iter().copied());
+    dims.extend(kz.class_shape(weight).iter().copied());
+    Some((NormMatch { output: out, x: x_expr, weight, eps, out_dtype, out_shape }, steps))
+}
+
+fn build_rmsnorm_kernel(kz: &Kernelizer<'_>, m: &NormMatch, steps: &[OutStep], dims: &[OpId]) -> Option<JitKernelData> {
+    const THREADS: u32 = 512;
+    let producer: Map<OpId, (JitKernelId, usize)> =
+        kz.jit_kernels.iter().flat_map(|(kid, d)| d.stores.iter().map(move |&cid| (cid, (kid, 0)))).collect();
+    let mut all_dims = dims.to_vec();
+    let x_view = collect_view(kz, m.x, &producer, &mut all_dims)?;
+    let w_view = collect_view(kz, m.weight, &producer, &mut all_dims)?;
+    let order = kz.symbolic_postorder(&all_dims).ok()?;
+    let mut kernel = Kernel::new(Dev::Auto);
+    let mut loads: Vec<OpId> = Vec::new();
+    let mut map: Map<OpId, OpId> = Map::default();
+    for &c in &order {
+        if let Op::Param { dtype, shape, id: cons_id, .. } = &kz.ops[c].op {
+            if !shape.is_null() || *dtype != crate::kernel::IDX_T {
+                return None;
+            }
+            let op_id = kernel.variable(crate::kernel::IDX_T);
+            if let Op::Param { id, .. } = &mut kernel.ops[op_id].op {
+                *id = *cons_id + 1;
+            }
+            kernel.set_param_bounds(op_id, (0, Dim::MAX));
+            loads.push(c);
+            map.insert(c, op_id);
+        }
+    }
+    let mut leaf_params: Map<OpId, OpId> = Map::default();
+    let mut ordered_leaves: Vec<OpId> = Vec::new();
+    for view in [&x_view, &w_view] {
+        for &leaf in &view.leaves {
+            if !ordered_leaves.contains(&leaf) {
+                ordered_leaves.push(leaf);
+            }
+        }
+    }
+    for leaf in ordered_leaves {
+        let param = kernel.push_back(Op::Param {
+            dtype: kz.class_dtype(leaf),
+            kind: ParamKind::Global,
+            shape: OpId::NULL,
+            id: leaf.0 + 1,
+            bounds: 0,
+        });
+        loads.push(leaf);
+        leaf_params.insert(leaf, param);
+    }
+    let out_param = kernel.push_back(Op::Param {
+        dtype: m.out_dtype,
+        kind: ParamKind::GlobalMut,
+        shape: OpId::NULL,
+        id: m.output.0 + 1,
+        bounds: 0,
+    });
+    for &c in &order {
+        if map.contains_key(&c) {
+            continue;
+        }
+        let op_id = match &kz.ops[c].op {
+            Op::Const(value) => kernel.push_back(Op::Const(*value)),
+            Op::Cast { x, dtype } => kernel.cast(*map.get(x)?, *dtype),
+            Op::Bitcast { x, dtype } => kernel.bitcast(*map.get(x)?, *dtype),
+            Op::Unary { x, uop } => kernel.unary(*map.get(x)?, *uop),
+            Op::Binary { x, y, bop } => kernel.binary(*map.get(x)?, *map.get(y)?, *bop),
+            Op::Select { cond, if_true, if_false } => kernel.select(*map.get(cond)?, *map.get(if_true)?, *map.get(if_false)?),
+            Op::Stack { ops } => {
+                let os: Vec<OpId> = ops.iter().map(|o| map.get(o).copied()).collect::<Option<_>>()?;
+                kernel.stack(&os)
+            }
+            Op::Index { vec, idx } => {
+                let Op::Stack { ops } = &kz.ops[*vec].op else {
+                    return None;
+                };
+                let selected = *ops.get(*idx)?;
+                let mapped = *map.get(&selected)?;
+                map.insert(c, mapped);
+                continue;
+            }
+            _ => return None,
+        };
+        map.insert(c, op_id);
+    }
+    let out_shape = &m.out_shape;
+    let rank = out_shape.len();
+    let h_dim = dim_of(&map, out_shape[rank - 1]);
+    let zero_i = kernel.const_idx(0i64);
+    let one_i = kernel.const_idx(1i64);
+    let block_i = kernel.const_idx(i64::from(THREADS));
+    let mut rows = one_i;
+    for &d in &out_shape[..rank - 1] {
+        rows = kernel.mul(rows, dim_of(&map, d));
+    }
+    let row = kernel.group_range(0, rows);
+    let row_coords = unflatten_index(&mut kernel, &map, row, &out_shape[..rank - 1]);
+    let tx = kernel.local_range(0, THREADS);
+    let h_minus_1 = kernel.sub(h_dim, one_i);
+    let padded = kernel.add(h_minus_1, block_i);
+    let trips = kernel.div(padded, block_i);
+    let zero = kernel.const_val(0.0f32);
+    let acc = kernel.storage(DType::F32, MemScope::Register, 1);
+    let shared = kernel.storage(DType::F32, MemScope::Local, i64::from(THREADS / 32));
+    kernel.store(acc, zero, zero_i);
+    kernel.loop_over(trips, |k, trip| {
+        let d = k.mad(trip, block_i, tx);
+        let valid = k.cmplt(d, h_dim);
+        let d_safe = k.select(valid, d, zero_i);
+        let mut coords = row_coords.clone();
+        coords.push(d_safe);
+        let xv = eval_bound_expr(k, &map, kz, &leaf_params, x_view.root, &coords);
+        let xf = if k.dtype(xv) == DType::F32 {
+            xv
+        } else {
+            k.cast(xv, DType::F32)
+        };
+        let sq = k.mul(xf, xf);
+        let masked = k.select(valid, sq, zero);
+        let prev = k.load(acc, zero_i);
+        let sum = k.add(prev, masked);
+        k.store(acc, sum, zero_i);
+    });
+    let partial = kernel.load(acc, zero_i);
+    let warp_sum = kernel.warp_reduce(partial);
+    let thirty_two = kernel.const_idx(32i64);
+    let lane = kernel.mod_(tx, thirty_two);
+    let warp_id = kernel.div(tx, thirty_two);
+    let is_lane0 = kernel.equal(lane, zero_i);
+    kernel.if_over(is_lane0, |k| {
+        k.store(shared, warp_sum, warp_id);
+    });
+    kernel.barrier();
+    let total_acc = kernel.storage(DType::F32, MemScope::Register, 1);
+    kernel.if_over(is_lane0, |k| {
+        k.store(total_acc, zero, zero_i);
+        k.loop_over(i64::from(THREADS / 32), |k, i| {
+            let v = k.load(shared, i);
+            let p = k.load(total_acc, zero_i);
+            let s = k.add(p, v);
+            k.store(total_acc, s, zero_i);
+        });
+        let total = k.load(total_acc, zero_i);
+        k.store(shared, total, zero_i);
+    });
+    kernel.barrier();
+    let total = kernel.load(shared, zero_i);
+    let h_f = kernel.cast(h_dim, DType::F32);
+    let mean = kernel.div(total, h_f);
+    let eps = kernel.const_val(m.eps);
+    let shifted = kernel.add(mean, eps);
+    let inv = kernel.rsqrt(shifted);
+    kernel.loop_over(trips, |k, trip| {
+        let d = k.mad(trip, block_i, tx);
+        let valid = k.cmplt(d, h_dim);
+        let d_safe = k.select(valid, d, zero_i);
+        let mut coords = row_coords.clone();
+        coords.push(d_safe);
+        let xv = eval_bound_expr(k, &map, kz, &leaf_params, x_view.root, &coords);
+        let xf = if k.dtype(xv) == DType::F32 {
+            xv
+        } else {
+            k.cast(xv, DType::F32)
+        };
+        let wv = eval_bound_expr(k, &map, kz, &leaf_params, w_view.root, &[d_safe]);
+        let wf = if k.dtype(wv) == DType::F32 {
+            wv
+        } else {
+            k.cast(wv, DType::F32)
+        };
+        let xin = k.mul(xf, inv);
+        let mut val = k.mul(xin, wf);
+        let mut val_dtype = DType::F32;
+        for step in steps {
+            if let OutStep::Cast(dtype) = step {
+                val = k.cast(val, *dtype);
+                val_dtype = *dtype;
+            }
+        }
+        if val_dtype != m.out_dtype {
+            val = k.cast(val, m.out_dtype);
+        }
+        let out_idx = flatten_index(k, &map, &coords, out_shape);
+        k.if_over(valid, |k| {
+            k.store(out_param, val, out_idx);
+        });
+    });
+    Some(JitKernelData { kernel, outputs: Vec::new(), loads, stores: vec![m.output] })
+}
+
 impl Kernelizer<'_> {
+    /// Add a hand-written fused RMSNorm JIT-kernel candidate for every stored
+    /// norm output class visible in the e-graph.
+    pub fn fuse_rmsnorm(&mut self) {
+        let producer: Map<OpId, (JitKernelId, usize)> = self
+            .jit_kernels
+            .iter()
+            .flat_map(|(kid, data)| data.stores.iter().enumerate().map(move |(si, &cid)| (cid, (kid, si))))
+            .collect();
+        let mut candidates: Vec<OpId> = producer.keys().copied().collect();
+        candidates.sort_by_key(|c| c.0);
+        let mut seen: Set<OpId> = Set::default();
+        for cid in candidates {
+            let mut dims = Vec::new();
+            let Some((m, steps)) = match_rmsnorm(self, cid, &mut dims) else {
+                continue;
+            };
+            if !seen.insert(m.output) {
+                continue;
+            }
+            if let Some(data) = build_rmsnorm_kernel(self, &m, &steps, &dims) {
+                self.jit_kernels.push(data);
+            }
+        }
+    }
+
     /// Add a hand-written fused attention JIT-kernel candidate for every
     /// stored attention output class visible in the e-graph.
     pub fn fuse_attention(&mut self) {

@@ -195,9 +195,12 @@ impl FrozenTape {
         }
         {
             let plan = rt.plan_cache.get(&self.cache_key).expect("frozen plan missing from cache");
-            overrides.reserve(plan.inputs.len());
+            // Data defaults are already in the plan's base placement table;
+            // only symbolic bindings are needed for output-shape export.
             for (&cid, leaf) in &plan.inputs {
-                overrides.entry(cid).or_insert_with(|| leaf.clone());
+                if matches!(leaf, crate::graph::Leaf::Symbolic(_)) {
+                    overrides.entry(cid).or_insert_with(|| leaf.clone());
+                }
             }
         }
         let out = {

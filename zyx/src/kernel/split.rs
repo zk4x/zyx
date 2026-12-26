@@ -53,6 +53,131 @@ pub struct OptSplit {
     pub configs: Vec<(OpId, SplitMode, u16)>,
 }
 
+impl Kernel {
+    /// Unroll a straight-line constant-count loop body in place, so later
+    /// loop-invariant code motion can hoist per-iteration values out of an
+    /// enclosing loop. Only innermost register-only loops are transformed.
+    pub(crate) fn unroll_small_loops(&mut self, max_len: i64) -> bool {
+        let mut changed = false;
+        for _ in 0..64 {
+            let mut found = None;
+            let mut id = self.tail;
+            while !id.is_null() {
+                if let Op::Loop { len } = self.ops[id].op
+                    && self.dtype(len) != crate::DType::Bool
+                    && let Some(n) = self.resolve_const(len).and_then(Constant::as_dim)
+                    && (2..=max_len).contains(&n)
+                {
+                    found = Some((id, n));
+                    break;
+                }
+                id = self.prev_op(id);
+            }
+            let Some((loop_id, n)) = found else { break };
+            let end = self.get_last_dim_op(loop_id);
+            if end.is_null() {
+                break;
+            }
+            let mut body = Vec::new();
+            let mut cur = self.next_op(loop_id);
+            let mut ok = true;
+            while cur != end {
+                if cur.is_null() {
+                    ok = false;
+                    break;
+                }
+                match &self.ops[cur].op {
+                    Op::Loop { .. }
+                    | Op::EndLoop
+                    | Op::Barrier
+                    | Op::Unroll { .. }
+                    | Op::Param { .. }
+                    | Op::Storage { .. }
+                    | Op::TT(_)
+                    | Op::PTX(_) => {
+                        ok = false;
+                        break;
+                    }
+                    Op::Store { dst, .. } | Op::Copy { dst, .. } => {
+                        if !matches!(self.ops[*dst].op, Op::Storage { scope: MemScope::Register, .. }) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    Op::Load { .. } => {}
+                    op if op.is_effect() => {
+                        ok = false;
+                        break;
+                    }
+                    _ => {}
+                }
+                body.push(cur);
+                cur = self.next_op(cur);
+            }
+            if !ok || body.is_empty() {
+                break;
+            }
+            let mut body_set: Set<OpId> = Set::default();
+            body_set.insert(loop_id);
+            for &b in &body {
+                body_set.insert(b);
+            }
+            let mut after = self.next_op(end);
+            while !after.is_null() {
+                if self.ops[after].op.parameters().any(|p| body_set.contains(&p)) {
+                    ok = false;
+                    break;
+                }
+                after = self.next_op(after);
+            }
+            if !ok {
+                break;
+            }
+            let mut seen: Set<OpId> = Set::default();
+            for &b in &body {
+                for p in self.ops[b].op.parameters() {
+                    if body_set.contains(&p) && p != loop_id && !seen.contains(&p) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+                seen.insert(b);
+            }
+            if !ok {
+                break;
+            }
+            for k in 0..n {
+                let k_op = self.insert_before(loop_id, Op::Const(Constant::idx(k)));
+                let mut map: crate::Map<OpId, OpId> = crate::Map::default();
+                map.insert(loop_id, k_op);
+                for &b in &body {
+                    let mut op = self.ops[b].op.clone();
+                    for p in op.parameters_mut() {
+                        if let Some(&np) = map.get(p) {
+                            *p = np;
+                        }
+                    }
+                    let nid = self.insert_before(loop_id, op);
+                    map.insert(b, nid);
+                }
+            }
+            for &b in &body {
+                self.remove_op(b);
+            }
+            self.remove_op(end);
+            self.remove_op(loop_id);
+            changed = true;
+        }
+        if changed {
+            self.verify();
+        }
+        changed
+    }
+}
+
 impl Optimization for OptSplit {
     fn nconfigs(&self) -> u64 {
         self.configs.len() as u64

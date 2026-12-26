@@ -682,10 +682,12 @@ impl Kernel {
             }
             // Kernel arguments are Op::Param defines, flat head order —
             // the same order the backend passes `args` at launch.
-            if let Op::Param { dtype, kind, .. } = self.ops[op_id].op {
+            if let Op::Param { kind, .. } = self.ops[op_id].op {
                 match kind {
                     ParamKind::Variable => {
-                        writeln!(comp.header, "{}.param .{} g{op_id},", comp.indent, dtype.ptx()).unwrap();
+                        // A variable is a device-resident scalar slot; the
+                        // kernel param is the slot's device pointer.
+                        writeln!(comp.header, "{}.param .u64 g{op_id},", comp.indent).unwrap();
                     }
                     ParamKind::Global | ParamKind::GlobalMut => {
                         writeln!(comp.header, "{}.param .u64 g{op_id},", comp.indent).unwrap();
@@ -720,11 +722,15 @@ impl Kernel {
             match self.ops[op_id].op {
                 Op::Param { kind, .. } => match kind {
                     ParamKind::Variable => {
-                        // Runtime scalar (IDX_T dims etc.): load into a typed register.
+                        // Runtime scalar (IDX_T dims etc.): load the device
+                        // slot pointer, then the typed scalar from global memory.
                         let dtype = dtypes[&op_id].0;
                         let rc = rcs.get(&op_id).copied().unwrap_or(0);
                         let reg = comp.new_var(op_id, dtype, Vec::new(), rc);
-                        _ = writeln!(comp.body, "{}ld.param.{} %r{reg}, [g{op_id}];", comp.indent, dtype.ptx())
+                        let ptr = comp.new_reg(DType::U64, Vec::new(), 1);
+                        _ = writeln!(comp.body, "{}ld.param.u64 %r{ptr}, [g{op_id}];", comp.indent);
+                        comp.emit_load(&[], dtype, reg, "global", &format!("%r{ptr}"))?;
+                        comp.release_reg(ptr);
                     }
                     ParamKind::Global | ParamKind::GlobalMut => {
                         _ = writeln!(comp.body, "{}ld.param.u64 %p{op_id}, [g{op_id}];", comp.indent)

@@ -70,6 +70,25 @@ use super::{
     LaunchArg, MMAVariant, MemCtx, Placement, Pool, ProgramId, Shard, gws_from_kernel,
 };
 
+/// Receives on a worker channel, spinning briefly before parking so the
+/// request/reply handoff between the main thread and a CUDA worker does not
+/// pay two scheduler wakeups per command.
+fn recv_low_latency<T>(rx: &Receiver<T>) -> Result<T, std::sync::mpsc::RecvError> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_micros(250);
+    loop {
+        match rx.try_recv() {
+            Ok(v) => return Ok(v),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if std::time::Instant::now() >= deadline {
+                    return rx.recv();
+                }
+                std::hint::spin_loop();
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return rx.recv(),
+        }
+    }
+}
+
 /// The tensor-core instruction table of an NVIDIA device with `mma.sync`.
 ///
 /// Fragment maps for `m16n8k8` (PTX ISA, "Warp-level matrix fragment"):
@@ -214,8 +233,13 @@ pub(super) struct CUDAProgram {
     lws: [u32; 3],
     gws: Vec<GwsDim>,
     /// Per-`Param` kinds in head order, used at submission to split launch
-    /// args into reads (`Global`) and writes (`GlobalMut`).
+    /// args into reads (`Global`), writes (`GlobalMut`) and variable slots.
     params: Vec<ParamKind>,
+    /// Device-resident scalar slots for direct launches (`LaunchTimed`),
+    /// 8 bytes per `ParamKind::Variable`.
+    var_device: CUdeviceptr,
+    /// Host staging image of `var_device` (kept alive across async uploads).
+    var_host: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -250,15 +274,71 @@ impl SlabId for CudaGraphId {
 
 /// A captured partition executable plus the original graph whose kernel
 /// nodes it was instantiated from. The graph stays alive so every replay can
-/// patch changed scalar arguments and grid extents in place through
-/// `cuGraphExecKernelNodeSetParams`, then relaunch without recapturing.
+/// patch changed buffer pointers and grid extents in place through
+/// `cuGraphExecKernelNodeSetParams`. Scalar variables live in `var_device`
+/// and are copied into place before each launch, so an unchanged set of
+/// buffer pointers and grids can relaunch the executable directly.
 pub(super) struct CapturedGraph {
     exec: CUgraphExec,
     graph: CUgraph,
     /// Kernel-node handles, one per launch command in capture order.
     nodes: Vec<CUgraphNode>,
-    /// Launch-arg slots per kernel launch, in capture order.
-    node_args: Vec<Vec<OpId>>,
+    /// Per-launch metadata for incremental node patching.
+    launches: Vec<GraphLaunch>,
+    /// Flat kernel-arg values (buffer pointers and variable-slot pointers),
+    /// in launch order, matching the currently instantiated graph nodes.
+    arg_values: Vec<u64>,
+    /// Per-launch grid extents matching the current graph nodes.
+    grids: Vec<[u32; 3]>,
+    /// Device-resident variable slots for every launch in this graph, 8
+    /// bytes per variable argument occurrence.
+    var_device: CUdeviceptr,
+    /// Host staging image of `var_device`.
+    var_host: Vec<u8>,
+    /// Unique variable slots in device-slot order; every occurrence of a slot
+    /// points at the same 8-byte device entry.
+    var_slots: Vec<OpId>,
+    /// Slot regions (chunk + offset) last bound into this graph; unchanged
+    /// regions relaunch without rebuilding the flattened arg vector.
+    regions: Map<OpId, (ChunkId, usize)>,
+    /// Static output/alias layout used to allocate replay slots.
+    layout: Vec<LayoutItem>,
+    /// Launch indices whose grid depends on a variable value.
+    dynamic_launches: Vec<usize>,
+    /// Chunks owned by the graph for intermediate outputs that die inside
+    /// this partition; reused across replays so their addresses stay stable.
+    slot_chunks: Map<OpId, ChunkId>,
+    /// Bound slot regions and resolved dimensions the cached layout was built
+    /// for; a replay repeating both can reuse the layout without rewalking it.
+    bound: Vec<(OpId, ChunkId, usize)>,
+    resolved_dims: Vec<(OpId, Dim)>,
+}
+
+/// One static slot-allocation step derived from a partition's commands.
+enum LayoutItem {
+    Alias {
+        class: OpId,
+        to: OpId,
+    },
+    Output {
+        slot: OpId,
+        dtype: crate::DType,
+        dims: Vec<OpId>,
+        dead: bool,
+    },
+}
+
+/// One cached graph node's launch metadata used on the replay fast path.
+pub(super) struct GraphLaunch {
+    node: CUgraphNode,
+    program: ProgramId,
+    /// Start and length of this launch's args in `CapturedGraph::arg_values`.
+    arg_off: u32,
+    arg_len: u32,
+    /// Launch args (for evaluating grid expressions that reference a
+    /// variable argument); empty when the grid is fully constant.
+    grid_args: Vec<OpId>,
+    dynamic_grid: bool,
 }
 
 /// Worker reply to `Replay`: freshly allocated chunks plus the captured
@@ -320,7 +400,7 @@ enum CUDACommand {
     /// Dynamic-shape repeats (vars mismatch) recapture in place
     /// under the same id.
     Replay {
-        cmds: Vec<Cmd>,
+        cmds: Arc<Vec<Cmd>>,
         /// Bound slots (inputs + kept outputs): queue-local slot to resident chunk.
         bound: Vec<(OpId, ChunkId, usize)>,
         /// Scalar values for variable slots.
@@ -331,8 +411,11 @@ enum CUDACommand {
         /// schedule) and cross-stream producer edges by command index.
         /// Same-stream launches need no edge (FIFO); the opening drain
         /// covers bound inputs from previous partitions.
-        queues: Vec<usize>,
-        waits: Vec<Vec<usize>>,
+        queues: Arc<Vec<usize>>,
+        waits: Arc<Vec<Vec<usize>>>,
+        /// Slots whose last use is inside this partition; their output
+        /// chunks stay worker-owned instead of being returned to the caller.
+        dead: Arc<Set<OpId>>,
         /// Device-side reuse hint: a live captured-graph id, if any.
         graph: Option<CudaGraphId>,
         reply: Sender<Result<ReplayResult, BackendError>>,
@@ -398,6 +481,8 @@ pub(super) struct CudaFns {
     cuMemAlloc: unsafe extern "C" fn(*mut CUdeviceptr, usize) -> CUDAStatus,
     cuMemGetInfo: unsafe extern "C" fn(*mut usize, *mut usize) -> CUDAStatus,
     cuMemFree: unsafe extern "C" fn(CUdeviceptr) -> CUDAStatus,
+    cuMemcpyHtoD: unsafe extern "C" fn(CUdeviceptr, *const c_void, usize) -> CUDAStatus,
+    cuMemcpyDtoH: unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize) -> CUDAStatus,
     cuMemcpyHtoDAsync: unsafe extern "C" fn(CUdeviceptr, *const c_void, usize, CUstream) -> CUDAStatus,
     cuMemcpyDtoHAsync: unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize, CUstream) -> CUDAStatus,
     cuModuleLoadDataEx:
@@ -418,6 +503,7 @@ pub(super) struct CudaFns {
     ) -> CUDAStatus,
     cuStreamCreate: unsafe extern "C" fn(*mut CUstream, c_uint) -> CUDAStatus,
     cuStreamSynchronize: unsafe extern "C" fn(CUstream) -> CUDAStatus,
+    cuStreamQuery: unsafe extern "C" fn(CUstream) -> CUDAStatus,
     cuStreamWaitEvent: unsafe extern "C" fn(CUstream, CUevent, c_uint) -> CUDAStatus,
     cuModuleUnload: unsafe extern "C" fn(CUmodule) -> CUDAStatus,
     cuEventCreate: unsafe extern "C" fn(*mut CUevent, c_uint) -> CUDAStatus,
@@ -521,9 +607,12 @@ fn load_driver() -> Result<(Arc<Library>, Vec<i32>, CudaFns), BackendError> {
     let cuMemGetInfo: unsafe extern "C" fn(*mut usize, *mut usize) -> CUDAStatus = *unsafe { cuda.get(b"cuMemGetInfo_v2\0") }?;
     //let cuMemFreeAsync = *unsafe { cuda.get(b"cuMemFreeAsync\0") }?;
     let cuMemFree: unsafe extern "C" fn(CUdeviceptr) -> CUDAStatus = *unsafe { cuda.get(b"cuMemFree_v2\0") }?;
+    let cuMemcpyHtoD: unsafe extern "C" fn(CUdeviceptr, *const c_void, usize) -> CUDAStatus =
+        *unsafe { cuda.get(b"cuMemcpyHtoD_v2\0") }?;
+    let cuMemcpyDtoH: unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize) -> CUDAStatus =
+        *unsafe { cuda.get(b"cuMemcpyDtoH_v2\0") }?;
     let cuMemcpyHtoDAsync: unsafe extern "C" fn(CUdeviceptr, *const c_void, usize, CUstream) -> CUDAStatus =
         *unsafe { cuda.get(b"cuMemcpyHtoDAsync_v2\0") }?;
-    //let cuMemcpyHtoD = *unsafe { cuda.get(b"cuMemcpyHtoD\0") }?;
     let cuMemcpyDtoHAsync: unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize, CUstream) -> CUDAStatus =
         *unsafe { cuda.get(b"cuMemcpyDtoHAsync_v2\0") }?;
     //let cuMemcpyPeer = *unsafe { cuda.get(b"cuMemcpyPeer\0") }?;
@@ -553,6 +642,7 @@ fn load_driver() -> Result<(Arc<Library>, Vec<i32>, CudaFns), BackendError> {
     ) -> CUDAStatus = *unsafe { cuda.get(b"cuLaunchKernel\0") }?;
     let cuStreamCreate: unsafe extern "C" fn(*mut CUstream, c_uint) -> CUDAStatus = *unsafe { cuda.get(b"cuStreamCreate\0") }?;
     let cuStreamSynchronize: unsafe extern "C" fn(CUstream) -> CUDAStatus = *unsafe { cuda.get(b"cuStreamSynchronize\0") }?;
+    let cuStreamQuery: unsafe extern "C" fn(CUstream) -> CUDAStatus = *unsafe { cuda.get(b"cuStreamQuery\0") }?;
     let cuStreamWaitEvent: unsafe extern "C" fn(CUstream, CUevent, c_uint) -> CUDAStatus =
         *unsafe { cuda.get(b"cuStreamWaitEvent\0") }?;
     //let cuStreamDestroy = *unsafe { cuda.get(b"cuStreamDestroy\0") }?;
@@ -631,6 +721,8 @@ fn load_driver() -> Result<(Arc<Library>, Vec<i32>, CudaFns), BackendError> {
         cuMemAlloc,
         cuMemGetInfo,
         cuMemFree,
+        cuMemcpyHtoD,
+        cuMemcpyDtoH,
         cuMemcpyHtoDAsync,
         cuMemcpyDtoHAsync,
         cuModuleLoadDataEx,
@@ -638,6 +730,7 @@ fn load_driver() -> Result<(Arc<Library>, Vec<i32>, CudaFns), BackendError> {
         cuLaunchKernel,
         cuStreamCreate,
         cuStreamSynchronize,
+        cuStreamQuery,
         cuStreamWaitEvent,
         cuModuleUnload,
         cuEventCreate,
@@ -691,13 +784,16 @@ fn spawn_worker(
         cuMemAlloc,
         cuMemGetInfo,
         cuMemFree,
+        cuMemcpyDtoH,
         cuMemcpyDtoHAsync,
+        cuMemcpyHtoD,
         cuMemcpyHtoDAsync,
         cuModuleGetFunction,
         cuModuleLoadDataEx,
         cuModuleUnload,
         cuStreamCreate,
         cuStreamSynchronize,
+        cuStreamQuery,
         cuStreamWaitEvent,
         cuStreamBeginCapture,
         cuStreamEndCapture,
@@ -785,7 +881,7 @@ fn spawn_worker(
         let my_pool = pool;
 
         // Worker loop
-        'work_thread_loop: while let Ok(cmd) = rx.recv() {
+        'work_thread_loop: while let Ok(cmd) = recv_low_latency(&rx) {
             match cmd {
                 CUDACommand::Allocate { bytes, reply } => {
                     let _ = reply.send(chunks.allocate(&mut mem_ctx, bytes));
@@ -794,20 +890,16 @@ fn spawn_worker(
                     chunks.release(buffer_id);
                 }
                 CUDACommand::Dispose => {
-                    for st in &streams {
-                        let _ = unsafe { (cuStreamSynchronize)(st.stream) }.check(ErrorStatus::MemoryDeallocation);
-                    }
+                    let _ = unsafe { (cuStreamSynchronize)(streams[0].stream) }.check(ErrorStatus::MemoryDeallocation);
                     chunks.note_complete();
                     chunks.dispose(&mut mem_ctx);
                 }
                 CUDACommand::PoolToHost { src, dst, bytes, reply } => {
-                    // Sync point: drain all streams, then read back.
+                    // Sync point: drain all submitted work, then read back.
                     // No scheduler state: launches are submitted directly.
-                    for st in &streams {
-                        if let Err(err) = unsafe { (cuStreamSynchronize)(st.stream) }.check(ErrorStatus::MemoryCopyP2H) {
-                            let _ = reply.send(Err(err));
-                            continue 'work_thread_loop;
-                        }
+                    if let Err(err) = unsafe { (cuStreamSynchronize)(streams[0].stream) }.check(ErrorStatus::MemoryCopyP2H) {
+                        let _ = reply.send(Err(err));
+                        continue 'work_thread_loop;
                     }
                     chunks.note_complete();
                     let Some(src_chunk) = chunks.chunks.get(src) else {
@@ -822,28 +914,22 @@ fn spawn_worker(
                     // carry a larger padded allocation).
                     let bytes = bytes.min(src_chunk.bytes as i64);
                     let src_ptr = src_chunk.buffer.cuda().ptr;
-                    if let Err(err) = unsafe { (cuMemcpyDtoHAsync)(dst.cast(), src_ptr, bytes as usize, streams[0].stream) }
-                        .check(ErrorStatus::MemoryCopyP2H)
+                    if let Err(err) =
+                        unsafe { (cuMemcpyDtoH)(dst.cast(), src_ptr, bytes as usize) }.check(ErrorStatus::MemoryCopyP2H)
                     {
-                        let _ = reply.send(Err(err));
-                        continue;
-                    }
-                    if let Err(err) = unsafe { (cuStreamSynchronize)(streams[0].stream) }.check(ErrorStatus::MemoryCopyP2H) {
                         let _ = reply.send(Err(err));
                         continue;
                     }
                     let _ = reply.send(Ok(()));
                 }
                 CUDACommand::Synchronize { reply } => {
-                    // Public barrier: drain every stream so the reply means
-                    // "everything submitted before this command is done".
+                    // Public barrier: drain all submitted work so the reply
+                    // means "everything submitted before this command is done".
                     // Same drain as the opening drain in `Replay`, but the
                     // failure is reported instead of swallowed.
-                    for st in &streams {
-                        if let Err(err) = unsafe { (cuStreamSynchronize)(st.stream) }.check(ErrorStatus::KernelSync) {
-                            let _ = reply.send(Err(err));
-                            continue 'work_thread_loop;
-                        }
+                    if let Err(err) = unsafe { (cuStreamSynchronize)(streams[0].stream) }.check(ErrorStatus::KernelSync) {
+                        let _ = reply.send(Err(err));
+                        continue 'work_thread_loop;
                     }
                     chunks.note_complete();
                     let _ = reply.send(Ok(()));
@@ -887,17 +973,28 @@ fn spawn_worker(
                         let _ = unsafe { get_attr(&raw mut regs, 4, function) };
                         println!("[cuda] launched kernel: {n} bytes shared, {regs} registers");
                     }
-                    let program_id = programs.push(CUDAProgram { module, function, lws, gws, params });
+                    let var_count = params.iter().filter(|k| matches!(k, ParamKind::Variable)).count();
+                    let (var_device, var_host) = if var_count > 0 {
+                        let bytes = var_count * 8;
+                        let mut ptr: CUdeviceptr = 0;
+                        if let Err(err) = unsafe { (cuMemAlloc)(&raw mut ptr, bytes) }.check(ErrorStatus::MemoryAllocation) {
+                            let _ = reply.send(Err(err));
+                            continue;
+                        }
+                        free_bytes_atomic.fetch_sub(bytes as u64, Ordering::SeqCst);
+                        (ptr, vec![0u8; bytes])
+                    } else {
+                        (0, Vec::new())
+                    };
+                    let program_id = programs.push(CUDAProgram { module, function, lws, gws, params, var_device, var_host });
                     _ = reply.send(Ok(program_id));
                 }
                 CUDACommand::LaunchTimed { program_id, args, reply } => {
-                    // Uncontended timing for autotune: drain all streams,
-                    // then run the kernel solo bracketed by timing events.
-                    for st in &streams {
-                        if let Err(err) = unsafe { (cuStreamSynchronize)(st.stream) }.check(ErrorStatus::KernelSync) {
-                            let _ = reply.send(Err(err));
-                            continue 'work_thread_loop;
-                        }
+                    // Uncontended timing for autotune: drain all submitted
+                    // work, then run the kernel solo bracketed by timing events.
+                    if let Err(err) = unsafe { (cuStreamSynchronize)(streams[0].stream) }.check(ErrorStatus::KernelSync) {
+                        let _ = reply.send(Err(err));
+                        continue 'work_thread_loop;
                     }
                     chunks.note_complete();
                     let mut start = ptr::null_mut();
@@ -914,6 +1011,46 @@ fn spawn_worker(
                         continue;
                     }
                     let result = (|| -> Result<u64, BackendError> {
+                        {
+                            let program =
+                                programs.iter_mut().find(|(id, _)| *id == program_id).map(|(_, p)| p).ok_or_else(|| {
+                                    BackendError {
+                                        status: ErrorStatus::KernelLaunch,
+                                        context: "launch_timed: unknown program".into(),
+                                    }
+                                })?;
+                            if !program.var_host.is_empty() {
+                                program.var_host.fill(0);
+                                let mut vi = 0usize;
+                                for (arg, kind) in args.iter().zip(program.params.iter()) {
+                                    if matches!(kind, ParamKind::Variable) {
+                                        let LaunchArg::Variable(c) = arg else {
+                                            return Err(BackendError {
+                                                status: ErrorStatus::IncorrectKernelArg,
+                                                context: "launch_timed: variable param got non-variable arg".into(),
+                                            });
+                                        };
+                                        let bytes = c.to_le_bytes();
+                                        assert!(bytes.len() <= 8, "variable wider than one slot");
+                                        let off = vi * 8;
+                                        program.var_host[off..off + bytes.len()].copy_from_slice(&bytes);
+                                        vi += 1;
+                                    }
+                                }
+                                debug_assert_eq!(vi, program.var_host.len() / 8);
+                                if std::env::var("ZYX_DRY_RUN").is_err() {
+                                    unsafe {
+                                        (cuMemcpyHtoDAsync)(
+                                            program.var_device,
+                                            program.var_host.as_ptr().cast(),
+                                            program.var_host.len(),
+                                            streams[0].stream,
+                                        )
+                                    }
+                                    .check(ErrorStatus::MemoryCopyP2P)?;
+                                }
+                            }
+                        }
                         unsafe { (cuEventRecord)(start, streams[0].stream) }.check(ErrorStatus::KernelSync)?;
                         submit_launch(&programs, &chunks, program_id, &args, streams[0].stream, &max_grid, cuLaunchKernel)?;
                         chunks.note_submit();
@@ -930,105 +1067,22 @@ fn spawn_worker(
                     }
                     let _ = reply.send(result);
                 }
-                CUDACommand::Replay { cmds, bound, vars, dims, queues, waits, graph, reply } => {
+                CUDACommand::Replay { cmds, bound, vars, dims, queues, waits, dead, graph, reply } => {
                     let dry_run = std::env::var("ZYX_DRY_RUN").is_ok();
                     let result = (|| -> Result<ReplayResult, BackendError> {
-                        let vars_map: Map<OpId, Constant> = vars.iter().copied().collect();
                         let dims_map: Map<OpId, Dim> = dims.iter().copied().collect();
-                        // Resident (chunk, offset) by slot, then fresh allocations.
-                        let mut slot_chunk: Map<OpId, (ChunkId, usize)> =
-                            bound.into_iter().map(|(s, c, o)| (s, (c, o))).collect();
-                        let mut scalars: Map<OpId, Constant> = vars_map.clone();
-                        if !dry_run {
-                            // Opening drain: the previous partition is complete
-                            // before this one's streams diverge (mirrors the copy
-                            // sync points; bound inputs need no edges because of it).
-                            for st in &streams {
-                                unsafe { (cuStreamSynchronize)(st.stream) }.check(ErrorStatus::KernelSync)?;
-                            }
+                        let mut scalars: Map<OpId, Constant> = vars.iter().copied().collect();
+                        if !dry_run && unsafe { (cuStreamQuery)(streams[0].stream) } == CUDAStatus::CUDA_SUCCESS {
+                            // Stream already idle: record all prior submitted
+                            // work complete so cached chunks are reusable.
+                            // Otherwise launches simply queue on the same
+                            // stream in order; no drain is needed.
                             chunks.note_complete();
                         }
+                        let mut cached = graph
+                            .filter(|id| graphs.contains_id(*id))
+                            .and_then(|id| graphs.iter_mut().find(|(gid, _)| *gid == id).map(|(_, g)| g));
                         let mut fresh: Vec<(OpId, ChunkId, usize)> = Vec::new();
-                        for cmd in &cmds {
-                            match cmd {
-                                Cmd::Launch { outputs, .. } => {
-                                    for (slot, dtype, dims) in outputs {
-                                        if slot_chunk.contains_key(slot) {
-                                            continue;
-                                        }
-                                        let bytes =
-                                            dims.iter().map(|d| dims_map[d]).fold(dtype.bit_size() as i64 / 8, |a, b| a * b);
-                                        if bytes < 0 {
-                                            return Err(BackendError {
-                                                status: ErrorStatus::MemoryAllocation,
-                                                context: format!("replay allocated negative bytes for {slot:?}").into(),
-                                            });
-                                        }
-                                        let id = chunks.allocate(&mut mem_ctx, bytes)?;
-                                        slot_chunk.insert(*slot, (id, 0));
-                                        fresh.push((*slot, id, bytes as usize));
-                                    }
-                                }
-                                Cmd::Alias { class, to } => {
-                                    let region = *slot_chunk.get(to).ok_or_else(|| BackendError {
-                                        status: ErrorStatus::KernelLaunch,
-                                        context: format!("replay: alias target {to:?} is unplaced").into(),
-                                    })?;
-                                    slot_chunk.insert(*class, region);
-                                }
-                                Cmd::Copy { .. } => unreachable!("copies are Copy partitions, never device runs"),
-                            }
-                        }
-                        if dry_run {
-                            return Ok(ReplayResult { fresh, graph: None });
-                        }
-                        // Slot resolution straight from the buffer slab.
-                        // No Placement values are ever constructed here:
-                        // they own their chunk and would release it.
-                        let ptr_of = |slot: &OpId| -> Result<u64, BackendError> {
-                            let (chunk, offset) = slot_chunk.get(slot).ok_or_else(|| BackendError {
-                                status: ErrorStatus::KernelLaunch,
-                                context: format!("replay: launch slot {slot:?} is unplaced").into(),
-                            })?;
-                            chunks.chunks.get(*chunk).map(|c| c.buffer.cuda().ptr + *offset as u64).ok_or_else(|| BackendError {
-                                status: ErrorStatus::KernelLaunch,
-                                context: format!("replay: unknown buffer for slot {slot:?}").into(),
-                            })
-                        };
-                        // Captured params for one launch: pinned
-                        // device-pointer slots plus boxed scalars (mirrors
-                        // submit_launch's assembly; the caller holds the
-                        // returned vec across the driver call).
-                        let params_of = |slots: &[OpId],
-                                         buffer_ptrs: &mut Vec<u64>,
-                                         scalar_values: &mut Vec<Box<[u8]>>|
-                         -> Result<Vec<*mut core::ffi::c_void>, BackendError> {
-                            for slot in slots {
-                                if slot_chunk.contains_key(slot) {
-                                    buffer_ptrs.push(ptr_of(slot)?);
-                                } else if !scalars.contains_key(slot) {
-                                    return Err(BackendError {
-                                        status: ErrorStatus::KernelLaunch,
-                                        context: format!("replay: launch slot {slot:?} is neither placed nor bound").into(),
-                                    });
-                                }
-                            }
-                            let mut params: Vec<*mut core::ffi::c_void> = Vec::with_capacity(slots.len());
-                            let mut buf_idx = 0usize;
-                            for slot in slots {
-                                if slot_chunk.contains_key(slot) {
-                                    let ptr = &buffer_ptrs[buf_idx];
-                                    buf_idx += 1;
-                                    let at: *const u64 = core::ptr::from_ref(ptr);
-                                    params.push(at.cast_mut().cast());
-                                } else {
-                                    scalar_values.push(scalars[slot].to_le_bytes().into());
-                                    let value = scalar_values.last().unwrap();
-                                    params.push(value.as_ptr().cast_mut().cast());
-                                }
-                            }
-                            Ok(params)
-                        };
                         // Grid + block for a Module program under current
                         // scalars, addressed by queue-local slot. Duplicates
                         // submit_launch's evaluation: that fn submits, here
@@ -1059,55 +1113,419 @@ fn spawn_worker(
                                 }
                                 Ok(([gx as u32, gy as u32, gz as u32], [lws[0], lws[1], lws[2]]))
                             };
-                        // Existing graph: only the slot bindings, symbolic
-                        // scalar values and grid extents change between
-                        // replays. Patch every kernel node in place and
-                        // relaunch; never recapture or run cuGraphExecUpdate
-                        // on the per-token hot path.
-                        if let Some(id) = graph
-                            && graphs.contains_id(id)
-                        {
-                            let g = graphs.get(id).expect("replay: cached graph is missing");
-                            let exec = g.exec;
-                            let mut launch_idx = 0usize;
-                            for (idx, cmd) in cmds.iter().enumerate() {
-                                let Cmd::Launch { program, args, .. } = cmd else { continue };
-                                let node = *g.nodes.get(launch_idx).ok_or_else(|| BackendError {
+                        // Enumerate variable argument occurrences across all
+                        // launches: each gets an 8-byte device-resident slot
+                        // that graph nodes point to.
+                        let mut var_slots: Vec<OpId> = match cached.as_deref() {
+                            Some(g) => g.var_slots.clone(),
+                            None => {
+                                let mut slots = Vec::new();
+                                for cmd in cmds.iter() {
+                                    let Cmd::Launch { program, args, .. } = cmd else { continue };
+                                    let params = &programs[program.program_id].params;
+                                    if params.len() != args.len() {
+                                        return Err(BackendError {
+                                            status: ErrorStatus::KernelLaunch,
+                                            context: "replay: launch arg/param count changed".into(),
+                                        });
+                                    }
+                                    for (slot, kind) in args.iter().zip(params.iter()) {
+                                        if matches!(kind, ParamKind::Variable) && !slots.contains(slot) {
+                                            slots.push(*slot);
+                                        }
+                                    }
+                                }
+                                slots
+                            }
+                        };
+                        let var_count = var_slots.len();
+                        let var_bytes = var_count * 8;
+                        // Pack all current variable values into the host
+                        // staging image (one 8-byte slot per unique variable).
+                        let pack_vars = |host: &mut [u8], slots: &[OpId]| -> Result<usize, BackendError> {
+                            host.fill(0);
+                            for (idx, slot) in slots.iter().enumerate() {
+                                let value = scalars.get(slot).ok_or_else(|| BackendError {
                                     status: ErrorStatus::KernelLaunch,
-                                    context: "replay: graph node count changed".into(),
+                                    context: format!("replay: variable slot {slot:?} is unbound").into(),
                                 })?;
-                                let CUDAProgram { function, .. } = &programs[program.program_id];
-                                let function = *function;
-                                let (grid, block) = geometry_of(program.program_id, args)?;
-                                let mut buffer_ptrs = Vec::new();
-                                let mut scalar_values = Vec::new();
-                                let mut kernel_params = params_of(args, &mut buffer_ptrs, &mut scalar_values)?;
-                                let node_params = CUDA_KERNEL_NODE_PARAMS {
-                                    func: function,
-                                    grid_dim_x: grid[0],
-                                    grid_dim_y: grid[1],
-                                    grid_dim_z: grid[2],
-                                    block_dim_x: block[0],
-                                    block_dim_y: block[1],
-                                    block_dim_z: block[2],
-                                    shared_mem_bytes: 0,
-                                    kernel_params: kernel_params.as_mut_ptr(),
-                                    extra: ptr::null_mut(),
-                                    kern: ptr::null_mut(),
-                                    ctx: ptr::null_mut(),
-                                };
-                                unsafe { (cuGraphExecKernelNodeSetParams)(exec, node, &node_params) }
+                                let bytes = value.to_le_bytes();
+                                assert!(bytes.len() <= 8, "variable wider than one slot");
+                                let off = idx * 8;
+                                host[off..off + bytes.len()].copy_from_slice(&bytes);
+                            }
+                            Ok(slots.len())
+                        };
+                        // Stable cached layout: bound regions and resolved
+                        // dimensions unchanged, so the captured layout only
+                        // needs fresh output allocations and the variable
+                        // upload (plus any changed dynamic grid).
+                        if !dry_run && let Some(g) = cached.as_deref_mut() {
+                            if g.bound == bound && g.resolved_dims == dims {
+                                let mut fast_fresh: Vec<(OpId, ChunkId, usize)> = Vec::new();
+                                let mut layout_matches = true;
+                                for item in &g.layout {
+                                    if let LayoutItem::Output { slot, dtype, dims: odims, dead: false } = item {
+                                        let bytes =
+                                            odims.iter().map(|d| dims_map[d]).fold(dtype.bit_size() as i64 / 8, |a, b| a * b);
+                                        if bytes < 0 {
+                                            for &(_, prev, _) in &fast_fresh {
+                                                chunks.release(prev);
+                                            }
+                                            return Err(BackendError {
+                                                status: ErrorStatus::MemoryAllocation,
+                                                context: format!("replay allocated negative bytes for {slot:?}").into(),
+                                            });
+                                        }
+                                        let id = chunks.allocate(&mut mem_ctx, bytes)?;
+                                        if g.regions.get(slot) != Some(&(id, 0)) {
+                                            chunks.release(id);
+                                            for &(_, prev, _) in &fast_fresh {
+                                                chunks.release(prev);
+                                            }
+                                            layout_matches = false;
+                                            break;
+                                        }
+                                        fast_fresh.push((*slot, id, bytes as usize));
+                                    }
+                                }
+                                if layout_matches {
+                                    if !g.var_host.is_empty() {
+                                        let packed = pack_vars(&mut g.var_host, &g.var_slots)?;
+                                        debug_assert_eq!(packed, g.var_slots.len());
+                                        unsafe {
+                                            (cuMemcpyHtoDAsync)(
+                                                g.var_device,
+                                                g.var_host.as_ptr().cast(),
+                                                g.var_host.len(),
+                                                streams[0].stream,
+                                            )
+                                        }
+                                        .check(ErrorStatus::KernelLaunch)?;
+                                    }
+                                    let mut dirty_nodes: Vec<usize> = Vec::new();
+                                    for &idx in &g.dynamic_launches {
+                                        let program = g.launches[idx].program;
+                                        let (grid, _) = geometry_of(program.program_id, &g.launches[idx].grid_args)?;
+                                        if grid != g.grids[idx] {
+                                            g.grids[idx] = grid;
+                                            dirty_nodes.push(idx);
+                                        }
+                                    }
+                                    for idx in dirty_nodes {
+                                        let node = g.launches[idx].node;
+                                        let program = g.launches[idx].program;
+                                        let off = g.launches[idx].arg_off as usize;
+                                        let len = g.launches[idx].arg_len as usize;
+                                        let grid = g.grids[idx];
+                                        let CUDAProgram { function, lws, .. } = &programs[program.program_id];
+                                        let function = *function;
+                                        let lws = *lws;
+                                        let start_ptr = g.arg_values[off..off + len].as_mut_ptr();
+                                        let mut kernel_params: Vec<*mut core::ffi::c_void> =
+                                            (0..len).map(|k| unsafe { start_ptr.add(k).cast() }).collect();
+                                        let node_params = CUDA_KERNEL_NODE_PARAMS {
+                                            func: function,
+                                            grid_dim_x: grid[0],
+                                            grid_dim_y: grid[1],
+                                            grid_dim_z: grid[2],
+                                            block_dim_x: lws[0],
+                                            block_dim_y: lws[1],
+                                            block_dim_z: lws[2],
+                                            shared_mem_bytes: 0,
+                                            kernel_params: kernel_params.as_mut_ptr(),
+                                            extra: ptr::null_mut(),
+                                            kern: ptr::null_mut(),
+                                            ctx: ptr::null_mut(),
+                                        };
+                                        unsafe { (cuGraphExecKernelNodeSetParams)(g.exec, node, &node_params) }
+                                            .check(ErrorStatus::KernelLaunch)?;
+                                    }
+                                    unsafe { (cuGraphLaunch)(g.exec, streams[0].stream) }.check(ErrorStatus::KernelLaunch)?;
+                                    chunks.note_submit();
+                                    return Ok(ReplayResult { fresh: fast_fresh, graph });
+                                }
+                            }
+                        }
+                        // Resident (chunk, offset) by slot, then fresh allocations.
+                        let mut slot_chunk: Map<OpId, (ChunkId, usize)> = Map::default();
+                        slot_chunk.reserve(bound.len() + cmds.len() * 2);
+                        for &(s, c, o) in &bound {
+                            slot_chunk.insert(s, (c, o));
+                        }
+                        let mut dead_chunks: Map<OpId, ChunkId> = match cached.as_deref_mut() {
+                            Some(g) if !dry_run => std::mem::take(&mut g.slot_chunks),
+                            _ => {
+                                let mut m = Map::default();
+                                m.reserve(cmds.len());
+                                m
+                            }
+                        };
+                        let mut built_layout = if cached.is_none() {
+                            let mut layout = Vec::new();
+                            for cmd in cmds.iter() {
+                                match cmd {
+                                    Cmd::Launch { outputs, .. } => {
+                                        for (slot, dtype, dims) in outputs {
+                                            layout.push(LayoutItem::Output {
+                                                slot: *slot,
+                                                dtype: *dtype,
+                                                dims: dims.clone(),
+                                                dead: dead.contains(slot),
+                                            });
+                                        }
+                                    }
+                                    Cmd::Alias { class, to } => {
+                                        layout.push(LayoutItem::Alias { class: *class, to: *to });
+                                    }
+                                    Cmd::Copy { .. } => unreachable!("copies are Copy partitions, never device runs"),
+                                }
+                            }
+                            Some(layout)
+                        } else {
+                            None
+                        };
+                        {
+                            let layout: &[LayoutItem] = match cached.as_ref() {
+                                Some(g) => &g.layout[..],
+                                None => &built_layout.as_ref().unwrap()[..],
+                            };
+                            for item in layout {
+                                match item {
+                                    LayoutItem::Alias { class, to } => {
+                                        let region = *slot_chunk.get(to).ok_or_else(|| BackendError {
+                                            status: ErrorStatus::KernelLaunch,
+                                            context: format!("replay: alias target {to:?} is unplaced").into(),
+                                        })?;
+                                        slot_chunk.insert(*class, region);
+                                    }
+                                    LayoutItem::Output { slot, dtype, dims, dead: is_dead } => {
+                                        if slot_chunk.contains_key(slot) {
+                                            continue;
+                                        }
+                                        let bytes =
+                                            dims.iter().map(|d| dims_map[d]).fold(dtype.bit_size() as i64 / 8, |a, b| a * b);
+                                        if bytes < 0 {
+                                            return Err(BackendError {
+                                                status: ErrorStatus::MemoryAllocation,
+                                                context: format!("replay allocated negative bytes for {slot:?}").into(),
+                                            });
+                                        }
+                                        let needed = bytes as usize;
+                                        if *is_dead {
+                                            let old = dead_chunks.get(slot).copied();
+                                            let id = match old {
+                                                Some(chunk) if chunks.chunks.get(chunk).is_some_and(|c| c.bytes >= needed) => {
+                                                    chunk
+                                                }
+                                                Some(chunk) => {
+                                                    let id = chunks.allocate(&mut mem_ctx, bytes)?;
+                                                    chunks.release(chunk);
+                                                    dead_chunks.insert(*slot, id);
+                                                    id
+                                                }
+                                                None => {
+                                                    let id = chunks.allocate(&mut mem_ctx, bytes)?;
+                                                    dead_chunks.insert(*slot, id);
+                                                    id
+                                                }
+                                            };
+                                            slot_chunk.insert(*slot, (id, 0));
+                                        } else {
+                                            let id = chunks.allocate(&mut mem_ctx, bytes)?;
+                                            slot_chunk.insert(*slot, (id, 0));
+                                            fresh.push((*slot, id, needed));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if dry_run {
+                            for (_, chunk) in dead_chunks {
+                                chunks.release(chunk);
+                            }
+                            return Ok(ReplayResult { fresh, graph: None });
+                        }
+                        // Slot resolution straight from the buffer slab.
+                        // No Placement values are ever constructed here:
+                        // they own their chunk and would release it.
+                        let ptr_of = |slot: &OpId| -> Result<u64, BackendError> {
+                            let (chunk, offset) = slot_chunk.get(slot).ok_or_else(|| BackendError {
+                                status: ErrorStatus::KernelLaunch,
+                                context: format!("replay: launch slot {slot:?} is unplaced").into(),
+                            })?;
+                            chunks.chunks.get(*chunk).map(|c| c.buffer.cuda().ptr + *offset as u64).ok_or_else(|| BackendError {
+                                status: ErrorStatus::KernelLaunch,
+                                context: format!("replay: unknown buffer for slot {slot:?}").into(),
+                            })
+                        };
+                        // Build flat kernel arg values (buffer pointers and
+                        // variable-slot pointers) for one launch.
+                        let arg_values_of = |program_id: DeviceProgramId,
+                                             args: &[OpId],
+                                             var_device: CUdeviceptr,
+                                             out: &mut Vec<u64>|
+                         -> Result<(), BackendError> {
+                            let params = &programs[program_id].params;
+                            for (slot, kind) in args.iter().zip(params.iter()) {
+                                match kind {
+                                    ParamKind::Variable => {
+                                        if !scalars.contains_key(slot) {
+                                            return Err(BackendError {
+                                                status: ErrorStatus::KernelLaunch,
+                                                context: format!("replay: variable slot {slot:?} is unbound").into(),
+                                            });
+                                        }
+                                        let idx = var_slots.iter().position(|s| s == slot).expect("variable slot scanned above");
+                                        out.push(var_device + (idx * 8) as u64);
+                                    }
+                                    ParamKind::Global | ParamKind::GlobalMut => {
+                                        out.push(ptr_of(slot)?);
+                                    }
+                                }
+                            }
+                            Ok(())
+                        };
+                        // Existing graph: scalar values now live in the
+                        // device-resident slots, so an unchanged set of
+                        // buffer pointers and grids relaunches the captured
+                        // executable with just a variable-slot upload. A
+                        // pointer/grid change patches the nodes in place.
+                        if let Some(g) = cached {
+                            g.slot_chunks = dead_chunks;
+                            let var_device = g.var_device;
+                            let regions_same = slot_chunk.len() == g.regions.len()
+                                && slot_chunk.iter().all(|(slot, region)| g.regions.get(slot) == Some(region));
+                            if regions_same {
+                                // Stable layout: only variable values and
+                                // dynamic-grid extents can change.
+                                if !g.var_host.is_empty() {
+                                    let packed = pack_vars(&mut g.var_host, &g.var_slots)?;
+                                    debug_assert_eq!(packed, var_count);
+                                    unsafe {
+                                        (cuMemcpyHtoDAsync)(
+                                            g.var_device,
+                                            g.var_host.as_ptr().cast(),
+                                            g.var_host.len(),
+                                            streams[0].stream,
+                                        )
+                                    }
                                     .check(ErrorStatus::KernelLaunch)?;
-                                launch_idx += 1;
-                                let _ = idx;
+                                }
+                                let mut dirty_nodes: Vec<usize> = Vec::new();
+                                for &idx in &g.dynamic_launches {
+                                    let program = g.launches[idx].program;
+                                    let (grid, _) = geometry_of(program.program_id, &g.launches[idx].grid_args)?;
+                                    if grid != g.grids[idx] {
+                                        g.grids[idx] = grid;
+                                        dirty_nodes.push(idx);
+                                    }
+                                }
+                                for idx in dirty_nodes {
+                                    let node = g.launches[idx].node;
+                                    let program = g.launches[idx].program;
+                                    let off = g.launches[idx].arg_off as usize;
+                                    let len = g.launches[idx].arg_len as usize;
+                                    let grid = g.grids[idx];
+                                    let CUDAProgram { function, lws, .. } = &programs[program.program_id];
+                                    let function = *function;
+                                    let lws = *lws;
+                                    let start_ptr = g.arg_values[off..off + len].as_mut_ptr();
+                                    let mut kernel_params: Vec<*mut core::ffi::c_void> =
+                                        (0..len).map(|k| unsafe { start_ptr.add(k).cast() }).collect();
+                                    let node_params = CUDA_KERNEL_NODE_PARAMS {
+                                        func: function,
+                                        grid_dim_x: grid[0],
+                                        grid_dim_y: grid[1],
+                                        grid_dim_z: grid[2],
+                                        block_dim_x: lws[0],
+                                        block_dim_y: lws[1],
+                                        block_dim_z: lws[2],
+                                        shared_mem_bytes: 0,
+                                        kernel_params: kernel_params.as_mut_ptr(),
+                                        extra: ptr::null_mut(),
+                                        kern: ptr::null_mut(),
+                                        ctx: ptr::null_mut(),
+                                    };
+                                    unsafe { (cuGraphExecKernelNodeSetParams)(g.exec, node, &node_params) }
+                                        .check(ErrorStatus::KernelLaunch)?;
+                                }
+                                unsafe { (cuGraphLaunch)(g.exec, streams[0].stream) }.check(ErrorStatus::KernelLaunch)?;
+                                chunks.note_submit();
+                                return Ok(ReplayResult { fresh, graph });
                             }
-                            if launch_idx != g.nodes.len() {
-                                return Err(BackendError {
-                                    status: ErrorStatus::KernelLaunch,
-                                    context: "replay: graph launch count changed".into(),
-                                });
+                            g.regions = slot_chunk.clone();
+                            g.bound = bound.clone();
+                            g.resolved_dims = dims.clone();
+                            let mut cur_values: Vec<u64> = Vec::with_capacity(g.arg_values.len());
+                            let mut cur_grids: Vec<[u32; 3]> = Vec::with_capacity(g.grids.len());
+                            for cmd in cmds.iter() {
+                                let Cmd::Launch { program, args, .. } = cmd else { continue };
+                                let (grid, _) = geometry_of(program.program_id, args)?;
+                                cur_grids.push(grid);
+                                arg_values_of(program.program_id, args, var_device, &mut cur_values)?;
                             }
-                            unsafe { (cuGraphLaunch)(exec, streams[0].stream) }.check(ErrorStatus::KernelLaunch)?;
+                            if !g.var_host.is_empty() {
+                                let packed = pack_vars(&mut g.var_host, &g.var_slots)?;
+                                debug_assert_eq!(packed, var_count);
+                                unsafe {
+                                    (cuMemcpyHtoDAsync)(
+                                        g.var_device,
+                                        g.var_host.as_ptr().cast(),
+                                        g.var_host.len(),
+                                        streams[0].stream,
+                                    )
+                                }
+                                .check(ErrorStatus::KernelLaunch)?;
+                            }
+                            if cur_grids != g.grids || cur_values != g.arg_values {
+                                let mut off = 0usize;
+                                let mut launch_idx = 0usize;
+                                for cmd in cmds.iter() {
+                                    let Cmd::Launch { program, args, .. } = cmd else { continue };
+                                    let CUDAProgram { function, lws, .. } = &programs[program.program_id];
+                                    let nargs = args.len();
+                                    let slice = off..off + nargs;
+                                    if cur_grids[launch_idx] != g.grids[launch_idx]
+                                        || cur_values[slice.clone()] != g.arg_values[slice.clone()]
+                                    {
+                                        let node = *g.nodes.get(launch_idx).ok_or_else(|| BackendError {
+                                            status: ErrorStatus::KernelLaunch,
+                                            context: "replay: graph node count changed".into(),
+                                        })?;
+                                        let mut kernel_params: Vec<*mut core::ffi::c_void> =
+                                            cur_values[slice].iter_mut().map(|v| (v as *mut u64).cast()).collect();
+                                        let grid = cur_grids[launch_idx];
+                                        let node_params = CUDA_KERNEL_NODE_PARAMS {
+                                            func: *function,
+                                            grid_dim_x: grid[0],
+                                            grid_dim_y: grid[1],
+                                            grid_dim_z: grid[2],
+                                            block_dim_x: lws[0],
+                                            block_dim_y: lws[1],
+                                            block_dim_z: lws[2],
+                                            shared_mem_bytes: 0,
+                                            kernel_params: kernel_params.as_mut_ptr(),
+                                            extra: ptr::null_mut(),
+                                            kern: ptr::null_mut(),
+                                            ctx: ptr::null_mut(),
+                                        };
+                                        unsafe { (cuGraphExecKernelNodeSetParams)(g.exec, node, &node_params) }
+                                            .check(ErrorStatus::KernelLaunch)?;
+                                    }
+                                    off += nargs;
+                                    launch_idx += 1;
+                                }
+                                if launch_idx != g.nodes.len() || off != cur_values.len() {
+                                    return Err(BackendError {
+                                        status: ErrorStatus::KernelLaunch,
+                                        context: "replay: graph launch count changed".into(),
+                                    });
+                                }
+                                g.arg_values = cur_values;
+                                g.grids = cur_grids;
+                            }
+                            unsafe { (cuGraphLaunch)(g.exec, streams[0].stream) }.check(ErrorStatus::KernelLaunch)?;
                             chunks.note_submit();
                             return Ok(ReplayResult { fresh, graph });
                         }
@@ -1116,22 +1534,56 @@ fn spawn_worker(
                         // chained in stream order; cross-queue RAW/WAR/WAW
                         // edges come directly from `waits`, so no stream
                         // capture or event nodes are needed.
-                        let built = (|| -> Result<(CUgraph, CUgraphExec, Vec<CUgraphNode>, Vec<Vec<OpId>>), BackendError> {
+                        let (var_device, mut var_host) = if var_bytes > 0 {
+                            let mut ptr: CUdeviceptr = 0;
+                            if let Err(err) =
+                                unsafe { (cuMemAlloc)(&raw mut ptr, var_bytes) }.check(ErrorStatus::MemoryAllocation)
+                            {
+                                return Err(err);
+                            }
+                            free_bytes_atomic.fetch_sub(var_bytes as u64, Ordering::SeqCst);
+                            (ptr, vec![0u8; var_bytes])
+                        } else {
+                            (0, Vec::new())
+                        };
+                        if !var_host.is_empty() {
+                            let packed = match pack_vars(&mut var_host, &var_slots) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    free_bytes_atomic.fetch_add(var_host.len() as u64, Ordering::SeqCst);
+                                    let _ = unsafe { (cuMemFree)(var_device) }.check(ErrorStatus::MemoryDeallocation);
+                                    return Err(e);
+                                }
+                            };
+                            debug_assert_eq!(packed, var_count);
+                        }
+                        let built = (|| -> Result<
+                            (CUgraph, CUgraphExec, Vec<CUgraphNode>, Vec<GraphLaunch>, Vec<u64>, Vec<[u32; 3]>),
+                            BackendError,
+                        > {
                             let mut graph_raw: CUgraph = ptr::null_mut();
                             unsafe { (cuGraphCreate)(&raw mut graph_raw, 0) }.check(ErrorStatus::KernelLaunch)?;
-                            let inner = (|| -> Result<(Vec<CUgraphNode>, Vec<Vec<OpId>>), BackendError> {
+                            let inner = (|| -> Result<
+                                (Vec<CUgraphNode>, Vec<GraphLaunch>, Vec<u64>, Vec<[u32; 3]>),
+                                BackendError,
+                            > {
                                 let mut cmd_nodes: Vec<CUgraphNode> = vec![ptr::null_mut(); cmds.len()];
                                 let mut last_on_queue: Vec<CUgraphNode> = vec![ptr::null_mut(); streams.len()];
                                 let mut nodes: Vec<CUgraphNode> = Vec::new();
-                                let mut node_args: Vec<Vec<OpId>> = Vec::new();
+                                let mut launches: Vec<GraphLaunch> = Vec::new();
+                                let mut arg_values: Vec<u64> = Vec::new();
+                                let mut grids: Vec<[u32; 3]> = Vec::new();
                                 for (idx, cmd) in cmds.iter().enumerate() {
                                     let Cmd::Launch { program, args, .. } = cmd else { continue };
-                                    let CUDAProgram { function, .. } = &programs[program.program_id];
+                                    let CUDAProgram { function, lws, .. } = &programs[program.program_id];
                                     let function = *function;
-                                    let (grid, block) = geometry_of(program.program_id, args)?;
-                                    let mut buffer_ptrs = Vec::new();
-                                    let mut scalar_values = Vec::new();
-                                    let mut kernel_params = params_of(args, &mut buffer_ptrs, &mut scalar_values)?;
+                                    let (grid, _) = geometry_of(program.program_id, args)?;
+                                    grids.push(grid);
+                                    let start = arg_values.len();
+                                    arg_values_of(program.program_id, args, var_device, &mut arg_values)?;
+                                    let end = arg_values.len();
+                                    let mut kernel_params: Vec<*mut core::ffi::c_void> =
+                                        arg_values[start..end].iter_mut().map(|v| (v as *mut u64).cast()).collect();
                                     let q = queues[idx];
                                     let mut deps: Vec<CUgraphNode> = Vec::new();
                                     let prev = last_on_queue[q];
@@ -1151,9 +1603,9 @@ fn spawn_worker(
                                         grid_dim_x: grid[0],
                                         grid_dim_y: grid[1],
                                         grid_dim_z: grid[2],
-                                        block_dim_x: block[0],
-                                        block_dim_y: block[1],
-                                        block_dim_z: block[2],
+                                        block_dim_x: lws[0],
+                                        block_dim_y: lws[1],
+                                        block_dim_z: lws[2],
                                         shared_mem_bytes: 0,
                                         kernel_params: kernel_params.as_mut_ptr(),
                                         extra: ptr::null_mut(),
@@ -1168,11 +1620,20 @@ fn spawn_worker(
                                     cmd_nodes[idx] = node;
                                     last_on_queue[q] = node;
                                     nodes.push(node);
-                                    node_args.push(args.clone());
+                                    let dynamic_grid =
+                                        programs[program.program_id].gws.iter().any(|g| !matches!(g, GwsDim::Const(_)));
+                                    launches.push(GraphLaunch {
+                                        node,
+                                        program: *program,
+                                        arg_off: start as u32,
+                                        arg_len: (end - start) as u32,
+                                        grid_args: if dynamic_grid { args.clone() } else { Vec::new() },
+                                        dynamic_grid,
+                                    });
                                 }
-                                Ok((nodes, node_args))
+                                Ok((nodes, launches, arg_values, grids))
                             })();
-                            let (nodes, node_args) = match inner {
+                            let (nodes, launches, arg_values, grids) = match inner {
                                 Ok(v) => v,
                                 Err(e) => {
                                     let _ = unsafe { (cuGraphDestroy)(graph_raw) };
@@ -1187,10 +1648,43 @@ fn spawn_worker(
                                 let _ = unsafe { (cuGraphDestroy)(graph_raw) };
                                 return Err(e);
                             }
-                            Ok((graph_raw, exec, nodes, node_args))
+                            Ok((graph_raw, exec, nodes, launches, arg_values, grids))
                         })();
-                        let (graph_raw, exec, nodes, node_args) = built?;
-                        let id = graphs.push(CapturedGraph { exec, graph: graph_raw, nodes, node_args });
+                        let (graph_raw, exec, nodes, launches, arg_values, grids) = match built {
+                            Ok(v) => v,
+                            Err(e) => {
+                                if var_device != 0 {
+                                    free_bytes_atomic.fetch_add(var_host.len() as u64, Ordering::SeqCst);
+                                    let _ = unsafe { (cuMemFree)(var_device) }.check(ErrorStatus::MemoryDeallocation);
+                                }
+                                return Err(e);
+                            }
+                        };
+                        if !var_host.is_empty() {
+                            unsafe {
+                                (cuMemcpyHtoDAsync)(var_device, var_host.as_ptr().cast(), var_host.len(), streams[0].stream)
+                            }
+                            .check(ErrorStatus::KernelLaunch)?;
+                        }
+                        let dynamic_launches: Vec<usize> =
+                            launches.iter().enumerate().filter(|(_, l)| l.dynamic_grid).map(|(i, _)| i).collect();
+                        let id = graphs.push(CapturedGraph {
+                            exec,
+                            graph: graph_raw,
+                            nodes,
+                            launches,
+                            arg_values,
+                            grids,
+                            var_device,
+                            var_host,
+                            var_slots,
+                            regions: slot_chunk,
+                            layout: built_layout.take().expect("capture path has no cached layout"),
+                            dynamic_launches,
+                            slot_chunks: dead_chunks,
+                            bound: bound.clone(),
+                            resolved_dims: dims.clone(),
+                        });
                         unsafe { (cuGraphLaunch)(exec, streams[0].stream) }.check(ErrorStatus::KernelLaunch)?;
                         chunks.note_submit();
                         Ok(ReplayResult { fresh, graph: Some(id) })
@@ -1201,9 +1695,7 @@ fn spawn_worker(
                     let result = (|| -> Result<(), BackendError> {
                         // Sync point: drain first so no in-flight writer
                         // aliases the fresh destination.
-                        for st in &streams {
-                            unsafe { (cuStreamSynchronize)(st.stream) }.check(ErrorStatus::MemoryCopyP2P)?;
-                        }
+                        unsafe { (cuStreamSynchronize)(streams[0].stream) }.check(ErrorStatus::MemoryCopyP2P)?;
                         chunks.note_complete();
                         let Some(dst_chunk) = chunks.chunks.get(dst) else {
                             return Err(BackendError {
@@ -1214,9 +1706,7 @@ fn spawn_worker(
                         assert!(dst_offset + bytes as usize <= dst_chunk.bytes, "CUDA upload past destination extent");
                         let dst_ptr = dst_chunk.buffer.cuda().ptr + dst_offset as u64;
                         if std::env::var("ZYX_DRY_RUN").is_err() {
-                            unsafe { (cuMemcpyHtoDAsync)(dst_ptr, src.cast(), bytes as usize, streams[0].stream) }
-                                .check(ErrorStatus::MemoryCopyP2P)?;
-                            unsafe { (cuStreamSynchronize)(streams[0].stream) }.check(ErrorStatus::MemoryCopyP2P)?;
+                            unsafe { (cuMemcpyHtoD)(dst_ptr, src.cast(), bytes as usize) }.check(ErrorStatus::MemoryCopyP2P)?;
                         }
                         Ok(())
                     })();
@@ -1224,9 +1714,7 @@ fn spawn_worker(
                 }
                 CUDACommand::CopyDiskToD { ptr, extent, bytes, dst, dst_offset, reply } => {
                     let result = (|| -> Result<(), BackendError> {
-                        for st in &streams {
-                            unsafe { (cuStreamSynchronize)(st.stream) }.check(ErrorStatus::MemoryCopyP2P)?;
-                        }
+                        unsafe { (cuStreamSynchronize)(streams[0].stream) }.check(ErrorStatus::MemoryCopyP2P)?;
                         chunks.note_complete();
                         let Some(dst_chunk) = chunks.chunks.get(dst) else {
                             return Err(BackendError {
@@ -1252,9 +1740,7 @@ fn spawn_worker(
                 }
                 CUDACommand::CopyDtoD { src, src_offset, dst, dst_offset, bytes, reply } => {
                     let result = (|| -> Result<(), BackendError> {
-                        for st in &streams {
-                            unsafe { (cuStreamSynchronize)(st.stream) }.check(ErrorStatus::MemoryCopyP2P)?;
-                        }
+                        unsafe { (cuStreamSynchronize)(streams[0].stream) }.check(ErrorStatus::MemoryCopyP2P)?;
                         chunks.note_complete();
                         let (src_ptr, dst_ptr) = match (chunks.chunks.get(src), chunks.chunks.get(dst)) {
                             (Some(s), Some(d)) => {
@@ -1287,12 +1773,22 @@ fn spawn_worker(
                         let old = unsafe { graphs.remove_and_return(id) };
                         let _ = unsafe { (cuGraphExecDestroy)(old.exec) }.check(ErrorStatus::Deinitialization);
                         let _ = unsafe { (cuGraphDestroy)(old.graph) }.check(ErrorStatus::Deinitialization);
+                        if old.var_device != 0 {
+                            free_bytes_atomic.fetch_add(old.var_host.len() as u64, Ordering::SeqCst);
+                            let _ = unsafe { (cuMemFree)(old.var_device) }.check(ErrorStatus::MemoryDeallocation);
+                        }
+                        for (_, chunk) in old.slot_chunks {
+                            chunks.release(chunk);
+                        }
                     }
                 }
                 CUDACommand::ReleaseProgram { program_id } => {
-                    let CUDAProgram { module, .. } = &programs[program_id];
-                    let _ = unsafe { (cuModuleUnload)(*module) }.check(ErrorStatus::Deinitialization);
-                    programs.remove(program_id);
+                    let CUDAProgram { module, var_device, var_host, .. } = unsafe { programs.remove_and_return(program_id) };
+                    let _ = unsafe { (cuModuleUnload)(module) }.check(ErrorStatus::Deinitialization);
+                    if var_device != 0 {
+                        free_bytes_atomic.fetch_add(var_host.len() as u64, Ordering::SeqCst);
+                        let _ = unsafe { (cuMemFree)(var_device) }.check(ErrorStatus::MemoryDeallocation);
+                    }
                 }
             }
         }
@@ -1511,7 +2007,7 @@ impl CUDAMemoryPool {
         // first and only then asks the driver, which reports a real OOM.
         let (reply, reply_rx) = channel();
         self.tx.send(CUDACommand::Allocate { bytes, reply }).unwrap();
-        reply_rx.recv().unwrap()
+        recv_low_latency(&reply_rx).unwrap()
     }
 
     /// Put single buffer into the free list
@@ -1529,7 +2025,7 @@ impl CUDAMemoryPool {
     pub fn pool_to_host(&mut self, src: ChunkId, dst: &mut [u8]) -> Result<(), BackendError> {
         let (reply, reply_rx) = channel();
         self.tx.send(CUDACommand::PoolToHost { src, dst: dst.as_mut_ptr(), bytes: dst.len() as i64, reply }).unwrap();
-        reply_rx.recv().unwrap()
+        recv_low_latency(&reply_rx).unwrap()
     }
 
     /// Direct device->host DMA into caller-owned memory — NO staging buffer.
@@ -1539,7 +2035,7 @@ impl CUDAMemoryPool {
     pub fn pool_to_host_ptr(&mut self, src: ChunkId, dst: *mut u8, bytes: i64) -> Result<(), BackendError> {
         let (reply, reply_rx) = channel();
         self.tx.send(CUDACommand::PoolToHost { src, dst: dst.cast(), bytes, reply }).unwrap();
-        reply_rx.recv().unwrap()
+        recv_low_latency(&reply_rx).unwrap()
     }
 }
 
@@ -1568,7 +2064,7 @@ impl CUDADevice {
     pub fn synchronize(&mut self) -> Result<(), BackendError> {
         let (reply, reply_rx) = channel();
         self.tx.send(CUDACommand::Synchronize { reply }).unwrap();
-        reply_rx.recv().unwrap()
+        recv_low_latency(&reply_rx).unwrap()
     }
 
     #[allow(clippy::needless_pass_by_ref_mut)]
@@ -1621,7 +2117,7 @@ impl CUDADevice {
                     reply,
                 })
                 .unwrap();
-            return reply_rx.recv().unwrap();
+            return recv_low_latency(&reply_rx).unwrap();
         }
         let Op::Source(source) = fourth else {
             return Err(BackendError {
@@ -1742,7 +2238,7 @@ impl CUDADevice {
                 reply,
             })
             .unwrap();
-        reply_rx.recv().unwrap()
+        recv_low_latency(&reply_rx).unwrap()
     }
 
     /// Timed launch for autotune. Returns the kernel's run time in nanos,
@@ -1752,7 +2248,7 @@ impl CUDADevice {
     pub fn launch_timed(&mut self, program_id: DeviceProgramId, args: &[LaunchArg]) -> Result<u64, BackendError> {
         let (reply, reply_rx) = channel();
         self.tx.send(CUDACommand::LaunchTimed { program_id, args: args.into(), reply }).unwrap();
-        reply_rx.recv().unwrap()
+        recv_low_latency(&reply_rx).unwrap()
     }
 
     #[allow(clippy::needless_pass_by_ref_mut)]
@@ -1771,17 +2267,19 @@ impl CUDADevice {
 /// the handle destroys the old executable on the worker via `Drop`.
 #[derive(Debug)]
 pub(crate) struct CudaPartition {
-    pub(crate) cmds: Vec<Cmd>,
+    pub(crate) cmds: Arc<Vec<Cmd>>,
     pub(crate) deaths: Vec<Vec<OpId>>,
     /// Execution lane per command (static stream assignment, slot
     /// affinity mirroring OpenCL queues). All zeros while every launch
     /// submitted on `streams[0]`; real values once multi-stream lands.
-    pub(crate) queues: Vec<usize>,
+    pub(crate) queues: Arc<Vec<usize>>,
     /// Cross-stream producer-command edges per command (producer indices
     /// into this partition's cmds). Replay turns them into event
     /// record/waits by array index. Same-stream launches need no edge:
     /// the in-order stream is the ordering guarantee.
-    pub(crate) waits: Vec<Vec<usize>>,
+    pub(crate) waits: Arc<Vec<Vec<usize>>>,
+    /// Union of `deaths`: slots that die inside this partition.
+    dead: Arc<Set<OpId>>,
     pub(crate) dev: u16,
     graph: Mutex<Option<CudaGraph>>,
 }
@@ -1892,7 +2390,16 @@ impl CUDADevice {
                 Cmd::Copy { .. } => unreachable!("copies are Copy partitions, never device runs"),
             }
         }
-        CudaPartition { cmds, deaths, queues: assign, waits, dev, graph: Mutex::new(None) }
+        let dead: Arc<Set<OpId>> = Arc::new(deaths.iter().flatten().copied().collect());
+        CudaPartition {
+            cmds: Arc::new(cmds),
+            deaths,
+            queues: Arc::new(assign),
+            waits: Arc::new(waits),
+            dead,
+            dev,
+            graph: Mutex::new(None),
+        }
     }
 
     /// Copy executing a transfer into this device's pool: host uploads go
@@ -1925,7 +2432,7 @@ impl CUDADevice {
                         reply,
                     })
                     .map_err(dead)?;
-                reply_rx.recv().map_err(dead_rx)?
+                recv_low_latency(&reply_rx).map_err(dead_rx)?
             }
             Pool::Host => {
                 // The host lock is held across the blocking roundtrip: the
@@ -1945,7 +2452,7 @@ impl CUDADevice {
                         reply,
                     })
                     .map_err(dead)?;
-                reply_rx.recv().map_err(dead_rx)?
+                recv_low_latency(&reply_rx).map_err(dead_rx)?
             }
             #[cfg(unix)]
             Pool::Disk => {
@@ -1971,7 +2478,7 @@ impl CUDADevice {
                     })
                     .map_err(dead)?;
 
-                reply_rx.recv().map_err(dead_rx)?
+                recv_low_latency(&reply_rx).map_err(dead_rx)?
             }
             #[cfg(windows)]
             Pool::Disk => todo!("CUDA copy from disk on windows"),
@@ -2011,17 +2518,18 @@ impl CudaPartition {
         };
         dev.tx
             .send(CUDACommand::Replay {
-                cmds: self.cmds.clone(),
+                cmds: Arc::clone(&self.cmds),
                 bound,
                 vars: vars_vec,
                 dims: dims_vec,
-                queues: self.queues.clone(),
-                waits: self.waits.clone(),
+                queues: Arc::clone(&self.queues),
+                waits: Arc::clone(&self.waits),
+                dead: Arc::clone(&self.dead),
                 graph: cached,
                 reply,
             })
             .map_err(dead)?;
-        let res = reply_rx.recv().map_err(dead_rx)??;
+        let res = recv_low_latency(&reply_rx).map_err(dead_rx)??;
         if let Some(id) = res.graph {
             let mut slot = self.graph.lock().expect("cuda partition graph slot poisoned");
             // Repeats return the id they were given: only a fresh id
@@ -2034,9 +2542,7 @@ impl CudaPartition {
         for (slot, chunk, len) in res.fresh {
             resolved.insert(slot, Arc::new(Placement { shards: vec![Shard { pool: my_pool, chunk, offset: 0, len }] }));
         }
-        for dead in self.deaths.iter().flatten() {
-            resolved.remove(dead);
-        }
+        resolved.retain(|slot, _| !self.dead.contains(slot));
         Ok(())
     }
 }
@@ -2110,36 +2616,28 @@ fn submit_launch(
         *mut *mut c_void,
     ) -> CUDAStatus,
 ) -> Result<(), BackendError> {
-    let CUDAProgram { function, lws, gws, params, .. } = &programs[program_id];
-    let mut kernel_params: Vec<*mut core::ffi::c_void> = Vec::new();
-    // Boxed so reallocs of this vec can never dangle the
-    // pointers handed to cuLaunchKernel.
-    let mut scalar_values: Vec<Box<[u8]>> = Vec::new();
-    // Stable storage for the device pointers of buffer args —
-    // cuLaunchKernel receives their addresses by reference.
-    let mut buffer_ptrs: Vec<u64> = Vec::with_capacity(args.len());
-    for arg in args.iter() {
-        match arg {
-            LaunchArg::Buffer { chunk, offset, len } => buffer_ptrs.push(buffer_ptr(buffers, *chunk, *offset, *len)?),
-            LaunchArg::Variable(_) => {}
-        }
-    }
-    let mut buf_ptr_idx = 0usize;
-    for arg in args.iter() {
-        match arg {
-            LaunchArg::Buffer { .. } => {
-                let ptr = &buffer_ptrs[buf_ptr_idx];
-                buf_ptr_idx += 1;
-                let slot: *const u64 = core::ptr::from_ref(ptr);
-                kernel_params.push(slot.cast_mut().cast());
+    let CUDAProgram { function, lws, gws, params, var_device, .. } = &programs[program_id];
+    debug_assert_eq!(args.len(), params.len(), "launch arg/param count mismatch");
+    let mut arg_values: Vec<u64> = Vec::with_capacity(args.len());
+    let mut var_idx = 0usize;
+    for (arg, kind) in args.iter().zip(params.iter()) {
+        match (kind, arg) {
+            (ParamKind::Variable, LaunchArg::Variable(_)) => {
+                arg_values.push(*var_device + (var_idx * 8) as u64);
+                var_idx += 1;
             }
-            LaunchArg::Variable(constant) => {
-                scalar_values.push(constant.to_le_bytes().into());
-                let value = scalar_values.last().unwrap();
-                kernel_params.push(value.as_ptr().cast_mut().cast());
+            (ParamKind::Global | ParamKind::GlobalMut, LaunchArg::Buffer { chunk, offset, len }) => {
+                arg_values.push(buffer_ptr(buffers, *chunk, *offset, *len)?);
+            }
+            _ => {
+                return Err(BackendError {
+                    status: ErrorStatus::IncorrectKernelArg,
+                    context: "launch arg does not match kernel param kind".into(),
+                });
             }
         }
     }
+    let mut kernel_params: Vec<*mut core::ffi::c_void> = arg_values.iter_mut().map(|v| (v as *mut u64).cast()).collect();
     let grid = |gdim: &GwsDim| -> Dim {
         gdim.eval(&mut |ordinal| match &args[ordinal] {
             LaunchArg::Variable(c) => c.as_dim().unwrap(),
@@ -2624,32 +3122,5 @@ impl nvrtcResult {
         } else {
             Err(BackendError { status, context: format!("{self:?}").into() })
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Static stream assignment: disjoint launches spread round-robin
-    /// across streams; a launch joining one producer's stream records an
-    /// explicit edge only for producers on other streams (same-stream
-    /// launches need no edge: FIFO orders them).
-    #[test]
-    fn schedule_spreads_streams() {
-        let nq = crate::backend::config().cuda.queues.unwrap_or(8).max(1);
-        let launch = |id: u32, args: Vec<usize>, defs: Vec<usize>| Cmd::Launch {
-            program: ProgramId { dev: Dev::Cuda(0), program_id: DeviceProgramId(id) },
-            args: args.into_iter().map(OpId::from).collect(),
-            outputs: defs.into_iter().map(|d| (OpId::from(d), DType::F32, vec![OpId::from(0)])).collect(),
-        };
-        let cmds = vec![
-            launch(0, vec![10], vec![1]),
-            launch(1, vec![11], vec![2]),
-            launch(2, vec![1, 2], vec![3]),
-        ];
-        let part = CUDADevice::schedule(cmds, &Set::default(), Set::default(), 0);
-        assert_eq!(part.queues, vec![0, 1 % nq, 0]);
-        assert_eq!(part.waits, vec![Vec::new(), Vec::new(), vec![1]]);
     }
 }

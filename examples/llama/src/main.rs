@@ -50,13 +50,178 @@ impl LogitsProcessor {
     }
 
     fn sample_argmax(&mut self, logits: &Tensor) -> u32 {
-        let logits_v: Vec<f32> = logits.clone().cast(DType::F32).try_into().unwrap();
-        logits_v
-            .iter()
-            .enumerate()
-            .max_by(|(_, u), (_, v)| u.total_cmp(v))
-            .map(|(i, _)| i as u32)
-            .unwrap()
+        use std::sync::OnceLock;
+        use zyx::kernel::{CompiledKernel, Dev, Kernel, MemScope};
+
+        const NBLOCKS: u32 = 128;
+        const THREADS: u32 = 256;
+        static KERNEL: OnceLock<(zyx::FrozenTape, Tensor, CompiledKernel, CompiledKernel)> =
+            OnceLock::new();
+        let (frozen, n, kernel1, _kernel2) = KERNEL.get_or_init(|| {
+            let mut k = Kernel::new(Dev::Auto);
+            let x = k.param(DType::F32);
+            let n = k.variable(DType::I64);
+            let block_v = k.param_mut(DType::F32);
+            let block_i = k.param_mut(DType::I32);
+            let block = k.group_range(0, i64::from(NBLOCKS));
+            let tid = k.local_range(0, THREADS);
+            let zero_idx = k.const_idx(0i64);
+            let threads_c = k.const_idx(i64::from(THREADS));
+            let block_base = k.mul(block, threads_c);
+            let global_tid = k.add(block_base, tid);
+            let stride = k.const_idx(i64::from(NBLOCKS * THREADS));
+            let last = k.const_idx(i64::from(NBLOCKS * THREADS) - 1);
+            let padded = k.add(n, last);
+            let trips = k.div(padded, stride);
+            let max_v = k.storage(DType::F32, MemScope::Register, 1);
+            let max_i = k.storage(DType::I32, MemScope::Register, 1);
+            let neg_inf = k.const_val(f32::NEG_INFINITY);
+            let zero_i = k.const_val(0i32);
+            k.store(max_v, neg_inf, zero_idx);
+            k.store(max_i, zero_i, zero_idx);
+            k.loop_over(trips, |k, trip| {
+                let base = k.mul(trip, stride);
+                let idx = k.add(base, global_tid);
+                let valid = k.cmplt(idx, n);
+                k.if_over(valid, |k| {
+                    let v = k.load(x, idx);
+                    let cur = k.load(max_v, zero_idx);
+                    let better = k.cmpgt(v, cur);
+                    let next_v = k.select(better, v, cur);
+                    let cur_i = k.load(max_i, zero_idx);
+                    let idx_i32 = k.cast(idx, DType::I32);
+                    let next_i = k.select(better, idx_i32, cur_i);
+                    k.store(max_v, next_v, zero_idx);
+                    k.store(max_i, next_i, zero_idx);
+                });
+            });
+
+            let smem_v = k.storage(DType::F32, MemScope::Local, i64::from(THREADS));
+            let smem_i = k.storage(DType::I32, MemScope::Local, i64::from(THREADS));
+            let local_v = k.load(max_v, zero_idx);
+            let local_i = k.load(max_i, zero_idx);
+            k.store(smem_v, local_v, tid);
+            k.store(smem_i, local_i, tid);
+            k.barrier();
+            let mut half = THREADS / 2;
+            while half >= 1 {
+                let half_c = k.const_idx(i64::from(half));
+                let active = k.cmplt(tid, half_c);
+                k.if_over(active, |k| {
+                    let other = k.add(tid, half_c);
+                    let v1 = k.load(smem_v, tid);
+                    let i1 = k.load(smem_i, tid);
+                    let v2 = k.load(smem_v, other);
+                    let i2 = k.load(smem_i, other);
+                    let gt = k.cmpgt(v2, v1);
+                    let eq = k.equal(v2, v1);
+                    let tie = k.cmplt(i2, i1);
+                    let tied = k.and(eq, tie);
+                    let better = k.or_(gt, tied);
+                    let best_v = k.select(better, v2, v1);
+                    let best_i = k.select(better, i2, i1);
+                    k.store(smem_v, best_v, tid);
+                    k.store(smem_i, best_i, tid);
+                });
+                k.barrier();
+                half /= 2;
+            }
+            let first_thread = k.equal(tid, zero_idx);
+            k.if_over(first_thread, |k| {
+                let best_v = k.load(smem_v, zero_idx);
+                let best_i = k.load(smem_i, zero_idx);
+                k.store(block_v, best_v, block);
+                k.store(block_i, best_i, block);
+            });
+            k.verify();
+            let compiled1 = k.compile().unwrap();
+
+            let mut k = Kernel::new(Dev::Auto);
+            let block_v = k.param(DType::F32);
+            let block_i = k.param(DType::I32);
+            let out = k.param_mut(DType::I32);
+            let tid = k.local_range(0, NBLOCKS);
+            let zero_idx = k.const_idx(0i64);
+            let max_v = k.storage(DType::F32, MemScope::Register, 1);
+            let max_i = k.storage(DType::I32, MemScope::Register, 1);
+            let v = k.load(block_v, tid);
+            let i = k.load(block_i, tid);
+            k.store(max_v, v, zero_idx);
+            k.store(max_i, i, zero_idx);
+            let smem_v = k.storage(DType::F32, MemScope::Local, i64::from(NBLOCKS));
+            let smem_i = k.storage(DType::I32, MemScope::Local, i64::from(NBLOCKS));
+            let local_v = k.load(max_v, zero_idx);
+            let local_i = k.load(max_i, zero_idx);
+            k.store(smem_v, local_v, tid);
+            k.store(smem_i, local_i, tid);
+            k.barrier();
+            let mut half = NBLOCKS / 2;
+            while half >= 1 {
+                let half_c = k.const_idx(i64::from(half));
+                let active = k.cmplt(tid, half_c);
+                k.if_over(active, |k| {
+                    let other = k.add(tid, half_c);
+                    let v1 = k.load(smem_v, tid);
+                    let i1 = k.load(smem_i, tid);
+                    let v2 = k.load(smem_v, other);
+                    let i2 = k.load(smem_i, other);
+                    let gt = k.cmpgt(v2, v1);
+                    let eq = k.equal(v2, v1);
+                    let tie = k.cmplt(i2, i1);
+                    let tied = k.and(eq, tie);
+                    let better = k.or_(gt, tied);
+                    let best_v = k.select(better, v2, v1);
+                    let best_i = k.select(better, i2, i1);
+                    k.store(smem_v, best_v, tid);
+                    k.store(smem_i, best_i, tid);
+                });
+                k.barrier();
+                half /= 2;
+            }
+            let first_thread = k.equal(tid, zero_idx);
+            k.if_over(first_thread, |k| {
+                let result = k.load(smem_i, zero_idx);
+                k.store(out, result, zero_idx);
+            });
+            k.verify();
+            let compiled2 = k.compile().unwrap();
+            assert_eq!(
+                compiled1.device(),
+                compiled2.device(),
+                "argmax kernels compiled on different devices"
+            );
+
+            let len = logits.dims::<1>().unwrap()[0].item::<i64>();
+            let n = Tensor::variable(len);
+            let proxy = Tensor::zeros([len], DType::F32);
+            let proxy = if proxy.device() != compiled1.device() {
+                proxy.to(compiled1.device()).unwrap()
+            } else {
+                proxy
+            };
+            let tape = zyx::Tape::empty();
+            tape.add(&proxy).unwrap();
+            let blocks = compiled1
+                .forward(
+                    &[&proxy, &n],
+                    vec![[i64::from(NBLOCKS)], [i64::from(NBLOCKS)]],
+                )
+                .unwrap();
+            let outputs = compiled2
+                .forward(&[&blocks[0], &blocks[1]], vec![Vec::<Tensor>::new()])
+                .unwrap();
+            let frozen = tape.freeze([&proxy, &n], &outputs).unwrap();
+            (frozen, n, compiled1, compiled2)
+        });
+        let converted = if logits.device() != kernel1.device() {
+            Some(logits.to(kernel1.device()).unwrap())
+        } else {
+            None
+        };
+        let logits = converted.as_ref().unwrap_or(logits);
+        let out = frozen.replay([logits, n]).unwrap();
+        let idx: i32 = out.into_iter().next().unwrap().item();
+        idx as u32
     }
 
     fn sample_multinomial(&mut self, prs: &[f32]) -> u32 {
@@ -215,6 +380,7 @@ impl TextGeneration {
         let input = Tensor::from(tokens.clone()).unsqueeze(0).unwrap();
         let mut logits = self.model.forward(&input, start_pos);
         logits = logits.squeeze([0]);
+        let decode_device = logits.device();
         let next_token = self.logits_processor.sample(&logits);
         let token_str = self.tokenizer.decode(&[next_token], true).unwrap();
         // Tokens stream as text: one piece at a time, no ids, no line per
@@ -223,11 +389,27 @@ impl TextGeneration {
         std::io::stdout().flush().unwrap();
         start_pos = tokens.len();
         let mut last_tok = next_token;
+        let decode_input = Tensor::from(vec![0u32])
+            .unsqueeze(0)
+            .unwrap()
+            .to(decode_device)
+            .unwrap();
 
         // generate one token at a time
+        let mut pending_print: Option<u32> = None;
         for _ in 1..sample_len {
-            let input = Tensor::from(vec![last_tok]).unsqueeze(0).unwrap();
-            let mut logits = self.model.forward(&input, start_pos);
+            decode_input
+                .clone()
+                .assign(Tensor::from_vec(vec![last_tok], [1i64, 1i64]).unwrap())
+                .unwrap();
+            let mut logits = self.model.forward(&decode_input, start_pos);
+            // Decode and print the previous token while the GPU runs this
+            // step, instead of after the wait for its logits.
+            if let Some(tok) = pending_print.take() {
+                let token_str = self.tokenizer.decode(&[tok], true).unwrap();
+                print!("{token_str}");
+                std::io::stdout().flush().unwrap();
+            }
             logits = logits.squeeze([0]);
             let logits = if self.repeat_penalty == 1.0 {
                 logits
@@ -239,9 +421,7 @@ impl TextGeneration {
                 )
             };
             let next_token = self.logits_processor.sample(&logits);
-            let token_str = self.tokenizer.decode(&[next_token], true).unwrap();
-            print!("{token_str}");
-            std::io::stdout().flush().unwrap();
+            pending_print = Some(next_token);
             start_pos += 1;
             last_tok = next_token;
             generated_tokens += 1;
@@ -251,6 +431,11 @@ impl TextGeneration {
             if next_token == eos_token {
                 break;
             }
+        }
+        if let Some(tok) = pending_print {
+            let token_str = self.tokenizer.decode(&[tok], true).unwrap();
+            print!("{token_str}");
+            std::io::stdout().flush().unwrap();
         }
         match measured {
             Some(started) if generated_tokens > 3 => println!(

@@ -66,9 +66,11 @@ pub struct DecoderBlock {
         attn_q.weight.dtype(),
     ).contiguous()?)]
     pub cache_k: Tensor,
-    /// Value cache, same shape as [`Self::cache_k`].
+    /// Value cache stored already repeated across the query-head groups,
+    /// `[max_context, num_heads, head_dim]`, so decode reads the cache
+    /// directly instead of copying the whole repeated prefix every step.
     #[gguf(skip, default = Tensor::zeros(
-        [max_context_meta, n_kv_heads, head_dim],
+        [max_context_meta, num_heads, head_dim],
         attn_q.weight.dtype(),
     ).contiguous()?)]
     pub cache_v: Tensor,
@@ -200,7 +202,7 @@ impl DecoderBlock {
             attn_norm,
             ffn_norm,
             cache_k: Tensor::zeros([max_context, n_kv_head, head_dim], dtype).contiguous()?,
-            cache_v: Tensor::zeros([max_context, n_kv_head, head_dim], dtype).contiguous()?,
+            cache_v: Tensor::zeros([max_context, n_head, head_dim], dtype).contiguous()?,
             cos,
             sin,
         })
@@ -230,17 +232,18 @@ impl DecoderBlock {
         let q = rotate(&q, &self.cos, &self.sin, start_pos)?; // [b_size, num_heads, seq_len, head_dim]
         let k = rotate(&k, &self.cos, &self.sin, start_pos)?; // [b_size, n_kv_heads, seq_len, head_dim]
 
+        let n_rep = (self.num_heads / self.n_kv_heads) as usize; // num_heads / n_kv_heads
         let k_new = k.squeeze([0]).transpose(0, 1)?.cast(self.cache_k.dtype()); // [seq_len, n_kv_heads, head_dim]
-        let v_new = v.squeeze([0]).transpose(0, 1)?.cast(self.cache_v.dtype()); // [seq_len, n_kv_heads, head_dim]
+        // The value cache stores every repeated head once per new position,
+        // so the read side is a plain view with no per-step repeat copy.
+        let v_new = repeat_kv(v, n_rep)?.squeeze([0]).transpose(0, 1)?.cast(self.cache_v.dtype()); // [seq_len, num_heads, head_dim]
         self.cache_k.narrow(0, start_pos, &seq_len)?.assign(&k_new)?; // [seq_len, n_kv_heads, head_dim]
-        self.cache_v.narrow(0, start_pos, &seq_len)?.assign(&v_new)?; // [seq_len, n_kv_heads, head_dim]
+        self.cache_v.narrow(0, start_pos, &seq_len)?.assign(&v_new)?; // [seq_len, num_heads, head_dim]
 
         let k = self.cache_k.narrow(0, 0i64, cache_len.clone())?.unsqueeze(0)?.transpose(1, 2)?; // [b_size, n_kv_heads, cache_len, head_dim]
-        let v = self.cache_v.narrow(0, 0i64, cache_len.clone())?.unsqueeze(0)?.transpose(1, 2)?; // [b_size, n_kv_heads, cache_len, head_dim]
+        let v = self.cache_v.narrow(0, 0i64, cache_len.clone())?.unsqueeze(0)?.transpose(1, 2)?; // [b_size, num_heads, cache_len, head_dim]
 
-        let n_rep = (self.num_heads / self.n_kv_heads) as usize; // num_heads / n_kv_heads
         let k = repeat_kv(k, n_rep)?; // [b_size, num_heads, cache_len, head_dim]
-        let v = repeat_kv(v, n_rep)?.contiguous()?; // [b_size, num_heads, cache_len, head_dim]
 
         let scale = Tensor::from(1.0f32 / (self.head_dim as f32).sqrt()).cast(DType::F32); // scalar
 

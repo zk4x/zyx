@@ -238,6 +238,134 @@ impl Runtime {
         values.get(&root).copied()
     }
 
+    /// Evaluate several symbolic op roots in one shared postorder pass,
+    /// substituting `Param` classes through their symbolic leaf expressions.
+    pub(crate) fn eval_symbolic_ops(&self, roots: &[OpId], leaves: &Map<OpId, OpId>) -> Option<Map<OpId, Constant>> {
+        let mut out: Map<OpId, Constant> = Map::default();
+        out.reserve(roots.len());
+        if roots.is_empty() {
+            return Some(out);
+        }
+        if leaves.is_empty() {
+            for &root in roots {
+                out.insert(root, self.resolve_op_const(root)?);
+            }
+            return Some(out);
+        }
+        let mut seen: Set<OpId> = Set::default();
+        let mut order: Vec<OpId> = Vec::new();
+        for &root in roots {
+            if root.is_null() {
+                continue;
+            }
+            let mut stack = vec![(root, false)];
+            while let Some((id, done)) = stack.pop() {
+                if id.is_null() {
+                    continue;
+                }
+                if done {
+                    order.push(id);
+                    continue;
+                }
+                if !seen.insert(id) {
+                    continue;
+                }
+                stack.push((id, true));
+                match &self.ops[id].op {
+                    Op::Const(_) => {}
+                    Op::Param { .. } => {
+                        let leaf = *leaves.get(&id)?;
+                        stack.push((leaf, false));
+                    }
+                    Op::Cast { x, .. } | Op::Bitcast { x, .. } | Op::Unary { x, .. } => stack.push((*x, false)),
+                    Op::Binary { x, y, .. } => {
+                        stack.push((*y, false));
+                        stack.push((*x, false));
+                    }
+                    Op::Select { cond, if_true, if_false } => {
+                        stack.push((*if_false, false));
+                        stack.push((*if_true, false));
+                        stack.push((*cond, false));
+                    }
+                    Op::Stack { ops } => {
+                        for &o in ops.iter().rev() {
+                            stack.push((o, false));
+                        }
+                    }
+                    Op::Index { vec, idx } => match &self.ops[*vec].op {
+                        Op::Stack { ops } => stack.push((ops[*idx], false)),
+                        _ => return None,
+                    },
+                    _ => return None,
+                }
+            }
+        }
+        let mut values: Map<OpId, Constant> = Map::default();
+        values.reserve(order.len());
+        for &id in &order {
+            let value = match &self.ops[id].op {
+                Op::Const(v) => *v,
+                Op::Param { .. } => {
+                    let leaf = *leaves.get(&id)?;
+                    *values.get(&leaf)?
+                }
+                Op::Cast { x, dtype } => values[x].cast(*dtype),
+                Op::Bitcast { x, dtype } => values[x].bitcast(*dtype),
+                Op::Unary { x, uop } => values[x].unary(*uop),
+                Op::Binary { x, y, bop } => {
+                    let (a, b) = (values[x], values[y]);
+                    let dt = a.dtype().least_upper_dtype(b.dtype());
+                    Constant::binary(a.cast(dt), b.cast(dt), *bop)
+                }
+                Op::Select { cond, if_true, if_false } => match values[cond] {
+                    Constant::Bool(b) => {
+                        if b {
+                            values[if_true]
+                        } else {
+                            values[if_false]
+                        }
+                    }
+                    Constant::U8(v) => {
+                        if v != 0 {
+                            values[if_true]
+                        } else {
+                            values[if_false]
+                        }
+                    }
+                    Constant::I32(v) => {
+                        if v != 0 {
+                            values[if_true]
+                        } else {
+                            values[if_false]
+                        }
+                    }
+                    Constant::I64(v) => {
+                        if i64::from_le_bytes(v) != 0 {
+                            values[if_true]
+                        } else {
+                            values[if_false]
+                        }
+                    }
+                    c => panic!("select condition is not bool: {c:?}"),
+                },
+                Op::Index { vec, idx } => match &self.ops[*vec].op {
+                    Op::Stack { ops } => values[&ops[*idx]],
+                    _ => unreachable!(),
+                },
+                Op::Stack { .. } => continue,
+                _ => unreachable!("non-scalar node in constant evaluation"),
+            };
+            values.insert(id, value);
+        }
+        for &root in roots {
+            if root.is_null() {
+                continue;
+            }
+            out.insert(root, *values.get(&root)?);
+        }
+        Some(out)
+    }
+
     /// Host value of a scalar op tree, if every leaf is a constant.
     pub(crate) fn resolve_op_const(&self, root: OpId) -> Option<Constant> {
         if root.is_null() {
@@ -1904,6 +2032,7 @@ impl Runtime {
         }
         kz.fuse_softmax();
         kz.fuse_attention();
+        kz.fuse_rmsnorm();
 
         let kids: Vec<JitKernelId> = kz.jit_kernels.iter().map(|(kid, _)| kid).collect();
         for kid in kids.iter().copied() {
@@ -2300,7 +2429,7 @@ impl Runtime {
             }
         }
         let mut plan = queue.schedule(&schedule_outputs);
-        plan.inputs = kz.graphs[gid].inputs.clone();
+        plan.set_inputs(kz.graphs[gid].inputs.clone());
         Ok(plan)
     }
 
@@ -2351,7 +2480,19 @@ impl Runtime {
 
         let device_id = kernel.dev;
         let tuned_hash = kernel.get_hash();
-        if let Some((winner, timing)) = load_tuned_kernel(tuned_hash, device_id, kernel.dev_info.as_deref()) {
+        if let Some((mut winner, timing)) = load_tuned_kernel(tuned_hash, device_id, kernel.dev_info.as_deref()) {
+            let attention_like = winner
+                .iter_unordered()
+                .any(|(_, op)| matches!(op, Op::GPU(g) if matches!(g.as_ref(), crate::kernel::GPUOp::ShuffleXor { .. })))
+                && winner.iter_unordered().any(|(_, op)| matches!(op, Op::Unary { uop: crate::kernel::UOp::Exp2, .. }));
+            if attention_like && winner.unroll_small_loops(8) {
+                winner.loop_invariant_code_motion();
+                winner.constant_folding();
+                winner.common_subexpression_elimination();
+                winner.dead_code_elimination();
+                winner.instruction_schedule();
+                winner.verify();
+            }
             if crate::debug_mask().ir() {
                 winner.debug();
             }

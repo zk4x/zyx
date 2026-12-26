@@ -234,11 +234,7 @@ impl Llama {
         xs = xs.narrow(1, seq_len - 1i64, 1i64).unwrap().squeeze([1]);
         let out = self.output.forward(xs).unwrap();
 
-        let mut outputs: Vec<Tensor> = vec![out];
-        for block in &self.blk {
-            outputs.push(block.cache_k.clone());
-            outputs.push(block.cache_v.clone());
-        }
+        let outputs: Vec<Tensor> = vec![out];
         let frozen = tape
             .freeze([input_ids, &pos, &cache_len], &outputs)
             .unwrap();

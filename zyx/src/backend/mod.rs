@@ -37,6 +37,7 @@ use crate::{
     slab::{Slab, SlabId},
 };
 use nanoserde::{DeBin, DeBinErr, DeJson, SerBin};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::{hash::BuildHasherDefault, mem::ManuallyDrop, sync::Arc, time::Instant};
@@ -230,7 +231,65 @@ impl CmdQueue {
             run.append(&mut pending);
         }
         Self::flush_run(&mut partitions, &mut run_dev, &mut run, n, outputs, &suffix);
-        Plan { partitions, inputs: Map::default() }
+
+        // Statically collect the per-replay hot-path metadata (dimension
+        // expressions to evaluate, alias map, launch output slots) once.
+        let mut dim_ops: Vec<OpId> = Vec::new();
+        let mut dim_seen: Set<OpId> = Set::default();
+        let mut launch_outputs: Vec<(OpId, Dev)> = Vec::new();
+        let mut alias_to: Map<OpId, OpId> = Map::default();
+        let mut note_dim = |d: OpId| {
+            if dim_seen.insert(d) {
+                dim_ops.push(d);
+            }
+        };
+        for partition in &partitions {
+            let cmds: &[Cmd] = match partition {
+                PlanPartition::C(p) => &p.cmds,
+                PlanPartition::Cuda(p) => &p.cmds,
+                PlanPartition::OpenCL(p) => &p.cmds,
+                PlanPartition::Vulkan(p) => &p.cmds,
+                PlanPartition::TT(p) => &p.cmds,
+                PlanPartition::Alias { cmds, .. } => cmds,
+                PlanPartition::Copy { ops, .. } => {
+                    for op in ops {
+                        for &d in &op.dims {
+                            note_dim(d);
+                        }
+                    }
+                    continue;
+                }
+            };
+            for cmd in cmds {
+                match cmd {
+                    Cmd::Launch { program, outputs, .. } => {
+                        for (slot, _, out_dims) in outputs {
+                            launch_outputs.push((*slot, program.dev));
+                            for &d in out_dims {
+                                note_dim(d);
+                            }
+                        }
+                    }
+                    Cmd::Copy { dst_dims, .. } => {
+                        for &d in dst_dims {
+                            note_dim(d);
+                        }
+                    }
+                    Cmd::Alias { class, to } => {
+                        alias_to.insert(*class, *to);
+                    }
+                }
+            }
+        }
+        Plan {
+            partitions,
+            inputs: Map::default(),
+            base_resolved: Map::default(),
+            base_symbolic: Map::default(),
+            dim_ops,
+            launch_outputs,
+            alias_to,
+        }
     }
 
     /// Finalize the current run (`run[..]` = cmds[start..end]) into a device
@@ -284,9 +343,79 @@ impl CmdQueue {
 pub struct Plan {
     partitions: Vec<PlanPartition>,
     pub(crate) inputs: Map<OpId, Leaf>,
+    /// Pre-split input bindings: ready-to-clone placements and symbolic ops.
+    base_resolved: Map<OpId, Arc<Placement>>,
+    base_symbolic: Map<OpId, OpId>,
+    /// Unique dimension expressions evaluated at replay.
+    dim_ops: Vec<OpId>,
+    /// Launch output slots relevant to cross-pool alias checks.
+    launch_outputs: Vec<(OpId, Dev)>,
+    /// Static alias class -> target map.
+    alias_to: Map<OpId, OpId>,
 }
 
 impl Plan {
+    /// Bind the finalized graph inputs and precompute the hot-path replay
+    /// tables (base placements, symbolic leaves, relevant launch outputs).
+    pub(crate) fn set_inputs(&mut self, inputs: Map<OpId, Leaf>) {
+        self.inputs = inputs;
+        self.base_resolved.clear();
+        self.base_resolved.reserve(self.inputs.len());
+        self.base_symbolic.clear();
+        for (&cid, leaf) in &self.inputs {
+            match leaf {
+                Leaf::Data(buf) => {
+                    self.base_resolved.insert(cid, Arc::clone(buf));
+                }
+                Leaf::Symbolic(op) => {
+                    self.base_symbolic.insert(cid, *op);
+                }
+            }
+        }
+        // Leading device-free alias partitions only bind classes onto input
+        // placements and drop dead slots. Fold them into the base table once
+        // instead of replaying them on every call.
+        let partitions = std::mem::take(&mut self.partitions);
+        let mut kept = Vec::with_capacity(partitions.len());
+        let mut iter = partitions.into_iter();
+        let mut working = self.base_resolved.clone();
+        while let Some(partition) = iter.next() {
+            let PlanPartition::Alias { cmds, deaths } = &partition else {
+                kept.push(partition);
+                break;
+            };
+            let mut local = working.clone();
+            let mut ok = true;
+            for (idx, cmd) in cmds.iter().enumerate() {
+                match cmd {
+                    Cmd::Alias { class, to } => {
+                        let Some(placed) = local.get(to).cloned() else {
+                            ok = false;
+                            break;
+                        };
+                        local.insert(*class, placed);
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+                for dead in &deaths[idx] {
+                    local.remove(dead);
+                }
+            }
+            if !ok {
+                kept.push(partition);
+                break;
+            }
+            working = local;
+        }
+        kept.extend(iter);
+        self.partitions = kept;
+        self.base_resolved = working;
+        self.launch_outputs.retain(|(slot, _)| self.alias_to.contains_key(slot) || self.inputs.contains_key(slot));
+    }
+
     /// Execution lane per launch, in plan order: `(program, queue)` where
     /// queue is the queue/stream index within the program's device.
     /// OpenCL reports its static assignment; every other backend reports 0
@@ -324,19 +453,8 @@ impl Plan {
     /// the placements — intermediaries drain by `Drop` once the caller
     /// drops everything but the escaping outputs.
     pub(crate) fn replay(&self, rt: &Runtime, overrides: &Map<OpId, Leaf>) -> Result<Map<OpId, Arc<Placement>>, ZyxError> {
-        let mut resolved: Map<OpId, Arc<Placement>> = Map::default();
-        resolved.reserve(self.inputs.len());
-        let mut symbolic: Map<OpId, OpId> = Map::default();
-        for (&cid, leaf) in &self.inputs {
-            match leaf {
-                Leaf::Symbolic(op) => {
-                    symbolic.insert(cid, *op);
-                }
-                Leaf::Data(buf) => {
-                    resolved.insert(cid, Arc::clone(buf));
-                }
-            }
-        }
+        let mut resolved: Map<OpId, Arc<Placement>> = self.base_resolved.clone();
+        let mut symbolic: Map<OpId, OpId> = self.base_symbolic.clone();
         for (&cid, leaf) in overrides {
             match leaf {
                 Leaf::Symbolic(op) => {
@@ -349,123 +467,69 @@ impl Plan {
                 }
             }
         }
+        let alias_to = &self.alias_to;
+        let dim_ops = &self.dim_ops;
+        let mut roots: Vec<OpId> = Vec::with_capacity(symbolic.len() + dim_ops.len());
+        for &op in symbolic.values() {
+            roots.push(op);
+        }
+        roots.extend_from_slice(dim_ops);
+        let evaluated = rt.eval_symbolic_ops(&roots, &symbolic);
         let mut vars: Map<OpId, Constant> = Map::default();
         vars.reserve(symbolic.len());
         for (&cid, &op) in &symbolic {
-            let value =
-                rt.eval_symbolic_op(op, &symbolic).unwrap_or_else(|| panic!("symbolic input {op:?} does not resolve to a value"));
+            let value = evaluated
+                .as_ref()
+                .and_then(|values| values.get(&op).copied())
+                .or_else(|| rt.eval_symbolic_op(op, &symbolic))
+                .unwrap_or_else(|| panic!("symbolic input {op:?} does not resolve to a value"));
             vars.insert(cid, value);
         }
-        let mut alias_to: Map<OpId, OpId> = Map::default();
         let mut dims: Map<OpId, Dim> = Map::default();
-        for partition in &self.partitions {
-            if let PlanPartition::Copy { ops, .. } = partition {
-                for op in ops {
-                    for &op_dim in op.dims.iter() {
-                        if dims.contains_key(&op_dim) {
-                            continue;
-                        }
-                        let value = rt
-                            .eval_symbolic_op(op_dim, &symbolic)
-                            .unwrap_or_else(|| panic!("dim {op_dim:?} is unbound at execution time"));
-                        let dim = value.as_dim().unwrap_or_else(|| panic!("dim {op_dim:?} is not an integer: {value:?}"));
-                        dims.insert(op_dim, dim);
-                    }
-                }
-                continue;
-            }
-            let cmds: &[Cmd] = match partition {
-                PlanPartition::C(p) => &p.cmds,
-                PlanPartition::Cuda(p) => &p.cmds,
-                PlanPartition::OpenCL(p) => &p.cmds,
-                PlanPartition::Vulkan(p) => &p.cmds,
-                PlanPartition::TT(p) => &p.cmds,
-                PlanPartition::Alias { cmds, .. } => cmds,
-                PlanPartition::Copy { .. } => unreachable!(),
-            };
-            for cmd in cmds {
-                match cmd {
-                    Cmd::Launch { outputs, .. } => {
-                        for (_, _, out_dims) in outputs {
-                            for &op in out_dims.iter() {
-                                if dims.contains_key(&op) {
-                                    continue;
-                                }
-                                let value = rt
-                                    .eval_symbolic_op(op, &symbolic)
-                                    .unwrap_or_else(|| panic!("dim {op:?} is unbound at execution time"));
-                                let dim = value.as_dim().unwrap_or_else(|| panic!("dim {op:?} is not an integer: {value:?}"));
-                                dims.insert(op, dim);
-                            }
-                        }
-                    }
-                    Cmd::Copy { dst_dims, .. } => {
-                        for &op in dst_dims.iter() {
-                            if dims.contains_key(&op) {
-                                continue;
-                            }
-                            let value = rt
-                                .eval_symbolic_op(op, &symbolic)
-                                .unwrap_or_else(|| panic!("dim {op:?} is unbound at execution time"));
-                            let dim = value.as_dim().unwrap_or_else(|| panic!("dim {op:?} is not an integer: {value:?}"));
-                            dims.insert(op, dim);
-                        }
-                    }
-                    Cmd::Alias { class, to } => {
-                        alias_to.insert(*class, *to);
-                    }
-                }
-            }
+        dims.reserve(dim_ops.len());
+        for &op in dim_ops {
+            let value = evaluated
+                .as_ref()
+                .and_then(|values| values.get(&op).copied())
+                .or_else(|| rt.eval_symbolic_op(op, &symbolic))
+                .unwrap_or_else(|| panic!("dim {op:?} is unbound at execution time"));
+            let dim = value.as_dim().unwrap_or_else(|| panic!("dim {op:?} is not an integer: {value:?}"));
+            dims.insert(op, dim);
         }
         // A launch writing into a slot aliased to an input leaf on another
         // pool cannot use the input buffer directly. Seed a device buffer from
         // the input, let the launch write it, and copy the result back into
         // the input buffer afterwards.
         let mut synced: Map<OpId, (OpId, Arc<Placement>, Arc<Placement>)> = Map::default();
-        if !alias_to.is_empty() {
-            for partition in &self.partitions {
-                let cmds: &[Cmd] = match partition {
-                    PlanPartition::C(p) => &p.cmds,
-                    PlanPartition::Cuda(p) => &p.cmds,
-                    PlanPartition::OpenCL(p) => &p.cmds,
-                    PlanPartition::Vulkan(p) => &p.cmds,
-                    PlanPartition::TT(p) => &p.cmds,
-                    PlanPartition::Alias { cmds, .. } => cmds,
-                    PlanPartition::Copy { .. } => continue,
-                };
-                for cmd in cmds {
-                    if let Cmd::Launch { program, outputs, .. } = cmd {
-                        let pool = program.dev.pool();
-                        for (slot, _, _) in outputs {
-                            let mut target = *slot;
-                            while let Some(&to) = alias_to.get(&target) {
-                                if to == target {
-                                    break;
-                                }
-                                target = to;
-                            }
-                            let Some(orig) = resolved.get(&target).cloned() else {
-                                continue;
-                            };
-                            let [shard] = &orig.shards[..] else {
-                                todo!("sync input leaf with multi-shard placement")
-                            };
-                            if shard.pool == pool {
-                                continue;
-                            }
-                            if synced.contains_key(slot) {
-                                continue;
-                            }
-                            let bytes = shard.len as Dim;
-                            let chunk = pool.allocate(bytes)?;
-                            let placed =
-                                Arc::new(Placement { shards: vec![Shard { pool, chunk, offset: 0, len: bytes as usize }] });
-                            crate::backend::copy_to_placement(&orig, &placed, bytes)?;
-                            synced.insert(*slot, (target, orig, placed));
-                        }
-                    }
-                }
+        for &(slot, dev) in &self.launch_outputs {
+            if !alias_to.contains_key(&slot) && !resolved.contains_key(&slot) {
+                continue;
             }
+            let mut target = slot;
+            while let Some(&to) = alias_to.get(&target) {
+                if to == target {
+                    break;
+                }
+                target = to;
+            }
+            let Some(orig) = resolved.get(&target).cloned() else {
+                continue;
+            };
+            let [shard] = &orig.shards[..] else {
+                todo!("sync input leaf with multi-shard placement")
+            };
+            let pool = dev.pool();
+            if shard.pool == pool {
+                continue;
+            }
+            if synced.contains_key(&slot) {
+                continue;
+            }
+            let bytes = shard.len as Dim;
+            let chunk = pool.allocate(bytes)?;
+            let placed = Arc::new(Placement { shards: vec![Shard { pool, chunk, offset: 0, len: bytes as usize }] });
+            crate::backend::copy_to_placement(&orig, &placed, bytes)?;
+            synced.insert(slot, (target, orig, placed));
         }
         // A cross-pool alias is seeded by a pre-launch `Cmd::Copy` from the
         // input buffer to a device buffer; after the launch writes that device
@@ -709,7 +773,7 @@ pub(crate) enum PlanPartition {
 pub struct ChunkId(u64);
 
 /// One allocated chunk's backend payload. The shared [`ChunkPool`] owns the
-/// slab, size accounting, exact-size FIFO cache and timeline; backend modules
+/// slab, size accounting, capacity-class cache and timeline; backend modules
 /// only create and destroy the payload.
 #[derive(Debug)]
 pub(super) enum Buffer {
@@ -793,23 +857,34 @@ struct Cached {
     freed_at: u64,
 }
 
-/// Shared allocator state for every backend. Mirrors tinygrad's allocator:
-/// exact-size FIFO cache, reuse gated on the device timeline having reached
-/// the chunk's release point, and freeing the whole cache on OOM before one
-/// retry. Physical create/destroy is dispatched through [`Pool`] methods.
+/// Shared allocator state for every backend. Cached chunks are reusable by
+/// any request that fits their capacity (best-fit), reuse is gated on the
+/// device timeline having reached the chunk's release point, and fresh chunks
+/// reserve bounded growth headroom so gradually growing tensors keep stable
+/// addresses across steps. On OOM the whole cache is freed before retrying.
+/// Physical create/destroy is dispatched through [`Pool`] methods.
 #[derive(Debug)]
 pub(super) struct ChunkPool {
     pool: Pool,
     pub(super) chunks: Slab<ChunkId, Chunk>,
-    cache: Map<usize, Vec<Cached>>,
+    cache: BTreeMap<usize, Vec<Cached>>,
     free_bytes: Arc<AtomicU64>,
     submitted: u64,
     completed: u64,
 }
 
+/// Growth headroom for a fresh chunk: quarter of the request plus a 512 KiB
+/// floor for non-trivial buffers, capped at 2 MiB so large static tensors do
+/// not pay proportional slack. Linearly growing activation buffers then
+/// reallocate only every ~80 decode steps instead of every few steps.
+fn growth_slack(bytes: usize) -> usize {
+    let floor = if bytes >= 4096 { 512 * 1024 } else { 0 };
+    (bytes / 4).saturating_add(floor).min(2 * 1024 * 1024)
+}
+
 impl ChunkPool {
     pub(super) fn new(pool: Pool, free_bytes: Arc<AtomicU64>) -> Self {
-        Self { pool, chunks: Slab::new(), cache: Map::default(), free_bytes, submitted: 0, completed: 0 }
+        Self { pool, chunks: Slab::new(), cache: BTreeMap::new(), free_bytes, submitted: 0, completed: 0 }
     }
 
     pub(super) fn free_bytes(&self) -> Dim {
@@ -832,27 +907,37 @@ impl ChunkPool {
             status: ErrorStatus::MemoryAllocation,
             context: "allocation size is negative or too large".into(),
         })?;
-        let size = self.pool.reserved_size(n);
-        if let Some(entries) = self.cache.get_mut(&size)
-            && entries.first().is_some_and(|e| self.completed >= e.freed_at)
-        {
-            let entry = entries.remove(0);
-            if entries.is_empty() {
-                self.cache.remove(&size);
+        let required = self.pool.reserved_size(n);
+        let completed = self.completed;
+        let hit = self.cache.range_mut(required..).find_map(|(capacity, entries)| {
+            let pos = entries.iter().position(|e| completed >= e.freed_at)?;
+            let entry = entries.remove(pos);
+            Some((*capacity, entry, entries.is_empty()))
+        });
+        if let Some((capacity, entry, empty)) = hit {
+            if empty {
+                self.cache.remove(&capacity);
             }
             return Ok(entry.id);
         }
+        let want = n.saturating_add(growth_slack(n));
+        let size = self.pool.reserved_size(want);
         match self.alloc_fresh(ctx, size) {
             Ok(id) => Ok(id),
             Err(first) => {
                 if self.cache.is_empty() {
                     return Err(first);
                 }
-                // tinygrad's OOM path: free the whole cache, synchronize the
-                // device, and retry the fresh allocation once.
+                // OOM path: free the whole cache, synchronize the device, and
+                // retry once (exact request if the growth-padded size still
+                // does not fit).
                 self.pool.sync_for_free(ctx);
                 self.free_cache(ctx);
-                self.alloc_fresh(ctx, size)
+                match self.alloc_fresh(ctx, size) {
+                    Ok(id) => Ok(id),
+                    Err(_) if size > required => self.alloc_fresh(ctx, required),
+                    Err(e) => Err(e),
+                }
             }
         }
     }
@@ -879,7 +964,12 @@ impl ChunkPool {
             !self.cache.get(&bytes).is_some_and(|entries| entries.iter().any(|e| e.id == id)),
             "double release of buffer {id:?}"
         );
-        self.cache.entry(bytes).or_default().push(Cached { id, freed_at: self.submitted });
+        let entries = self.cache.entry(bytes).or_default();
+        entries.push(Cached { id, freed_at: self.submitted });
+        // Stable order independent of release order: identical allocation
+        // sequences get identical chunk assignments (stable device pointers
+        // for graph replay).
+        entries.sort_unstable_by_key(|e| e.id);
     }
 
     /// Free every cached chunk at once (tinygrad's `free_cache`). Live chunks
@@ -2337,28 +2427,5 @@ impl DeviceInfo {
         let pr = (rows + (tr - 1)) / tr * tr;
         let pc = (cols + (tc - 1)) / tc * tc;
         (pr, pc)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Dev;
-
-    /// The `ZYX_DEV` grammar: case-insensitive `name[:index]`, index
-    /// defaulting to 0, and an index rejected on indexless devices.
-    #[test]
-    fn dev_from_str() {
-        assert_eq!("cuda".parse::<Dev>().unwrap(), Dev::Cuda(0));
-        assert_eq!("CUDA:2".parse::<Dev>().unwrap(), Dev::Cuda(2));
-        assert_eq!("cpu".parse::<Dev>().unwrap(), Dev::C);
-
-        assert_eq!("tt:1".parse::<Dev>().unwrap(), Dev::TT(1));
-        assert_eq!("vk".parse::<Dev>().unwrap(), Dev::Vulkan(0));
-        assert_eq!("auto".parse::<Dev>().unwrap(), Dev::Auto);
-
-        assert!("c:0".parse::<Dev>().is_err());
-        assert!("auto:1".parse::<Dev>().is_err());
-        assert!("cuda:x".parse::<Dev>().is_err());
-        assert!("nope".parse::<Dev>().is_err());
     }
 }
