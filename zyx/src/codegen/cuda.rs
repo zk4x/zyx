@@ -297,7 +297,32 @@ impl Kernel {
             }
             match self.ops[op_id].op {
                 Op::Source(_) => todo!(),
-                Op::GPU(_) => todo!(),
+                Op::GPU(ref g) => match g.as_ref() {
+                    GPUOp::LocalWorkSize(_) | GPUOp::Grid(_) | GPUOp::Params(_) => {
+                        todo!("CUDA codegen: launch descriptor in kernel body")
+                    }
+                    GPUOp::Shuffle { value, lane } => {
+                        let dtype = dtypes[&op_id].clone();
+                        let reg = new_reg(op_id, &mut reg_map, &mut registers, dtype, rcs[&op_id], loop_id);
+                        let src = get_var(*value, &constants, &indices, &reg_map, &mut registers, loop_id, &var_params)?;
+                        let l = get_var(*lane, &constants, &indices, &reg_map, &mut registers, loop_id, &var_params)?;
+                        _ = writeln!(
+                            source,
+                            "{indent}*(unsigned*)&r{reg} = __shfl_sync(0xffffffffu, *(const unsigned*)&{src}, (int){l});"
+                        );
+                    }
+                    GPUOp::ShuffleXor { value, mask } => {
+                        let dtype = dtypes[&op_id].clone();
+                        let reg = new_reg(op_id, &mut reg_map, &mut registers, dtype, rcs[&op_id], loop_id);
+                        let src = get_var(*value, &constants, &indices, &reg_map, &mut registers, loop_id, &var_params)?;
+                        let m = get_var(*mask, &constants, &indices, &reg_map, &mut registers, loop_id, &var_params)?;
+                        _ = writeln!(
+                            source,
+                            "{indent}*(unsigned*)&r{reg} = __shfl_xor_sync(0xffffffffu, *(const unsigned*)&{src}, (int){m});"
+                        );
+                    }
+                    GPUOp::SubgroupSync => _ = writeln!(source, "{indent}__syncwarp();"),
+                },
                 Op::Spirv(_) => todo!(),
                 Op::PTX(ref p) => match p.as_ref() {
                     PTXOp::VLdMatrix { dims, num, trans, dtype: _, src, addr } => {
@@ -320,11 +345,6 @@ impl Kernel {
                             num.name(),
                             trans.name(),
                         );
-                    }
-                    // Full-mask warp barrier: the lanes of one warp wait for
-                    // each other. A per-warp shared tile needs no more.
-                    PTXOp::WarpSync => {
-                        _ = writeln!(source, "{indent}asm volatile(\"bar.warp.sync 0xffffffff;\");");
                     }
                     PTXOp::Bytes(_) => todo!("CUDA codegen: assembled PTX payload in kernel IR"),
                     // The device lowering that forms these runs only on the
@@ -354,29 +374,6 @@ impl Kernel {
                         let _ = get_var(*x, &constants, &indices, &reg_map, &mut registers, loop_id, &var_params)?;
                         let dtype = dtypes[&op_id].clone();
                         let _ = new_reg(op_id, &mut reg_map, &mut registers, dtype, rcs[&op_id], loop_id);
-                    }
-                    // One word (two f16 halves) read from another lane of the
-                    // warp, every lane naming its own source.
-                    PTXOp::Shfl { value, lane } => {
-                        let dtype = dtypes[&op_id].clone();
-                        let reg = new_reg(op_id, &mut reg_map, &mut registers, dtype, rcs[&op_id], loop_id);
-                        let src = get_var(*value, &constants, &indices, &reg_map, &mut registers, loop_id, &var_params)?;
-                        let l = get_var(*lane, &constants, &indices, &reg_map, &mut registers, loop_id, &var_params)?;
-                        _ = writeln!(
-                            source,
-                            "{indent}*(unsigned*)&r{reg} = __shfl_sync(0xffffffffu, *(const unsigned*)&{src}, (int){l});"
-                        );
-                    }
-                    // One word read from the lane xor'ed with the mask.
-                    PTXOp::ShflXor { value, mask } => {
-                        let dtype = dtypes[&op_id].clone();
-                        let reg = new_reg(op_id, &mut reg_map, &mut registers, dtype, rcs[&op_id], loop_id);
-                        let src = get_var(*value, &constants, &indices, &reg_map, &mut registers, loop_id, &var_params)?;
-                        let m = get_var(*mask, &constants, &indices, &reg_map, &mut registers, loop_id, &var_params)?;
-                        _ = writeln!(
-                            source,
-                            "{indent}*(unsigned*)&r{reg} = __shfl_xor_sync(0xffffffffu, *(const unsigned*)&{src}, (int){m});"
-                        );
                     }
                     // `prmt.b32`: the TCC byte permute, spelled `__byte_perm`.
                     PTXOp::Prmt { a, b, c } => {

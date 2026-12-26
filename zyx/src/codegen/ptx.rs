@@ -8,7 +8,7 @@ use crate::{
     backend::gws_from_kernel,
     dtype::Constant,
     error::{BackendError, ErrorStatus},
-    kernel::{BOp, IDX_T, Kernel, MMADType, MMADims, MMALayout, MemScope, Op, OpId, PTXOp, ParamKind, RangeKind, UOp},
+    kernel::{BOp, GPUOp, IDX_T, Kernel, MMADType, MMADims, MMALayout, MemScope, Op, OpId, PTXOp, ParamKind, RangeKind, UOp},
     shape::Dim,
 };
 use std::fmt::Write;
@@ -1823,23 +1823,33 @@ impl Kernel {
                         comp.release_reg(r);
                     }
                 }
-                // One 32-bit word read from another lane of the warp, every
-                // lane naming its own source.
-                Op::PTX(ref p) => match p.as_ref() {
-                    PTXOp::Bytes(_) => todo!("PTX: assembled payload in kernel IR"),
-                    PTXOp::Shfl { value, lane } => {
+                // Cross-lane subgroup operations shared by all GPU backends.
+                Op::GPU(ref g) => match g.as_ref() {
+                    GPUOp::LocalWorkSize(_) | GPUOp::Grid(_) | GPUOp::Params(_) => {
+                        return Err(BackendError {
+                            status: ErrorStatus::KernelCompilation,
+                            context: "PTX: GPU launch descriptor in kernel body".into(),
+                        });
+                    }
+                    GPUOp::Shuffle { value, lane } => {
                         let vb = comp.get_var(*value);
                         let l = comp.get_var(*lane);
                         let reg = comp.new_var(op_id, DType::F16, vec![Dim::from(2)], rcs[&op_id]);
                         _ = writeln!(comp.body, "{}shfl.sync.idx.b32 %r{reg}, %r{vb}, %r{l}, 0x1f, 0xffffffff;", comp.indent);
                     }
-                    PTXOp::ShflXor { value, mask } => {
+                    GPUOp::ShuffleXor { value, mask } => {
                         let vb = comp.get_var(*value);
                         let m = comp.get_var(*mask);
                         let dtype = dtypes.get(value).map_or(DType::U32, |(dtype, _)| *dtype);
                         let reg = comp.new_var(op_id, dtype, Vec::new(), rcs[&op_id]);
                         _ = writeln!(comp.body, "{}shfl.sync.bfly.b32 %r{reg}, %r{vb}, %r{m}, 0x1f, 0xffffffff;", comp.indent);
                     }
+                    GPUOp::SubgroupSync => _ = writeln!(comp.body, "{}bar.warp.sync 0xffffffff;", comp.indent),
+                },
+                // One 32-bit word read from another lane of the warp, every
+                // lane naming its own source.
+                Op::PTX(ref p) => match p.as_ref() {
+                    PTXOp::Bytes(_) => todo!("PTX: assembled payload in kernel IR"),
                     PTXOp::CvtRni { x, dtype } => {
                         let xdtype = dtypes[x].0;
                         let out = *dtype;
@@ -1966,9 +1976,6 @@ impl Kernel {
                         let addr = format!("%r{a}");
                         comp.emit_store_space(&access_shape, dtype, &regs, "shared", &addr)?;
                     }
-                    // Full-mask warp barrier: the lanes of one warp wait for
-                    // each other. A per-warp shared tile needs no more.
-                    PTXOp::WarpSync => _ = writeln!(comp.body, "{}bar.warp.sync 0xffffffff;", comp.indent),
                 },
                 Op::Copy { .. } => {
                     todo!("Copy lowering for PTX (tenstorrent phase)");

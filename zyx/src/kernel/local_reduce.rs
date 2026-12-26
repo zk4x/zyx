@@ -17,7 +17,7 @@ use super::autotune::Optimization;
 use crate::{
     DType, Map,
     dtype::Constant,
-    kernel::{BOp, Kernel, MemScope, Op, OpId, PTXOp, ParamKind, RangeKind},
+    kernel::{BOp, GPUOp, Kernel, MemScope, Op, OpId, PTXOp, ParamKind, RangeKind},
     shape::Dim,
 };
 
@@ -67,7 +67,7 @@ impl Kernel {
         // so only a kernel with neither is offered a config.
         let clean = !self.ops.values().any(|node| matches!(node.op, Op::Barrier | Op::Range { kind: RangeKind::Local(_), .. }));
         let mut vec_dots = Vec::new();
-        if clean {
+        if clean && dev_info.warp_size == 32 {
             for (id, node) in self.ops.iter() {
                 if matches!(node.op, Op::Loop { .. }) && self.vec_dot_shape(id).is_some() {
                     for split in [128u32, 64, 32] {
@@ -692,7 +692,7 @@ impl Kernel {
         // The warp butterfly: five `shfl.sync.bfly` exchanges of one f32 word.
         for m in [16u32, 8, 4, 2, 1] {
             let mask = self.const_val(m);
-            let shf = self.ptx(PTXOp::ShflXor { value: s, mask });
+            let shf = self.push_back(Op::GPU(Box::new(GPUOp::ShuffleXor { value: s, mask })));
             s = self.push_back(Op::Binary { x: s, y: shf, bop: BOp::Add });
         }
         let lane0 = self.push_back(Op::Binary { x: lane, y: c_zero_i, bop: BOp::Eq });

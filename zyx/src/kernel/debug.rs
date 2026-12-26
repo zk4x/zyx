@@ -701,6 +701,27 @@ impl Kernel {
                     GPUOp::Params(params) => {
                         writeln!(f, "{indent}params={params:?}").unwrap();
                     }
+                    GPUOp::Shuffle { value, lane } => {
+                        let dtype = dtypes.get(&op_id).copied().unwrap_or(DType::F16);
+                        let shp = self.shape_suffix(op_id, &shapes);
+                        writeln!(
+                            f,
+                            "{indent}r{out_id}{grey}: {dtype}{shp}{reset} = {green}shuffle{reset} of r{} lane r{}",
+                            value.0, lane.0
+                        )
+                        .unwrap();
+                    }
+                    GPUOp::ShuffleXor { value, mask } => {
+                        let dtype = dtypes.get(&op_id).copied().unwrap_or(DType::U32);
+                        let shp = self.shape_suffix(op_id, &shapes);
+                        writeln!(
+                            f,
+                            "{indent}r{out_id}{grey}: {dtype}{shp}{reset} = {green}shuffle_xor{reset} of r{} mask r{}",
+                            value.0, mask.0
+                        )
+                        .unwrap();
+                    }
+                    GPUOp::SubgroupSync => writeln!(f, "{indent}subgroup_sync").unwrap(),
                 },
                 Op::Spirv(ref spirv) => match spirv.as_ref() {
                     SpirvOp::WordBytes(words) => {
@@ -750,27 +771,6 @@ impl Kernel {
                     }
                     PTXOp::StShared { buf, addr, src } => {
                         writeln!(f, "{indent}st.shared r{} [r{}] = r{}", buf.0, addr.0, src.0).unwrap();
-                    }
-                    PTXOp::WarpSync => writeln!(f, "{indent}warpsync").unwrap(),
-                    PTXOp::Shfl { value, lane } => {
-                        let dtype = dtypes.get(&op_id).copied().unwrap_or(DType::F16);
-                        let shp = self.shape_suffix(op_id, &shapes);
-                        writeln!(
-                            f,
-                            "{indent}r{out_id}{grey}: {dtype}{shp}{reset} = {green}shfl{reset} of r{} lane r{}",
-                            value.0, lane.0
-                        )
-                        .unwrap();
-                    }
-                    PTXOp::ShflXor { value, mask } => {
-                        let dtype = dtypes.get(&op_id).copied().unwrap_or(DType::U32);
-                        let shp = self.shape_suffix(op_id, &shapes);
-                        writeln!(
-                            f,
-                            "{indent}r{out_id}{grey}: {dtype}{shp}{reset} = {green}shfl.bfly{reset} of r{} mask r{}",
-                            value.0, mask.0
-                        )
-                        .unwrap();
                     }
                     PTXOp::CvtRni { x, dtype } => {
                         writeln!(f, "{indent}r{out_id}{grey}: {dtype}{reset} = {green}cvt.rni{reset} r{}", x.0).unwrap()

@@ -24,7 +24,7 @@ use crate::{
     DType, Map, ZyxError,
     dtype::Constant,
     f16,
-    kernel::{BOp, Kernel, MemScope, Op, OpId, PTXOp, ParamKind, RangeKind, UOp},
+    kernel::{BOp, GPUOp, Kernel, MemScope, Op, OpId, PTXOp, ParamKind, RangeKind, UOp},
     shape::Dim,
 };
 
@@ -415,27 +415,6 @@ impl Kernel {
                 | PTXOp::LdShared { .. }
                 | PTXOp::StShared { .. }
                 | PTXOp::CvtRni { .. } => todo!("interpret: device-lowered PTX is never interpreted"),
-                PTXOp::Shfl { value, lane } => {
-                    let per_thread = (0..nthreads)
-                        .map(|t| {
-                            let base = t / warp * warp;
-                            let from = usize::try_from(to_i64(val(*lane, t).data[0])).expect("lane fits usize") % warp;
-                            val(*value, base + from)
-                        })
-                        .collect();
-                    values.insert(id, per_thread);
-                }
-                PTXOp::ShflXor { value, mask } => {
-                    let per_thread = (0..nthreads)
-                        .map(|t| {
-                            let base = t / warp * warp;
-                            let lane = t % warp;
-                            let m = usize::try_from(to_i64(val(*mask, t).data[0])).expect("mask fits usize");
-                            val(*value, base + (lane ^ m))
-                        })
-                        .collect();
-                    values.insert(id, per_thread);
-                }
                 PTXOp::Prmt { a, b, c } => {
                     let per_thread = (0..nthreads)
                         .map(|t| {
@@ -475,10 +454,36 @@ impl Kernel {
                         .collect();
                     values.insert(id, per_thread);
                 }
-                PTXOp::WarpSync => {
+                PTXOp::Bytes(_) => todo!("interpret: assembled payload"),
+            },
+            Op::GPU(g) => match g.as_ref() {
+                GPUOp::LocalWorkSize(_) | GPUOp::Grid(_) | GPUOp::Params(_) => {
+                    todo!("interpret: GPU launch descriptor")
+                }
+                GPUOp::Shuffle { value, lane } => {
+                    let per_thread = (0..nthreads)
+                        .map(|t| {
+                            let base = t / warp * warp;
+                            let from = usize::try_from(to_i64(val(*lane, t).data[0])).expect("lane fits usize") % warp;
+                            val(*value, base + from)
+                        })
+                        .collect();
+                    values.insert(id, per_thread);
+                }
+                GPUOp::ShuffleXor { value, mask } => {
+                    let per_thread = (0..nthreads)
+                        .map(|t| {
+                            let base = t / warp * warp;
+                            let lane = t % warp;
+                            let m = usize::try_from(to_i64(val(*mask, t).data[0])).expect("mask fits usize");
+                            val(*value, base + (lane ^ m))
+                        })
+                        .collect();
+                    values.insert(id, per_thread);
+                }
+                GPUOp::SubgroupSync => {
                     values.insert(id, vec![Value::scalar(DType::U32, Constant::new(0u32)); nthreads]);
                 }
-                PTXOp::Bytes(_) => todo!("interpret: assembled payload"),
             },
             Op::Wmma { dims, layout, dtype, c, a, b } => {
                 assert_eq!(*dims, crate::kernel::MMADims::m16n8k8, "interpret: only m16n8k8");

@@ -73,6 +73,7 @@ const FN_CTRL_NONE: u32 = 0;
 
 // Barrier scopes/semantics
 const SCOPE_WORKGROUP: u32 = 2;
+const SCOPE_SUBGROUP: u32 = 3;
 const SEM_ACQUIRE_RELEASE: u32 = 0x8;
 const SEM_WORKGROUP_MEMORY: u32 = 0x100;
 
@@ -163,6 +164,8 @@ pub enum OpCode {
     OpSelect = 169,
     OpExtInst = 12,
     OpControlBarrier = 224,
+    OpGroupNonUniformShuffle = 345,
+    OpGroupNonUniformShuffleXor = 346,
     OpCompositeConstruct = 80,
     OpCompositeExtract = 81,
     OpBitcast = 124,
@@ -253,6 +256,8 @@ impl TryFrom<u16> for OpCode {
             169 => Ok(Self::OpSelect),
             12 => Ok(Self::OpExtInst),
             224 => Ok(Self::OpControlBarrier),
+            345 => Ok(Self::OpGroupNonUniformShuffle),
+            346 => Ok(Self::OpGroupNonUniformShuffleXor),
             79 => Ok(Self::OpCompositeConstruct),
             81 => Ok(Self::OpCompositeExtract),
             124 => Ok(Self::OpBitcast),
@@ -500,9 +505,37 @@ impl Kernel {
             found
         };
 
+        // Pre-scan: does this kernel use subgroup operations?
+        let needs_subgroup = {
+            let mut op_id = self.head;
+            let mut found = false;
+            let mut steps_op_id = 0usize;
+            while !op_id.is_null() {
+                steps_op_id += 1;
+                if steps_op_id > crate::kernel::MAX_OPS as usize {
+                    return Err(BackendError {
+                        status: ErrorStatus::KernelCompilation,
+                        context: "generate_spirv: kernel exceeds the op render limit".into(),
+                    });
+                }
+                if let Op::GPU(g) = self.at(op_id)
+                    && matches!(g.as_ref(), GPUOp::Shuffle { .. } | GPUOp::ShuffleXor { .. } | GPUOp::SubgroupSync)
+                {
+                    found = true;
+                    break;
+                }
+                op_id = self.next_op(op_id);
+            }
+            found
+        };
+
         // Required SPIR-V instructions
         asm.emit(OpCapability, &[1]); // Shader capability
         asm.emit(OpCapability, &[11]); // Int64 (IDX_T is i64, index math is 64-bit)
+        if needs_subgroup {
+            asm.emit(OpCapability, &[61]); // GroupNonUniform
+            asm.emit(OpCapability, &[65]); // GroupNonUniformShuffle
+        }
         let needs_f16 = dtypes.values().any(|(dt, _)| *dt == DType::F16);
         let needs_f64 = dtypes.values().any(|(dt, _)| *dt == DType::F64);
         let needs_i16 = dtypes.values().any(|(dt, _)| matches!(dt, DType::I16 | DType::U16));
@@ -1011,6 +1044,19 @@ impl Kernel {
                             });
                         }
                     }
+                    Op::GPU(ref g)
+                        if matches!(g.as_ref(), GPUOp::Shuffle { .. } | GPUOp::ShuffleXor { .. } | GPUOp::SubgroupSync) =>
+                    {
+                        for &val in &[SCOPE_SUBGROUP, SEM_ACQUIRE_RELEASE | SEM_WORKGROUP_MEMORY] {
+                            let key = Constant::U32(val);
+                            const_pool.entry(key).or_insert_with(|| {
+                                let tid = type_cache[&DType::U32];
+                                let cid = asm.id();
+                                const_entries.push((tid, cid, vec![val]));
+                                cid
+                            });
+                        }
+                    }
                     _ => {}
                 }
                 // Track work sizes from Index ops
@@ -1258,7 +1304,56 @@ impl Kernel {
                 }
                 match self.ops[op_id].op {
                     Op::Source(_) => todo!(),
-                    Op::GPU(_) => todo!(),
+                    Op::GPU(ref g) => match g.as_ref() {
+                        GPUOp::LocalWorkSize(_) | GPUOp::Grid(_) | GPUOp::Params(_) => {
+                            todo!("SPIR-V: launch descriptor in kernel body")
+                        }
+                        GPUOp::Shuffle { value, lane } => {
+                            let (res_dt, res_shape) = dtypes[&op_id].clone();
+                            let result_type = layout_type_id(
+                                &mut asm,
+                                &mut type_cache,
+                                &mut vec_type_cache,
+                                &mut type_entries,
+                                res_dt,
+                                &res_shape,
+                            );
+                            let scope_id = const_pool[&Constant::U32(SCOPE_SUBGROUP)];
+                            let rid = asm.id();
+                            asm.emit_typed(
+                                OpGroupNonUniformShuffle,
+                                result_type,
+                                rid,
+                                &[scope_id, spv_values[&value], spv_values[&lane]],
+                            );
+                            spv_values.insert(op_id, rid);
+                        }
+                        GPUOp::ShuffleXor { value, mask } => {
+                            let (res_dt, res_shape) = dtypes[&op_id].clone();
+                            let result_type = layout_type_id(
+                                &mut asm,
+                                &mut type_cache,
+                                &mut vec_type_cache,
+                                &mut type_entries,
+                                res_dt,
+                                &res_shape,
+                            );
+                            let scope_id = const_pool[&Constant::U32(SCOPE_SUBGROUP)];
+                            let rid = asm.id();
+                            asm.emit_typed(
+                                OpGroupNonUniformShuffleXor,
+                                result_type,
+                                rid,
+                                &[scope_id, spv_values[&value], spv_values[&mask]],
+                            );
+                            spv_values.insert(op_id, rid);
+                        }
+                        GPUOp::SubgroupSync => {
+                            let scope_id = const_pool[&Constant::U32(SCOPE_SUBGROUP)];
+                            let sem_id = const_pool[&Constant::U32(SEM_ACQUIRE_RELEASE | SEM_WORKGROUP_MEMORY)];
+                            asm.emit(OpControlBarrier, &[scope_id, scope_id, sem_id]);
+                        }
+                    },
                     Op::Spirv(_) => todo!(),
                     Op::PTX(_) => todo!(),
                     // A lane vector that reached here was kept by `devectorize`

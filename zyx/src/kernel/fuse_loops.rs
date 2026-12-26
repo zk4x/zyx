@@ -43,7 +43,7 @@ use super::autotune::Optimization;
 use crate::{
     DType, Map, Set,
     dtype::Constant,
-    kernel::{Kernel, Op, OpId, PTXOp},
+    kernel::{GPUOp, Kernel, Op, OpId, PTXOp},
 };
 
 /// One fusable pair with its split of the intervening block: `before` runs
@@ -159,7 +159,6 @@ impl Kernel {
                     Op::Barrier
                     | Op::TT(_)
                     | Op::Source(_)
-                    | Op::GPU(_)
                     | Op::Spirv(_)
                     | Op::After { .. }
                     | Op::ToDevice { .. }
@@ -167,6 +166,12 @@ impl Kernel {
                     | Op::Program { .. }
                     | Op::Kernel(_)
                     | Op::Detach { .. } => return None,
+                    Op::GPU(ref g) => match g.as_ref() {
+                        GPUOp::Shuffle { .. } | GPUOp::ShuffleXor { .. } => {}
+                        GPUOp::LocalWorkSize(_) | GPUOp::Grid(_) | GPUOp::Params(_) | GPUOp::SubgroupSync => {
+                            return None;
+                        }
+                    },
                     Op::PTX(ref p) => match p.as_ref() {
                         PTXOp::VLdMatrix { src, .. } => {
                             if !is_base(*src) {
@@ -186,16 +191,10 @@ impl Kernel {
                             }
                             writes.insert(*buf);
                         }
-                        PTXOp::Bytes(_)
-                        | PTXOp::LdMatrix { .. }
-                        | PTXOp::WarpSync
-                        | PTXOp::CvtaShared { .. }
-                        | PTXOp::SharedBase { .. } => return None,
-                        PTXOp::Prmt { .. }
-                        | PTXOp::Dp4a { .. }
-                        | PTXOp::Shfl { .. }
-                        | PTXOp::ShflXor { .. }
-                        | PTXOp::CvtRni { .. } => {}
+                        PTXOp::Bytes(_) | PTXOp::LdMatrix { .. } | PTXOp::CvtaShared { .. } | PTXOp::SharedBase { .. } => {
+                            return None;
+                        }
+                        PTXOp::Prmt { .. } | PTXOp::Dp4a { .. } | PTXOp::CvtRni { .. } => {}
                     },
                     _ => {}
                 }
@@ -321,7 +320,6 @@ impl Kernel {
                     Op::Barrier
                     | Op::TT(_)
                     | Op::Source(_)
-                    | Op::GPU(_)
                     | Op::Spirv(_)
                     | Op::After { .. }
                     | Op::ToDevice { .. }
@@ -332,6 +330,16 @@ impl Kernel {
                         straight = false;
                         break;
                     }
+                    Op::GPU(ref g) => match g.as_ref() {
+                        GPUOp::Shuffle { .. } | GPUOp::ShuffleXor { .. } => {
+                            block_reads.push(Vec::new());
+                            block_writes.push(Vec::new());
+                        }
+                        GPUOp::LocalWorkSize(_) | GPUOp::Grid(_) | GPUOp::Params(_) | GPUOp::SubgroupSync => {
+                            straight = false;
+                            break;
+                        }
+                    },
                     Op::PTX(ref p) => match p.as_ref() {
                         PTXOp::VLdMatrix { src, .. } | PTXOp::LdShared { buf: src, .. } => {
                             if !is_base(*src) {
@@ -349,19 +357,11 @@ impl Kernel {
                             block_reads.push(Vec::new());
                             block_writes.push(vec![*buf]);
                         }
-                        PTXOp::Bytes(_)
-                        | PTXOp::LdMatrix { .. }
-                        | PTXOp::WarpSync
-                        | PTXOp::CvtaShared { .. }
-                        | PTXOp::SharedBase { .. } => {
+                        PTXOp::Bytes(_) | PTXOp::LdMatrix { .. } | PTXOp::CvtaShared { .. } | PTXOp::SharedBase { .. } => {
                             straight = false;
                             break;
                         }
-                        PTXOp::Prmt { .. }
-                        | PTXOp::Dp4a { .. }
-                        | PTXOp::Shfl { .. }
-                        | PTXOp::ShflXor { .. }
-                        | PTXOp::CvtRni { .. } => {
+                        PTXOp::Prmt { .. } | PTXOp::Dp4a { .. } | PTXOp::CvtRni { .. } => {
                             block_reads.push(Vec::new());
                             block_writes.push(Vec::new());
                         }

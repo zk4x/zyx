@@ -1936,8 +1936,12 @@ impl Runtime {
         let mut progress_bar = crate::progress::ProgressBar::new(kernel_count * device_ids.len() as u64);
         for kid in kids {
             let ek = kz.jit_kernels[kid].clone();
-            let class_of = ek.stores.first().or_else(|| ek.outputs.first()).copied().unwrap_or(OpId::NULL);
-            if class_of.is_null() {
+            let output_classes: Vec<OpId> = if ek.stores.is_empty() {
+                ek.outputs.clone()
+            } else {
+                ek.stores.clone()
+            };
+            if output_classes.is_empty() {
                 continue;
             }
             let mut arg_template: Vec<LaunchArg> = Vec::new();
@@ -2126,7 +2130,9 @@ impl Runtime {
                 } else {
                     kz.push_op(Op::Stack { ops: ek.stores.clone().into_boxed_slice() })
                 };
-                kz.rt.mint_node(gid, Op::Program { inputs, outputs, info: Box::new((prog, timing)) }, class_of);
+                for &class_of in &output_classes {
+                    kz.rt.mint_node(gid, Op::Program { inputs, outputs, info: Box::new((prog, timing)) }, class_of);
+                }
                 tuned = true;
             }
             if !tuned {
@@ -2149,7 +2155,7 @@ impl Runtime {
         let relevant_classes: Set<OpId> = graph_ops.iter().chain(output_set.iter()).copied().collect();
         let mut transfer_classes: Set<OpId> = kz.graphs[gid].inputs.keys().copied().collect();
         for &cid in &relevant_classes {
-            for nid in kz.class_nodes(cid) {
+            for nid in kz.graph_class_nodes(gid, cid) {
                 match &kz.ops[nid].op {
                     Op::Program { inputs, outputs, .. } => {
                         for &stack in [inputs, outputs].iter() {
@@ -2209,7 +2215,7 @@ impl Runtime {
 
         let mut aliases: Vec<(OpId, OpId, DType, Vec<OpId>)> = Vec::new();
         for &cid in &relevant_classes {
-            for nid in kz.class_nodes(cid) {
+            for nid in kz.graph_class_nodes(gid, cid) {
                 if let Op::After { x, .. } = &kz.ops[nid].op {
                     if output_set.contains(&kz.ops[nid].class_of) || graph_ops.contains(&kz.ops[nid].class_of) {
                         let base = kz.base_leaf(*x);

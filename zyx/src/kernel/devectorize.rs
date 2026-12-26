@@ -198,7 +198,7 @@ impl Kernel {
                 Op::Loop { .. } | Op::EndLoop | Op::Barrier | Op::Copy { .. } | Op::TT(crate::kernel::TTOp::Copy { .. }) => {
                     origin.clear()
                 }
-                Op::PTX(p) if matches!(**p, PTXOp::WarpSync) => origin.clear(),
+                Op::GPU(g) if matches!(g.as_ref(), crate::kernel::GPUOp::SubgroupSync) => origin.clear(),
                 Op::Store { dst, dst_idx, src } => {
                     let dst = *dst;
                     let src = *src;

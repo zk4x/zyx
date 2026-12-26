@@ -17,7 +17,7 @@ use std::collections::BinaryHeap;
 
 use crate::{
     Map,
-    kernel::{Kernel, MemScope, Op, OpId, PTXOp, ParamKind, RangeKind, TTOp},
+    kernel::{GPUOp, Kernel, MemScope, Op, OpId, PTXOp, ParamKind, RangeKind, TTOp},
 };
 
 impl Kernel {
@@ -210,6 +210,19 @@ impl Kernel {
                     latency[i] = if matches!(self.at(*src), Op::Param { .. }) { 400 } else { 4 };
                 }
                 Op::Wmma { .. } => latency[i] = 12,
+                Op::GPU(g) => match g.as_ref() {
+                    // Launch descriptors are post-render metadata.
+                    GPUOp::LocalWorkSize(_) | GPUOp::Grid(_) | GPUOp::Params(_) => {}
+                    // A subgroup barrier orders the shared accesses around it.
+                    GPUOp::SubgroupSync => {
+                        structural[i] = true;
+                        barrier[i] = true;
+                        latency[i] = 1;
+                    }
+                    // A shuffle reads two registers and writes one: no shared
+                    // state to order against.
+                    GPUOp::Shuffle { .. } | GPUOp::ShuffleXor { .. } => latency[i] = 20,
+                },
                 // `ldmatrix` reads local storage the loop refills: pin it
                 // inside the loop exactly like a load of that storage. Its
                 // result is a fragment, so it takes a fragment slot.
@@ -224,19 +237,8 @@ impl Kernel {
                         frag_load[i] = true;
                         latency[i] = 30;
                     }
-                    // A warp barrier orders the shared accesses around it.
-                    PTXOp::WarpSync => {
-                        structural[i] = true;
-                        barrier[i] = true;
-                        latency[i] = 1;
-                    }
-                    // A shuffle reads two registers and writes one: no shared
-                    // state to order against.
-                    PTXOp::Shfl { .. }
-                    | PTXOp::ShflXor { .. }
-                    | PTXOp::CvtRni { .. }
-                    | PTXOp::Prmt { .. }
-                    | PTXOp::Dp4a { .. } => latency[i] = 20,
+                    // One register-only instruction.
+                    PTXOp::CvtRni { .. } | PTXOp::Prmt { .. } | PTXOp::Dp4a { .. } => latency[i] = 20,
                     // The shared window base and its generic-address form: one
                     // definition each, carrying no state of their own.
                     PTXOp::CvtaShared { .. } | PTXOp::SharedBase { .. } => latency[i] = 1,
@@ -349,7 +351,6 @@ impl Kernel {
                 | Op::TT(TTOp::WaitFront { .. })
                 | Op::TT(TTOp::PopFront { .. }) => {}
                 Op::Source(_)
-                | Op::GPU(_)
                 | Op::Spirv(_)
                 | Op::After { .. }
                 | Op::ToDevice { .. }
@@ -358,6 +359,20 @@ impl Kernel {
                 | Op::Kernel(_) => {
                     todo!()
                 }
+                Op::GPU(g) => match g.as_ref() {
+                    GPUOp::LocalWorkSize(_) | GPUOp::Grid(_) | GPUOp::Params(_) => {
+                        todo!("GPU launch descriptor in scheduled kernel IR")
+                    }
+                    GPUOp::Shuffle { value, lane } => {
+                        add_param!(value);
+                        add_param!(lane);
+                    }
+                    GPUOp::ShuffleXor { value, mask } => {
+                        add_param!(value);
+                        add_param!(mask);
+                    }
+                    GPUOp::SubgroupSync => {}
+                },
                 // PTX-level instruction: schedule it after the storage and
                 // index it reads.
                 Op::PTX(p) => match p.as_ref() {
@@ -367,16 +382,6 @@ impl Kernel {
                     PTXOp::VLdMatrix { src, addr, .. } => {
                         add_param!(src);
                         add_param!(addr);
-                    }
-                    // No operands: ordered by the barrier edges alone.
-                    PTXOp::WarpSync => {}
-                    PTXOp::Shfl { value, lane, .. } => {
-                        add_param!(value);
-                        add_param!(lane);
-                    }
-                    PTXOp::ShflXor { value, mask } => {
-                        add_param!(value);
-                        add_param!(mask);
                     }
                     PTXOp::CvtRni { x, .. } => add_param!(x),
                     PTXOp::Prmt { a, b, c } => {
@@ -739,6 +744,7 @@ impl Kernel {
             }
             let buf = match self.at(rest[i]) {
                 Op::Load { src, .. } => Some(*src),
+                Op::GPU(_) => continue,
                 // `ldmatrix` reads its storage like a load; the fill that
                 // writes it inside the loop makes it loop-carried.
                 Op::PTX(p) => match p.as_ref() {
@@ -750,9 +756,6 @@ impl Kernel {
                     // same rule with a wider set of candidates.
                     PTXOp::LdMatrix { .. } => None,
                     PTXOp::Bytes(_)
-                    | PTXOp::WarpSync
-                    | PTXOp::Shfl { .. }
-                    | PTXOp::ShflXor { .. }
                     | PTXOp::CvtRni { .. }
                     | PTXOp::Prmt { .. }
                     | PTXOp::Dp4a { .. }

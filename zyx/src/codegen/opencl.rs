@@ -105,7 +105,36 @@ impl Kernel {
             }
             match self.ops[op_id].op {
                 Op::Source(_) => todo!(),
-                Op::GPU(_) => todo!(),
+                Op::GPU(ref g) => match g.as_ref() {
+                    GPUOp::LocalWorkSize(_) | GPUOp::Grid(_) | GPUOp::Params(_) => {
+                        todo!("OpenCL codegen: launch descriptor in kernel body")
+                    }
+                    GPUOp::Shuffle { value, lane } => {
+                        let dtype = dtypes[&op_id].clone();
+                        let reg = new_reg(op_id, &mut reg_map, &mut registers, dtype.clone(), rcs[&op_id], loop_id);
+                        let src = get_var(*value, &constants, &indices, &reg_map, &mut registers, loop_id)?;
+                        let l = get_var(*lane, &constants, &indices, &reg_map, &mut registers, loop_id)?;
+                        if dtype.1.is_empty() {
+                            _ = writeln!(source, "{indent}r{reg} = sub_group_shuffle({src}, (uint){l});");
+                        } else {
+                            // OpenCL shuffles accept scalar types only; the
+                            // word form carries two f16 halves, so move the
+                            // 32-bit word and reinterpret it back.
+                            _ = writeln!(
+                                source,
+                                "{indent}{{ uint v{op_id} = sub_group_shuffle(*(const uint*)&{src}, (uint){l}); r{reg} = *(__private half2*)&v{op_id}; }}"
+                            );
+                        }
+                    }
+                    GPUOp::ShuffleXor { value, mask } => {
+                        let dtype = dtypes[&op_id].clone();
+                        let reg = new_reg(op_id, &mut reg_map, &mut registers, dtype, rcs[&op_id], loop_id);
+                        let src = get_var(*value, &constants, &indices, &reg_map, &mut registers, loop_id)?;
+                        let m = get_var(*mask, &constants, &indices, &reg_map, &mut registers, loop_id)?;
+                        _ = writeln!(source, "{indent}r{reg} = sub_group_shuffle_xor({src}, (uint){m});");
+                    }
+                    GPUOp::SubgroupSync => _ = writeln!(source, "{indent}sub_group_barrier(CLK_LOCAL_MEM_FENCE);"),
+                },
                 Op::Spirv(_) => todo!(),
                 Op::PTX(_) => todo!(),
                 // An address lane the device supports: the load/store covers
@@ -526,6 +555,19 @@ impl Kernel {
         }
 
         let mut pragma = String::new();
+        let needs_subgroups = self.ops_in_order().any(|op| {
+            matches!(
+                op,
+                Op::GPU(g)
+                    if matches!(
+                        g.as_ref(),
+                        GPUOp::Shuffle { .. } | GPUOp::ShuffleXor { .. } | GPUOp::SubgroupSync
+                    )
+            )
+        });
+        if needs_subgroups {
+            pragma += "#pragma OPENCL EXTENSION cl_khr_subgroups : enable\n";
+        }
         // F16 constants emit `as_half`, which needs the extension even when
         // no register is F16 (e.g. a half zero stored through a wider op).
         let has_f16_const = self.ops.values().any(|node| matches!(node.op, Op::Const(Constant::F16(_))));

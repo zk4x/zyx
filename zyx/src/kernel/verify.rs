@@ -6,7 +6,7 @@ use std::ops::RangeInclusive;
 use crate::{
     DType, Map, Set,
     dtype::Constant,
-    kernel::{BOp, IDX_T, Kernel, MemScope, Op, OpId, PTXOp, ParamKind, RangeKind, TTOp, UOp},
+    kernel::{BOp, GPUOp, IDX_T, Kernel, MemScope, Op, OpId, PTXOp, ParamKind, RangeKind, TTOp, UOp},
     shape::Dim,
 };
 
@@ -142,9 +142,6 @@ impl Kernel {
                 Op::PTX(p) => match p.as_ref() {
                     PTXOp::Bytes(_) => todo!("assembled PTX payload in kernel IR"),
                     PTXOp::VLdMatrix { .. }
-                    | PTXOp::WarpSync
-                    | PTXOp::Shfl { .. }
-                    | PTXOp::ShflXor { .. }
                     | PTXOp::CvtRni { .. }
                     | PTXOp::Prmt { .. }
                     | PTXOp::Dp4a { .. } => {}
@@ -338,7 +335,7 @@ impl Kernel {
                                 // its `a`/`b` slots itself) carries the store's
                                 // access shape whatever lanes its operands
                                 // name, so it is not held to the subset rule.
-                                let instruction = matches!(self.ops[x].op, Op::Wmma { .. } | Op::PTX(_));
+                                let instruction = matches!(self.ops[x].op, Op::Wmma { .. } | Op::PTX(_) | Op::GPU(_));
                                 // Scalar src broadcasts to any access.
                                 let mut subset = instruction || src_shape == access_shape || src_shape.is_empty();
                                 if !subset && !src_shape.is_empty() {
@@ -743,7 +740,6 @@ impl Kernel {
                 }
                 Op::Barrier => {}
                 Op::Source(_)
-                | Op::GPU(_)
                 | Op::Spirv(_)
                 | Op::After { .. }
                 | Op::ToDevice { .. }
@@ -752,6 +748,23 @@ impl Kernel {
                 | Op::Kernel(_) => {
                     todo!()
                 }
+                Op::GPU(ref g) => match g.as_ref() {
+                    GPUOp::LocalWorkSize(_) | GPUOp::Grid(_) | GPUOp::Params(_) => {
+                        todo!("GPU launch descriptor in verified kernel IR")
+                    }
+                    GPUOp::Shuffle { value, lane } => {
+                        check(op_id, *value, &stack);
+                        check(op_id, *lane, &stack);
+                        dtypes.insert(op_id, DType::F16);
+                    }
+                    GPUOp::ShuffleXor { value, mask } => {
+                        check(op_id, *value, &stack);
+                        check(op_id, *mask, &stack);
+                        let dtype = dtypes[&value];
+                        dtypes.insert(op_id, dtype);
+                    }
+                    GPUOp::SubgroupSync => {}
+                },
                 // PTX-level instruction: `ldmatrix` reads a shared storage at
                 // an index and yields `num` 32-bit fragment registers.
                 Op::PTX(ref p) => match p.as_ref() {
@@ -766,8 +779,6 @@ impl Kernel {
                         check(op_id, *addr, &stack);
                         dtypes.insert(op_id, DType::U32);
                     }
-                    // Effect only: no operands to check, no result value.
-                    PTXOp::WarpSync => {}
                     // Device-lowered PTX addresses are byte offsets, not
                     // element indices: nothing to check against the general
                     // index rules, but the result dtype each op carries is
@@ -793,19 +804,6 @@ impl Kernel {
                         check(op_id, *buf, &stack);
                         check(op_id, *addr, &stack);
                         check(op_id, *src, &stack);
-                    }
-                    // A warp-level move of one 32-bit word: both operands are
-                    // values defined before it.
-                    PTXOp::Shfl { value, lane } => {
-                        check(op_id, *value, &stack);
-                        check(op_id, *lane, &stack);
-                        dtypes.insert(op_id, DType::F16);
-                    }
-                    PTXOp::ShflXor { value, mask } => {
-                        check(op_id, *value, &stack);
-                        check(op_id, *mask, &stack);
-                        let dtype = dtypes[&value];
-                        dtypes.insert(op_id, dtype);
                     }
                     PTXOp::CvtRni { x, dtype } => {
                         check(op_id, *x, &stack);

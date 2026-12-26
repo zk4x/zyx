@@ -667,7 +667,15 @@ impl Kernel {
                 // enclosing loop is live even when its only result is that
                 // write. Without this a reduce tree whose per-level stores are
                 // `StShared` looks like a dead loop and is deleted whole.
-                Op::PTX(p) if matches!(p.as_ref(), PTXOp::StShared { .. } | PTXOp::WarpSync) => {
+                Op::PTX(p) if matches!(p.as_ref(), PTXOp::StShared { .. }) => {
+                    for delete_flag in delete_stack.iter_mut() {
+                        *delete_flag = false;
+                    }
+                    for slice in &mut ops_stack {
+                        slice.insert(op_id);
+                    }
+                }
+                Op::GPU(g) if matches!(g.as_ref(), crate::kernel::GPUOp::SubgroupSync) => {
                     for delete_flag in delete_stack.iter_mut() {
                         *delete_flag = false;
                     }
@@ -747,9 +755,12 @@ impl Kernel {
                 params.push(op_id);
                 continue;
             }
-            // Ops with no result cannot be reached through a user: a warp sync
-            // would lose its barrier, a device-lowered shared store its write.
-            if matches!(op, Op::PTX(p) if matches!(p.as_ref(), PTXOp::WarpSync | PTXOp::StShared { .. })) {
+            // Ops with no result cannot be reached through a user: a subgroup
+            // sync would lose its barrier, a device-lowered shared store its
+            // write.
+            if matches!(op, Op::GPU(g) if matches!(g.as_ref(), crate::kernel::GPUOp::SubgroupSync))
+                || matches!(op, Op::PTX(p) if matches!(p.as_ref(), PTXOp::StShared { .. }))
+            {
                 params.push(op_id);
                 continue;
             }
@@ -801,7 +812,7 @@ impl Kernel {
             // The warp barrier is the lowered form of `Op::Barrier`, so it
             // orders memory the same way.
             let is_sync = matches!(self.ops[op_id].op, Op::Barrier)
-                || matches!(&self.ops[op_id].op, Op::PTX(p) if matches!(p.as_ref(), PTXOp::WarpSync));
+                || matches!(&self.ops[op_id].op, Op::GPU(g) if matches!(g.as_ref(), crate::kernel::GPUOp::SubgroupSync));
             // Lowered shared traffic (`LdShared`/`StShared`/`ldmatrix`) and the
             // raw byte ops read or write memory exactly like `Store`/`Copy`:
             // `Op::is_effect` is the single classification. A plain `Op::Load`

@@ -1226,7 +1226,7 @@ impl Kernel {
     pub fn warp_reduce(&mut self, mut x: OpId) -> OpId {
         for m in [16u32, 8, 4, 2, 1] {
             let mask = self.const_val(m);
-            let sh = self.push_back(Op::PTX(Box::new(PTXOp::ShflXor { value: x, mask })));
+            let sh = self.push_back(Op::GPU(Box::new(GPUOp::ShuffleXor { value: x, mask })));
             x = self.add(x, sh);
         }
         x

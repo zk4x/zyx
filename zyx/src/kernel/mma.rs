@@ -36,8 +36,8 @@ use crate::{
     backend::{DeviceInfo, FragAxis, FragMap, MMAVariant},
     dtype::Constant,
     kernel::{
-        BOp, Kernel, LdMatrixDims, LdMatrixNum, LdMatrixTrans, LdMatrixType, MMADType, MemScope, Op, OpId, PTXOp, ParamKind,
-        RangeKind, autotune::Optimization, split::SplitMode,
+        BOp, GPUOp, Kernel, LdMatrixDims, LdMatrixNum, LdMatrixTrans, LdMatrixType, MMADType, MemScope, Op, OpId, PTXOp,
+        ParamKind, RangeKind, autotune::Optimization, split::SplitMode,
     },
     shape::Dim,
 };
@@ -3341,7 +3341,7 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
         let (a_slot, b_slot) = (own(kernel, per_warp), own(kernel, b_per_warp));
         let sync = |kernel: &mut Kernel| {
             if combine {
-                kernel.insert_before(t.update, Op::PTX(Box::new(PTXOp::WarpSync)));
+                kernel.insert_before(t.update, Op::GPU(Box::new(GPUOp::SubgroupSync)));
             } else {
                 kernel.insert_before(t.update, Op::Barrier);
             }
@@ -4127,7 +4127,7 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
         if wk > 1 {
             kernel.insert_before(anchor, Op::Barrier);
         } else {
-            kernel.insert_before(anchor, Op::PTX(Box::new(PTXOp::WarpSync)));
+            kernel.insert_before(anchor, Op::GPU(Box::new(GPUOp::SubgroupSync)));
         }
         let rounds = usize::try_from(rows).expect("llama epilogue: rows") / usize::from(wk);
         for epi in &t.epilogue {
@@ -6669,7 +6669,7 @@ mod tests {
         k.devectorize().expect("llama form devectorizes");
         k.verify();
         assert!(
-            k.iter_unordered().any(|(_, op)| matches!(op, Op::PTX(p) if matches!(p.as_ref(), PTXOp::WarpSync))),
+            k.iter_unordered().any(|(_, op)| matches!(op, Op::GPU(g) if matches!(g.as_ref(), GPUOp::SubgroupSync))),
             "the warp-private tile syncs its own warp"
         );
 

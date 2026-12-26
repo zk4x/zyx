@@ -15,7 +15,7 @@
 //! These optimizations reduce redundant computations and improve performance.
 
 use super::autotune::Optimization;
-use crate::kernel::{Kernel, Op, OpId, PTXOp, ParamKind};
+use crate::kernel::{GPUOp, Kernel, Op, OpId, PTXOp, ParamKind};
 use crate::{DType, Map, Set};
 
 /// Reassociate commutative operations (addition, multiplication)
@@ -59,7 +59,6 @@ impl Kernel {
             let depth = match self.ops[op_id].op {
                 Op::Reshape { .. }
                 | Op::Source(_)
-                | Op::GPU(_)
                 | Op::Spirv(_)
                 | Op::Pad { .. }
                 | Op::Permute { .. }
@@ -73,16 +72,20 @@ impl Kernel {
                 | Op::Kernel(_) => {
                     unreachable!()
                 }
+                Op::GPU(ref g) => match g.as_ref() {
+                    GPUOp::LocalWorkSize(_) | GPUOp::Grid(_) | GPUOp::Params(_) => unreachable!(),
+                    GPUOp::Shuffle { value, lane } => loop_dep[&value].max(loop_dep[&lane]),
+                    GPUOp::ShuffleXor { value, mask } => loop_dep[&value].max(loop_dep[&mask]),
+                    GPUOp::SubgroupSync => loop_depth,
+                },
                 // PTX-level instructions are real IR ops now; an assembled
                 // payload is post-render and must never appear here.
                 Op::PTX(ref p) => match p.as_ref() {
                     crate::kernel::PTXOp::Bytes(_) => unreachable!(),
-                    // Pinned where it is: a sync orders its own loop's body.
-                    crate::kernel::PTXOp::VLdMatrix { .. } | crate::kernel::PTXOp::WarpSync => loop_depth,
+                    // Pinned where it is: an ldmatrix reads its loop's tile.
+                    crate::kernel::PTXOp::VLdMatrix { .. } => loop_depth,
                     // A register move inside the loop stays there.
-                    crate::kernel::PTXOp::Shfl { .. }
-                    | crate::kernel::PTXOp::ShflXor { .. }
-                    | crate::kernel::PTXOp::CvtRni { .. }
+                    crate::kernel::PTXOp::CvtRni { .. }
                     | crate::kernel::PTXOp::Prmt { .. }
                     | crate::kernel::PTXOp::Dp4a { .. } => loop_depth,
                     // Device-lowered PTX: a shared access orders against the
@@ -170,7 +173,6 @@ impl Kernel {
                 | Op::Flip { .. }
                 | Op::Narrow { .. }
                 | Op::Source(_)
-                | Op::GPU(_)
                 | Op::Spirv(_)
                 | Op::After { .. }
                 | Op::ToDevice { .. }
@@ -179,6 +181,12 @@ impl Kernel {
                 | Op::Kernel(_) => {
                     unreachable!()
                 }
+                Op::GPU(g) => match g.as_ref() {
+                    GPUOp::LocalWorkSize(_) | GPUOp::Grid(_) | GPUOp::Params(_) => unreachable!(),
+                    GPUOp::Shuffle { value, lane } => loop_dep[value].max(loop_dep[lane]),
+                    GPUOp::ShuffleXor { value, mask } => loop_dep[value].max(loop_dep[mask]),
+                    GPUOp::SubgroupSync => loop_depth,
+                },
                 // Graph-only marker, erased at kernelization: never present.
                 Op::Detach { .. } => {
                     unreachable!()
@@ -188,9 +196,6 @@ impl Kernel {
                 Op::PTX(p) => match p.as_ref() {
                     PTXOp::Bytes(_) => unreachable!(),
                     PTXOp::VLdMatrix { src, addr, .. } => loop_dep[src].max(loop_dep[addr]),
-                    PTXOp::WarpSync => loop_depth,
-                    PTXOp::Shfl { value, lane } => loop_dep[value].max(loop_dep[lane]),
-                    PTXOp::ShflXor { value, mask } => loop_dep[value].max(loop_dep[mask]),
                     PTXOp::CvtRni { x, .. } => loop_dep[x],
                     PTXOp::Prmt { a, b, c } => loop_dep[a].max(loop_dep[b]).max(loop_dep[c]),
                     PTXOp::Dp4a { a, b, c } => loop_dep[a].max(loop_dep[b]).max(loop_dep[c]),
@@ -341,7 +346,13 @@ impl Kernel {
                             _ => unknown_effect = true,
                         },
                         Op::Load { .. } => {}
-                        Op::Source(_) | Op::GPU(_) | Op::Spirv(_) => unknown_effect = true,
+                        Op::Source(_) | Op::Spirv(_) => unknown_effect = true,
+                        Op::GPU(ref g) => match g.as_ref() {
+                            GPUOp::Shuffle { .. } | GPUOp::ShuffleXor { .. } => {}
+                            GPUOp::LocalWorkSize(_) | GPUOp::Grid(_) | GPUOp::Params(_) | GPUOp::SubgroupSync => {
+                                unknown_effect = true;
+                            }
+                        },
                         ref op if op.is_effect() => unknown_effect = true,
                         _ => {}
                     }

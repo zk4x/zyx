@@ -429,9 +429,8 @@ pub enum Op {
     // Backend specific extensions
     /// TT
     TT(TTOp),
-    /// GPU launch configuration shared by all GPU backends (CUDA, HIP,
-    /// OpenCL, Vulkan, ...). Pure value: equal contents compare equal so
-    /// CSE shares them. Void leaf, no operands. Boxed so `Op` keeps its
+    /// GPU ops shared by all GPU backends (CUDA, HIP, OpenCL, Vulkan, ...):
+    /// launch descriptors plus subgroup operations. Boxed so `Op` keeps its
     /// 24-byte budget (mirrors `Op::Kernel`).
     GPU(Box<GPUOp>),
     /// SPIR-V payload for Vulkan: compiled word stream plus
@@ -448,8 +447,8 @@ pub enum Op {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-/// GPU backend meta op: launch configuration shared by all GPU backends.
-/// Lives inside [`Op::GPU`].
+/// GPU op shared by all GPU backends: launch descriptors and subgroup
+/// operations. Lives inside [`Op::GPU`].
 pub enum GPUOp {
     /// Local work size: work-items per work-group (OpenCL/Vulkan) /
     /// threads per block (CUDA/HIP), x/y/z. Concrete by codegen time;
@@ -463,6 +462,30 @@ pub enum GPUOp {
     /// Head-order `ParamKind` per kernel param (reads vs writes split
     /// and arity check at launch). Boxed to keep `Op` in budget.
     Params(Box<[ParamKind]>),
+    /// Subgroup shuffle: every lane reads the 32-bit word held by the lane
+    /// `lane` names. Lowers to PTX `shfl.sync.idx.b32`, OpenCL
+    /// `sub_group_shuffle`, SPIR-V `OpGroupNonUniformShuffle`.
+    Shuffle {
+        /// The word to move; one 32-bit value (or two packed f16 halves).
+        value: OpId,
+        /// Source lane, per destination lane.
+        lane: OpId,
+    },
+    /// Subgroup xor shuffle: every lane reads the 32-bit word held by the
+    /// lane whose index is its own exclusive-or'ed with `mask`. Lowers to
+    /// PTX `shfl.sync.bfly.b32`, OpenCL `sub_group_shuffle_xor`, SPIR-V
+    /// `OpGroupNonUniformShuffleXor`.
+    ShuffleXor {
+        /// The word to move; one 32-bit value.
+        value: OpId,
+        /// Lane xor mask, one bit (`16`, `8`, ... `1`).
+        mask: OpId,
+    },
+    /// Subgroup barrier: the lanes of the issuing subgroup wait for each
+    /// other and their shared-memory writes become visible to the subgroup.
+    /// Lowers to PTX `bar.warp.sync 0xffffffff`, OpenCL
+    /// `sub_group_barrier(CLK_LOCAL_MEM_FENCE)`, SPIR-V `OpControlBarrier`.
+    SubgroupSync,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -673,30 +696,6 @@ pub enum PTXOp {
         addr: OpId,
         /// Stored value.
         src: OpId,
-    },
-    /// Warp-level `bar.warp.sync 0xffffffff`: the lanes of the issuing warp
-    /// wait for each other. A shared tile private to one warp needs this,
-    /// never a block-wide barrier.
-    WarpSync,
-    /// Warp-level `shfl.sync.idx.b32`: every lane reads a 32-bit word (two
-    /// f16 halves) from the lane `lane` names. This is the element exchange
-    /// a tensor-core operand needs when a thread loads a wider vector than
-    /// the instruction's per-lane slot, so the operand's halves have to be
-    /// moved between lanes rather than reloaded per slot.
-    Shfl {
-        /// The word to move; one 32-bit value (two f16 halves).
-        value: OpId,
-        /// Source lane, per destination lane.
-        lane: OpId,
-    },
-    /// Warp-level `shfl.sync.bfly.b32`: every lane reads a 32-bit word from
-    /// the lane whose index is its own exclusive-or'ed with `mask`. The
-    /// butterfly a warp sum is built from: five of them, mask 16 down to 1.
-    ShflXor {
-        /// The word to move; one 32-bit value.
-        value: OpId,
-        /// Lane xor mask, one bit (`16`, `8`, ... `1`).
-        mask: OpId,
     },
     /// `cvt.rni.<dtype>.<xtype> d, a`: round to nearest even and convert in
     /// one PTX instruction. Represents `round_neven(x)` followed by an integer
@@ -1879,10 +1878,14 @@ impl Op {
             | Op::Barrier
             | Op::Unroll { .. }
             | Op::Source(_)
-            | Op::GPU(_)
             | Op::Spirv(_)
             | Op::Kernel(_)
             | Op::Program { .. } => ParamsMut::Empty,
+            Op::GPU(g) => match g.as_mut() {
+                GPUOp::LocalWorkSize(_) | GPUOp::Grid(_) | GPUOp::Params(_) | GPUOp::SubgroupSync => ParamsMut::Empty,
+                GPUOp::Shuffle { value, lane } => ParamsMut::Two(std::iter::once(value).chain(std::iter::once(lane))),
+                GPUOp::ShuffleXor { value, mask } => ParamsMut::Two(std::iter::once(value).chain(std::iter::once(mask))),
+            },
             Op::Param { shape, .. } => {
                 // Shape is null after linearize
                 if shape.is_null() {
@@ -1951,10 +1954,8 @@ impl Op {
                 }
             }
             Op::PTX(p) => match p.as_mut() {
-                PTXOp::Bytes(_) | PTXOp::WarpSync => ParamsMut::Empty,
+                PTXOp::Bytes(_) => ParamsMut::Empty,
                 PTXOp::VLdMatrix { src, addr, .. } => ParamsMut::Two(std::iter::once(src).chain(std::iter::once(addr))),
-                PTXOp::Shfl { value, lane, .. } => ParamsMut::Two(std::iter::once(value).chain(std::iter::once(lane))),
-                PTXOp::ShflXor { value, mask } => ParamsMut::Two(std::iter::once(value).chain(std::iter::once(mask))),
                 PTXOp::CvtRni { x, .. } => ParamsMut::One(std::iter::once(x)),
                 PTXOp::Prmt { a, b, c } => {
                     ParamsMut::Three(std::iter::once(a).chain(std::iter::once(b)).chain(std::iter::once(c)))
@@ -2019,10 +2020,14 @@ impl Op {
             | Op::Barrier
             | Op::Unroll { .. }
             | Op::Source(_)
-            | Op::GPU(_)
             | Op::Spirv(_)
             | Op::Kernel(_)
             | Op::Program { .. } => None,
+            Op::GPU(g) => match g.as_ref() {
+                GPUOp::LocalWorkSize(_) | GPUOp::Grid(_) | GPUOp::Params(_) | GPUOp::SubgroupSync => None,
+                GPUOp::Shuffle { value, lane } => [*value, *lane].get(i).copied(),
+                GPUOp::ShuffleXor { value, mask } => [*value, *mask].get(i).copied(),
+            },
             Op::Param { shape, .. } => {
                 // Shape is null after linearize
                 if shape.is_null() { None } else { [*shape].get(i).copied() }
@@ -2080,10 +2085,8 @@ impl Op {
                 }
             }
             Op::PTX(p) => match p.as_ref() {
-                PTXOp::Bytes(_) | PTXOp::WarpSync => None,
+                PTXOp::Bytes(_) => None,
                 PTXOp::VLdMatrix { src, addr, .. } => [*src, *addr].get(i).copied(),
-                PTXOp::Shfl { value, lane, .. } => [*value, *lane].get(i).copied(),
-                PTXOp::ShflXor { value, mask } => [*value, *mask].get(i).copied(),
                 PTXOp::CvtRni { x, .. } => [*x].get(i).copied(),
                 PTXOp::Prmt { a, b, c } => [*a, *b, *c].get(i).copied(),
                 PTXOp::Dp4a { a, b, c } => [*a, *b, *c].get(i).copied(),
@@ -2150,6 +2153,9 @@ impl Op {
         }
         matches!(
             self,
+            Op::GPU(g) if matches!(g.as_ref(), GPUOp::SubgroupSync)
+        ) || matches!(
+            self,
             Op::PTX(p)
                 if matches!(
                     p.as_ref(),
@@ -2158,7 +2164,6 @@ impl Op {
                         | PTXOp::LdMatrix { .. }
                         | PTXOp::LdShared { .. }
                         | PTXOp::StShared { .. }
-                        | PTXOp::WarpSync
                 )
         )
     }
@@ -2243,6 +2248,17 @@ impl SerBin for GPUOp {
                 2u8.ser_bin(out);
                 ser_slice(params, out);
             }
+            GPUOp::Shuffle { value, lane } => {
+                3u8.ser_bin(out);
+                value.ser_bin(out);
+                lane.ser_bin(out);
+            }
+            GPUOp::ShuffleXor { value, mask } => {
+                4u8.ser_bin(out);
+                value.ser_bin(out);
+                mask.ser_bin(out);
+            }
+            GPUOp::SubgroupSync => 5u8.ser_bin(out),
         }
     }
 }
@@ -2254,6 +2270,9 @@ impl DeBin for GPUOp {
             0 => GPUOp::LocalWorkSize(DeBin::de_bin(offset, bytes)?),
             1 => GPUOp::Grid(DeBin::de_bin(offset, bytes)?),
             2 => GPUOp::Params(de_slice(offset, bytes)?),
+            3 => GPUOp::Shuffle { value: DeBin::de_bin(offset, bytes)?, lane: DeBin::de_bin(offset, bytes)? },
+            4 => GPUOp::ShuffleXor { value: DeBin::de_bin(offset, bytes)?, mask: DeBin::de_bin(offset, bytes)? },
+            5 => GPUOp::SubgroupSync,
             _ => return Err(bad_tag(tag, *offset)),
         };
         Ok(op)
@@ -2303,12 +2322,6 @@ impl SerBin for PTXOp {
                 src.ser_bin(out);
                 addr.ser_bin(out);
             }
-            PTXOp::WarpSync => 2u8.ser_bin(out),
-            PTXOp::Shfl { value, lane } => {
-                3u8.ser_bin(out);
-                value.ser_bin(out);
-                lane.ser_bin(out);
-            }
             PTXOp::LdMatrix { dims, num, trans, dtype, addr } => {
                 4u8.ser_bin(out);
                 dims.ser_bin(out);
@@ -2342,11 +2355,6 @@ impl SerBin for PTXOp {
                 b.ser_bin(out);
                 c.ser_bin(out);
             }
-            PTXOp::ShflXor { value, mask } => {
-                10u8.ser_bin(out);
-                value.ser_bin(out);
-                mask.ser_bin(out);
-            }
             PTXOp::Dp4a { a, b, c } => {
                 11u8.ser_bin(out);
                 a.ser_bin(out);
@@ -2375,8 +2383,6 @@ impl DeBin for PTXOp {
                 src: DeBin::de_bin(offset, bytes)?,
                 addr: DeBin::de_bin(offset, bytes)?,
             },
-            2 => PTXOp::WarpSync,
-            3 => PTXOp::Shfl { value: DeBin::de_bin(offset, bytes)?, lane: DeBin::de_bin(offset, bytes)? },
             4 => PTXOp::LdMatrix {
                 dims: DeBin::de_bin(offset, bytes)?,
                 num: DeBin::de_bin(offset, bytes)?,
@@ -2397,7 +2403,6 @@ impl DeBin for PTXOp {
                 b: DeBin::de_bin(offset, bytes)?,
                 c: DeBin::de_bin(offset, bytes)?,
             },
-            10 => PTXOp::ShflXor { value: DeBin::de_bin(offset, bytes)?, mask: DeBin::de_bin(offset, bytes)? },
             11 => PTXOp::Dp4a {
                 a: DeBin::de_bin(offset, bytes)?,
                 b: DeBin::de_bin(offset, bytes)?,

@@ -19,7 +19,7 @@
 use super::predict_cost::predict_time_us;
 use crate::{
     DType, Map, Set,
-    kernel::{IDX_T, Kernel, MemScope, Op, OpId, PTXOp, ParamKind, RangeKind},
+    kernel::{GPUOp, IDX_T, Kernel, MemScope, Op, OpId, PTXOp, ParamKind, RangeKind},
     shape::Dim,
 };
 
@@ -147,18 +147,16 @@ impl Kernel {
                 | Op::Reshape { .. }
                 | Op::Pad { .. } => todo!(),
                 Op::Reduce { .. } => true,
-                Op::Source(_) | Op::GPU(_) | Op::Spirv(_) => todo!(),
+                Op::Source(_) | Op::Spirv(_) => todo!(),
+                Op::GPU(ref g) => match g.as_ref() {
+                    GPUOp::LocalWorkSize(_) | GPUOp::Grid(_) | GPUOp::Params(_) => todo!(),
+                    GPUOp::Shuffle { .. } | GPUOp::ShuffleXor { .. } | GPUOp::SubgroupSync => false,
+                },
                 Op::PTX(ref p) => match p.as_ref() {
                     PTXOp::Bytes(_) => todo!(),
                     PTXOp::VLdMatrix { .. } => true,
-                    // Effect only.
-                    PTXOp::WarpSync => false,
                     // A register move, no memory.
-                    PTXOp::Shfl { .. }
-                    | PTXOp::ShflXor { .. }
-                    | PTXOp::CvtRni { .. }
-                    | PTXOp::Prmt { .. }
-                    | PTXOp::Dp4a { .. } => false,
+                    PTXOp::CvtRni { .. } | PTXOp::Prmt { .. } | PTXOp::Dp4a { .. } => false,
                     // The cost model runs before the device lowering: these
                     // are never priced.
                     PTXOp::LdMatrix { .. }
@@ -578,7 +576,20 @@ impl Kernel {
                 Op::Barrier => {
                     wi_barriers += loop_mult;
                 }
-                Op::Source(_) | Op::GPU(_) | Op::Spirv(_) => todo!(),
+                Op::Source(_) | Op::Spirv(_) => todo!(),
+                Op::GPU(ref g) => match g.as_ref() {
+                    GPUOp::LocalWorkSize(_) | GPUOp::Grid(_) | GPUOp::Params(_) => todo!(),
+                    // A subgroup barrier: one instruction, and a stall.
+                    GPUOp::SubgroupSync => {
+                        wi_ops += loop_mult;
+                        wi_barriers += loop_mult;
+                    }
+                    // One register-only instruction.
+                    GPUOp::Shuffle { .. } | GPUOp::ShuffleXor { .. } => {
+                        wi_ops += loop_mult;
+                        wi_compute_ops += loop_mult;
+                    }
+                },
                 Op::PTX(ref p) => match p.as_ref() {
                     PTXOp::Bytes(_) => todo!(),
                     // One shared-memory instruction per fragment bundle.
@@ -588,17 +599,8 @@ impl Kernel {
                         wi_vldmatrix_ops += loop_mult;
                         wi_vldmatrix_words += loop_mult * i64::from(num.words());
                     }
-                    // A warp-level barrier: one instruction, and a stall.
-                    PTXOp::WarpSync => {
-                        wi_ops += loop_mult;
-                        wi_barriers += loop_mult;
-                    }
                     // One register-only instruction.
-                    PTXOp::Shfl { .. }
-                    | PTXOp::ShflXor { .. }
-                    | PTXOp::CvtRni { .. }
-                    | PTXOp::Prmt { .. }
-                    | PTXOp::Dp4a { .. } => {
+                    PTXOp::CvtRni { .. } | PTXOp::Prmt { .. } | PTXOp::Dp4a { .. } => {
                         wi_ops += loop_mult;
                         wi_compute_ops += loop_mult;
                     }

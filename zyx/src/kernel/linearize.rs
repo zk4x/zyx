@@ -460,9 +460,15 @@ impl Kernel {
                     | Op::Program { .. }
                     | Op::Kernel(_)
                     | Op::TT(_)
-                    | Op::GPU(_)
                     | Op::Spirv(_)
                     | Op::PTX(_) => false,
+                    Op::GPU(g) => match g.as_ref() {
+                        crate::kernel::GPUOp::Shuffle { .. } | crate::kernel::GPUOp::ShuffleXor { .. } => slot < 2,
+                        crate::kernel::GPUOp::LocalWorkSize(_)
+                        | crate::kernel::GPUOp::Grid(_)
+                        | crate::kernel::GPUOp::Params(_)
+                        | crate::kernel::GPUOp::SubgroupSync => false,
+                    },
                 };
                 if !is_data {
                     continue;

@@ -543,7 +543,6 @@ impl Kernel {
                 // value: no dtype/shape entry. (Debug printing handles
                 // these arms without shapes.)
                 Op::Source(_)
-                | Op::GPU(_)
                 | Op::Spirv(_)
                 | Op::After { .. }
                 | Op::ToDevice { .. }
@@ -620,25 +619,6 @@ impl Kernel {
                         *rcs.entry(*addr).or_insert(0) += 1;
                         *rcs.entry(*src).or_insert(0) += 1;
                     }
-                    // Effect only: no result, no operands.
-                    PTXOp::WarpSync => {}
-                    // A moved word is two f16 halves, like one `ldmatrix`
-                    // fragment: the lanes of the moved value come first.
-                    PTXOp::Shfl { value, lane, .. } => {
-                        let mut dims = dtypes.get(value).map(|(_, dims)| dims.clone()).unwrap_or_default();
-                        dims.push(Dim::from(2));
-                        dtypes.insert(op_id, (DType::F16, dims));
-                        *rcs.entry(*value).or_insert(0) += 1;
-                        *rcs.entry(*lane).or_insert(0) += 1;
-                    }
-                    // `shfl.sync.bfly.b32` moves one 32-bit word unchanged:
-                    // the result has the moved value's own dtype and shape.
-                    PTXOp::ShflXor { value, mask } => {
-                        let dtype = dtypes.get(value).map(|(dtype, _)| *dtype).unwrap_or(DType::U32);
-                        dtypes.insert(op_id, (dtype, Vec::new()));
-                        *rcs.entry(*value).or_insert(0) += 1;
-                        *rcs.entry(*mask).or_insert(0) += 1;
-                    }
                     PTXOp::CvtRni { x, dtype } => {
                         let dims = dtypes.get(x).map(|(_, dims)| dims.clone()).unwrap_or_default();
                         dtypes.insert(op_id, (*dtype, dims));
@@ -657,6 +637,26 @@ impl Kernel {
                         for &x in [a, b, c] {
                             *rcs.entry(x).or_insert(0) += 1;
                         }
+                    }
+                },
+                // GPU launch descriptors are effect-only; subgroup
+                // operations produce the same sort of value as their PTX
+                // counterparts: a shuffle moves one 32-bit word, an indexed
+                // shuffle yields two f16 halves.
+                Op::GPU(ref g) => match g.as_ref() {
+                    GPUOp::LocalWorkSize(_) | GPUOp::Grid(_) | GPUOp::Params(_) | GPUOp::SubgroupSync => {}
+                    GPUOp::Shuffle { value, lane } => {
+                        let mut dims = dtypes.get(value).map(|(_, dims)| dims.clone()).unwrap_or_default();
+                        dims.push(Dim::from(2));
+                        dtypes.insert(op_id, (DType::F16, dims));
+                        *rcs.entry(*value).or_insert(0) += 1;
+                        *rcs.entry(*lane).or_insert(0) += 1;
+                    }
+                    GPUOp::ShuffleXor { value, mask } => {
+                        let dtype = dtypes.get(value).map(|(dtype, _)| *dtype).unwrap_or(DType::U32);
+                        dtypes.insert(op_id, (dtype, Vec::new()));
+                        *rcs.entry(*value).or_insert(0) += 1;
+                        *rcs.entry(*mask).or_insert(0) += 1;
                     }
                 },
                 // Graph-only marker, erased at kernelization: never present.
@@ -760,7 +760,7 @@ impl Kernel {
                     // A value produced by an instruction that consumes its
                     // operand lanes (the mma) carries its own access width:
                     // the store names the fragment's base, not each slot.
-                    if !dst_idx.is_null() && !matches!(self.ops[x].op, Op::TT(_) | Op::Wmma { .. } | Op::PTX(_)) {
+                    if !dst_idx.is_null() && !matches!(self.ops[x].op, Op::TT(_) | Op::Wmma { .. } | Op::PTX(_) | Op::GPU(_)) {
                         // Rank counts set dims: a lane on any axis is one,
                         // an unset (0) slot is none, so `[0, 8]` and `[8]`
                         // are the same rank.
@@ -1049,7 +1049,14 @@ impl Kernel {
         for _ in 0..250000 {
             match self.ops[op_id].op {
                 Op::Source(_) => todo!(),
-                Op::GPU(_) => todo!(),
+                Op::GPU(ref g) => match g.as_ref() {
+                    GPUOp::LocalWorkSize(_) | GPUOp::Grid(_) | GPUOp::Params(_) => {
+                        todo!("GPU launch descriptor has no result dtype")
+                    }
+                    GPUOp::Shuffle { .. } => return DType::F16,
+                    GPUOp::ShuffleXor { value, .. } => op_id = *value,
+                    GPUOp::SubgroupSync => todo!("subgroup sync has no result dtype"),
+                },
                 Op::Spirv(_) => todo!(),
                 Op::PTX(ref p) => match p.as_ref() {
                     PTXOp::Bytes(_) => todo!("assembled PTX payload has no dtype"),
@@ -1060,12 +1067,9 @@ impl Kernel {
                     PTXOp::SharedBase { .. } => return DType::U32,
                     PTXOp::LdShared { buf, .. } => op_id = *buf,
                     PTXOp::StShared { src, .. } => op_id = *src,
-                    PTXOp::Shfl { .. } => return DType::F16,
-                    PTXOp::ShflXor { value, .. } => op_id = *value,
                     PTXOp::CvtRni { dtype, .. } => return *dtype,
                     PTXOp::Prmt { .. } => return DType::U32,
                     PTXOp::Dp4a { .. } => return DType::U32,
-                    PTXOp::WarpSync => todo!("warp sync has no result dtype"),
                 },
                 Op::Const(c) => return c.dtype(),
                 Op::Param { dtype, .. } => return dtype,
@@ -2860,9 +2864,10 @@ impl Kernel {
                 Op::Index { .. } => None,
                 // A reduction is computed at launch, not folded into a length.
                 Op::Reduce { .. } => None,
-                // A PTX instruction (an `ldmatrix`, a lowered shared access) is
-                // runtime data: only its operands can be lengths.
-                Op::PTX(_) => None,
+                // A PTX or GPU instruction (an `ldmatrix`, a shuffle, a
+                // lowered shared access) is runtime data: only its operands
+                // can be lengths.
+                Op::PTX(_) | Op::GPU(_) => None,
                 ref op => todo!("{op:?}"),
             };
             values.insert(id, v);
