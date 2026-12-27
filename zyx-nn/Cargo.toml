@@ -27,4 +27,4 @@ optional = true
 py = ["dep:pyo3", "zyx/py"]
 
 [dev-dependencies]
-zyx-optim = { path = "../zyx-optim" }
+zyx-optim = { version = "0.18.0", path = "../zyx-optim" }
