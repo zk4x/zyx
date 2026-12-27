@@ -15,10 +15,12 @@ rust-version = "1.88.0"
 maintenance = { status = "actively-developed" }
 
 [dependencies]
-zyx = { version = "0.18.0", path = "../zyx" }
 syn = { version = "2", features = ["full"] }
 quote = "1"
 proc-macro2 = "1"
+
+[dev-dependencies]
+zyx = { version = "0.18.0", path = "../zyx" }
 
 [lib]
 proc-macro = true
