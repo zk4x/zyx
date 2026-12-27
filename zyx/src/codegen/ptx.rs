@@ -1626,11 +1626,12 @@ impl Kernel {
                         );
                     }
                 }
-                // Branchless select as a predicated mov-pair (tinygrad's
-                // WHERE lowers the same way): the winning arm's bits are
-                // copied, so ±inf on the dead side stays dead. The mov
-                // suffix is the register type (reg_ptx), matching the
-                // declaration; predication keeps it branchless.
+                // Branchless select. Bit-size `selp` copies the winning arm's
+                // bits, so ±inf on the dead side stays dead. (A predicated
+                // mov-pair has the same semantics, but ptxas 12.4.131 -O3
+                // miscompiles it for b16/f16 selects; -O0 is correct.)
+                // Predicates have no `selp.pred`, so they keep the
+                // predicated mov-pair.
                 Op::Select { cond, if_true, if_false } => {
                     let dtype = dtypes[&op_id].0;
                     // Per component, as `Binary`: the condition, both arms and
@@ -1669,13 +1670,20 @@ impl Kernel {
                             comp.release_reg(w);
                         }
                     } else {
-                        let mt = dtype.reg_ptx();
+                        let sel_ty = match dtype {
+                            DType::F16 | DType::BF16 | DType::U16 | DType::I16 => "b16",
+                            DType::F32 | DType::U32 | DType::I32 => "b32",
+                            DType::F64 | DType::U64 | DType::I64 => "b64",
+                            DType::Bool => "pred",
+                            DType::U8 | DType::I8 => unreachable!("8-bit select handled above"),
+                            DType::F8E4M3 | DType::F8E5M2 => todo!("PTX: fp8 select not implemented"),
+                        };
                         // The arms may carry a different dtype than the result
                         // (an f16 value selected against an f32 one). An arm
                         // whose last use is this op already has refcount 0, so
                         // `convert_value` could hand its physical slot out as
                         // the destination temp and clobber the value before
-                        // the mov reads it: pin both arms across both
+                        // the select reads it: pin both arms across both
                         // conversions.
                         let t_slot = comp.slot_of(tb);
                         let f_slot = comp.slot_of(fb);
@@ -1691,8 +1699,12 @@ impl Kernel {
                             let t = comp.convert_value(t, dtypes[&if_true].0, dtype)?;
                             let f = comp.convert_value(f, dtypes[&if_false].0, dtype)?;
                             let reg = base + component;
-                            _ = writeln!(comp.body, "{}@%r{cond} mov.{mt} %r{reg}, %r{t};", comp.indent);
-                            _ = writeln!(comp.body, "{}@!%r{cond} mov.{mt} %r{reg}, %r{f};", comp.indent);
+                            if sel_ty == "pred" {
+                                _ = writeln!(comp.body, "{}@%r{cond} mov.pred %r{reg}, %r{t};", comp.indent);
+                                _ = writeln!(comp.body, "{}@!%r{cond} mov.pred %r{reg}, %r{f};", comp.indent);
+                            } else {
+                                _ = writeln!(comp.body, "{}selp.{sel_ty} %r{reg}, %r{t}, %r{f}, %r{cond};", comp.indent);
+                            }
                         }
                         comp.registers[t_slot].1 = comp.registers[t_slot].1.saturating_sub(1);
                         comp.registers[f_slot].1 = comp.registers[f_slot].1.saturating_sub(1);
