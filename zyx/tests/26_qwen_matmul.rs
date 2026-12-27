@@ -287,13 +287,7 @@ fn qwen_ffn_gate() -> Result<(), ZyxError> {
     // queue of launches. The values come from a copy compiled on its own.
     let scratch = Tensor::zeros([M, N], DType::F32).to(dev)?;
     let values = k.clone();
-    let (_winner, nanos) = BeamSearch::new().run(
-        [k],
-        &[q8_t, sa_t, &w_code_t, &w_scale_t, &scratch],
-        &[],
-        |_| {},
-        |_| 0,
-    )?;
+    let (_winner, nanos) = BeamSearch::new().run([k], &[q8_t, sa_t, &w_code_t, &w_scale_t, &scratch], &[], |_| {}, |_| 0)?;
     let compiled = values.compile()?;
     let out = compiled.forward(&[q8_t, sa_t, &w_code_t, &w_scale_t], vec![[M, N]])?.pop().unwrap();
     let got: Vec<f32> = out.try_into()?;
@@ -302,11 +296,7 @@ fn qwen_ffn_gate() -> Result<(), ZyxError> {
     let flop = 2.0 * (M * N * K) as f64;
     // The packed operands: the activations are int8 with one f32 scale per 32,
     // the weight is int8 with one f32 scale per 32, plus the f32 output.
-    let bytes = (M * K) as f64
-        + (M * KGROUP) as f64 * 4.0
-        + (N * K) as f64
-        + (N * KGROUP) as f64 * 4.0
-        + (M * N) as f64 * 4.0;
+    let bytes = (M * K) as f64 + (M * KGROUP) as f64 * 4.0 + (N * K) as f64 + (N * KGROUP) as f64 * 4.0 + (M * N) as f64 * 4.0;
     println!(
         "qwen ffn_gate {M}x{K}x{N}: {:.4} ms, {:.2} GFLOP/s, {:.1} GB/s (grouped wmma)",
         nanos * 1e-6,

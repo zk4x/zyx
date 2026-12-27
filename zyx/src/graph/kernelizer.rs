@@ -767,7 +767,8 @@ impl Kernelizer<'_> {
                             // slice, never on the kernel's contents.
                             let dst_kernel = self.jit_kernels[dst_kid].kernel.clone();
                             let dst_loads = self.jit_kernels[dst_kid].loads.clone();
-                            let is_var_class = |g: &Self, c: OpId| matches!(&g.ops[c].op, Op::Param { kind: ParamKind::Variable, .. });
+                            let is_var_class =
+                                |g: &Self, c: OpId| matches!(&g.ops[c].op, Op::Param { kind: ParamKind::Variable, .. });
 
                             // Backtrace to dst's base param: the op the store writes
                             // through, whatever else the slice computes around it.

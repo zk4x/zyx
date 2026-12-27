@@ -320,13 +320,8 @@ fn build_quantize_kernel(kz: &Kernelizer<'_>, m: QuantizeMatch) -> Option<JitKer
     let in_dtype = kz.class_dtype(m.input);
     let code_dtype = kz.class_dtype(m.output_code);
     let scale_dtype = kz.class_dtype(m.output_scale);
-    let x_param = kernel.push_back(Op::Param {
-        dtype: in_dtype,
-        kind: ParamKind::Global,
-        shape: OpId::NULL,
-        id: m.input.0 + 1,
-        bounds: 0,
-    });
+    let x_param =
+        kernel.push_back(Op::Param { dtype: in_dtype, kind: ParamKind::Global, shape: OpId::NULL, id: m.input.0 + 1, bounds: 0 });
     loads.push(m.input);
     let code_param = kernel.push_back(Op::Param {
         dtype: code_dtype,
@@ -353,9 +348,7 @@ fn build_quantize_kernel(kz: &Kernelizer<'_>, m: QuantizeMatch) -> Option<JitKer
             Op::Bitcast { x, dtype } => kernel.bitcast(*map.get(x)?, *dtype),
             Op::Unary { x, uop } => kernel.unary(*map.get(x)?, *uop),
             Op::Binary { x, y, bop } => kernel.binary(*map.get(x)?, *map.get(y)?, *bop),
-            Op::Select { cond, if_true, if_false } => {
-                kernel.select(*map.get(cond)?, *map.get(if_true)?, *map.get(if_false)?)
-            }
+            Op::Select { cond, if_true, if_false } => kernel.select(*map.get(cond)?, *map.get(if_true)?, *map.get(if_false)?),
             Op::Stack { ops } => {
                 let os: Vec<OpId> = ops.iter().map(|o| map.get(o).copied()).collect::<Option<_>>()?;
                 kernel.stack(&os)

@@ -196,14 +196,15 @@ impl Kernel {
                     // broadcasts it over a lane-shaped index, so a vector
                     // access is guarded by the same instruction.
                     if let Op::Load { src, src_idx: load_idx } = self.ops[op_id].op.clone()
-                        && self.depends_on(load_idx, axis, &mut Set::default()) {
-                            let cond = self.insert_before(op_id, Op::Binary { x: axis, y: limit, bop: BOp::Cmplt });
-                            let zero = self.insert_before(op_id, Op::Const(Constant::idx(0)));
-                            let safe_idx = self.insert_before(op_id, Op::Select { cond, if_true: load_idx, if_false: zero });
-                            let safe_load = self.insert_before(op_id, Op::Load { src, src_idx: safe_idx });
-                            guarded.insert(op_id, safe_load);
-                            replaced.push(op_id);
-                        }
+                        && self.depends_on(load_idx, axis, &mut Set::default())
+                    {
+                        let cond = self.insert_before(op_id, Op::Binary { x: axis, y: limit, bop: BOp::Cmplt });
+                        let zero = self.insert_before(op_id, Op::Const(Constant::idx(0)));
+                        let safe_idx = self.insert_before(op_id, Op::Select { cond, if_true: load_idx, if_false: zero });
+                        let safe_load = self.insert_before(op_id, Op::Load { src, src_idx: safe_idx });
+                        guarded.insert(op_id, safe_load);
+                        replaced.push(op_id);
+                    }
 
                     op_id = next;
                 }

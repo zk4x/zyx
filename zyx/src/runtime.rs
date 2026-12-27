@@ -2346,10 +2346,11 @@ impl Runtime {
         for &cid in &relevant_classes {
             for nid in kz.graph_class_nodes(gid, cid) {
                 if let Op::After { x, .. } = &kz.ops[nid].op
-                    && (output_set.contains(&kz.ops[nid].class_of) || graph_ops.contains(&kz.ops[nid].class_of)) {
-                        let base = kz.base_leaf(*x);
-                        aliases.push((nid, base, kz.class_dtype(nid), kz.class_shape(nid)));
-                    }
+                    && (output_set.contains(&kz.ops[nid].class_of) || graph_ops.contains(&kz.ops[nid].class_of))
+                {
+                    let base = kz.base_leaf(*x);
+                    aliases.push((nid, base, kz.class_dtype(nid), kz.class_shape(nid)));
+                }
             }
         }
 
@@ -2357,12 +2358,12 @@ impl Runtime {
         for &nid in &nodes {
             if let Op::Program { outputs, ref info, .. } = kz.ops[nid].op
                 && !outputs.is_null()
-                    && let Op::Stack { ops } = &kz.ops[outputs].op
-                {
-                    for &oc in ops {
-                        store_pool.insert(oc, info.0.dev.pool());
-                    }
+                && let Op::Stack { ops } = &kz.ops[outputs].op
+            {
+                for &oc in ops {
+                    store_pool.insert(oc, info.0.dev.pool());
                 }
+            }
         }
         let mut queue = CmdQueue::new();
         let mut leaf_copy: Map<OpId, OpId> = Map::default();
@@ -2423,8 +2424,7 @@ impl Runtime {
         let outputs_set: Set<OpId> = output_set.iter().copied().collect();
         let mut schedule_outputs = outputs_set.clone();
         for &(class, to, _, _) in &aliases {
-            if kz.graphs[gid].inputs.contains_key(&to) && store_pool.get(&class).is_some_and(|p| leaf_pools.get(&to) != Some(p))
-            {
+            if kz.graphs[gid].inputs.contains_key(&to) && store_pool.get(&class).is_some_and(|p| leaf_pools.get(&to) != Some(p)) {
                 schedule_outputs.insert(class);
             }
         }

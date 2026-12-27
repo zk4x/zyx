@@ -105,22 +105,18 @@ pub(super) fn copy(src: &Placement, dst: &Placement, bytes: Dim) -> Result<(), B
         Pool::Vulkan(id) => {
             let vk = super::vulkan::pool(id)?;
             let mut vpool = super::lock(Pool::Vulkan(id), vk);
-            vpool.pool_to_host_at(
-                src_shard.chunk,
-                src_shard.offset,
-                unsafe { std::slice::from_raw_parts_mut(dst_ptr, bytes as usize) },
-            )?;
+            vpool.pool_to_host_at(src_shard.chunk, src_shard.offset, unsafe {
+                std::slice::from_raw_parts_mut(dst_ptr, bytes as usize)
+            })?;
         }
         #[cfg(feature = "wgpu")]
         Pool::WGPU(id) => {
             super::wgpu::flush_pending(id)?;
             let wgpu = super::wgpu::pool(id)?;
             let mut wp = super::lock(src_shard.pool, wgpu);
-            wp.pool_to_host_at(
-                src_shard.chunk,
-                src_shard.offset,
-                unsafe { std::slice::from_raw_parts_mut(dst_ptr, bytes as usize) },
-            )?;
+            wp.pool_to_host_at(src_shard.chunk, src_shard.offset, unsafe {
+                std::slice::from_raw_parts_mut(dst_ptr, bytes as usize)
+            })?;
         }
     }
     Ok(())

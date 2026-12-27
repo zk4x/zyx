@@ -2659,7 +2659,7 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                                                     vkCmdPushConstants,
                                                     vkCmdBindDescriptorSets,
                                                     vkCmdDispatch,
-                                vkCmdPipelineBarrier,
+                                                    vkCmdPipelineBarrier,
                                                     vkCreateFence,
                                                     vkQueueSubmit,
                                                 )
@@ -2725,7 +2725,7 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                                     vkCmdPushConstants,
                                     vkCmdBindDescriptorSets,
                                     vkCmdDispatch,
-                                vkCmdPipelineBarrier,
+                                    vkCmdPipelineBarrier,
                                     vkCreateFence,
                                     vkQueueSubmit,
                                 )?;

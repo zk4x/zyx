@@ -349,7 +349,11 @@ impl Kernel {
         for (binding, &(op, dt, _)) in globals.iter().enumerate() {
             let read_only = global_read_only[&op];
             let atomic_elem = !read_only && matches!(dt, DType::Bool | DType::I8 | DType::I16 | DType::U8 | DType::U16);
-            let elem = if atomic_elem { "atomic<u32>" } else { wgsl_buffer_element(dt)? };
+            let elem = if atomic_elem {
+                "atomic<u32>"
+            } else {
+                wgsl_buffer_element(dt)?
+            };
             let access = if read_only { "read" } else { "read_write" };
             let _ = writeln!(shader, "@group(0) @binding({binding}) var<storage, {access}> p{binding}: array<{elem}>;");
             buffer_names.insert(op, format!("p{binding}"));
@@ -587,10 +591,7 @@ impl Kernel {
                                 let _ = writeln!(shader, "{ind}let v{op_id}: {ty} = {w};");
                             }
                             Some(DType::U8) => {
-                                let _ = writeln!(
-                                    shader,
-                                    "{ind}let v{op_id}: {ty} = (({byte_word} >> ({byte_shift})) & 0xffu);"
-                                );
+                                let _ = writeln!(shader, "{ind}let v{op_id}: {ty} = (({byte_word} >> ({byte_shift})) & 0xffu);");
                             }
                             Some(DType::I8) => {
                                 let _ = writeln!(
@@ -600,10 +601,8 @@ impl Kernel {
                                 );
                             }
                             Some(DType::U16) => {
-                                let _ = writeln!(
-                                    shader,
-                                    "{ind}let v{op_id}: {ty} = (({half_word} >> ({half_shift})) & 0xffffu);"
-                                );
+                                let _ =
+                                    writeln!(shader, "{ind}let v{op_id}: {ty} = (({half_word} >> ({half_shift})) & 0xffffu);");
                             }
                             Some(DType::I16) => {
                                 let _ = writeln!(
@@ -733,7 +732,11 @@ impl Kernel {
                             typed_one(&dst_ty, dst_dt.is_float(), true)
                         )
                     } else if matches!(src_dt, DType::U16 | DType::I16) && dst_dt == DType::F16 {
-                        let word = if src_ty == "u32" { format!("v{x}") } else { format!("bitcast<u32>(v{x})") };
+                        let word = if src_ty == "u32" {
+                            format!("v{x}")
+                        } else {
+                            format!("bitcast<u32>(v{x})")
+                        };
                         let _ = writeln!(
                             shader,
                             "{ind}let b{op_id}: f32 = unpack2x16float({word})[0];\n\
@@ -746,12 +749,20 @@ impl Kernel {
                             shader,
                             "{ind}let p{op_id}: u32 = pack2x16float(vec2<f32>(f32(v{x}), 0.0));\n\
                              {ind}let v{op_id}: {dst_ty} = {};",
-                            if dst_dt == DType::U16 { format!("p{op_id}") } else { format!("bitcast<i32>(p{op_id})") }
+                            if dst_dt == DType::U16 {
+                                format!("p{op_id}")
+                            } else {
+                                format!("bitcast<i32>(p{op_id})")
+                            }
                         );
                         op_id = self.next_op(op_id);
                         continue;
                     } else if matches!(dst_dt, DType::I8 | DType::I16 | DType::U8 | DType::U16) {
-                        let bits = if src_ty == "u32" { format!("v{x}") } else { format!("bitcast<u32>(v{x})") };
+                        let bits = if src_ty == "u32" {
+                            format!("v{x}")
+                        } else {
+                            format!("bitcast<u32>(v{x})")
+                        };
                         match dst_dt {
                             DType::I8 => format!("(bitcast<i32>({bits} << 24u) >> 24)"),
                             DType::I16 => format!("(bitcast<i32>({bits} << 16u) >> 16)"),
@@ -795,8 +806,7 @@ impl Kernel {
                     }
                     let xs = format!("v{x}");
                     let ys = format!("v{y}");
-                    let f16_round = res_dt == DType::F16
-                        && matches!(bop, BOp::Add | BOp::Sub | BOp::Mul | BOp::Div);
+                    let f16_round = res_dt == DType::F16 && matches!(bop, BOp::Add | BOp::Sub | BOp::Mul | BOp::Div);
                     let (xs, ys) = if f16_round {
                         (format!("f32({xs})"), format!("f32({ys})"))
                     } else {
@@ -829,7 +839,11 @@ impl Kernel {
                             format!("{xs} {op} {amount}")
                         }
                     };
-                    let expr = if f16_round { format!("{ty}(quantizeToF16({expr}))") } else { expr };
+                    let expr = if f16_round {
+                        format!("{ty}(quantizeToF16({expr}))")
+                    } else {
+                        expr
+                    };
                     let _ = writeln!(shader, "{ind}let v{op_id}: {ty} = {expr};");
                 }
                 Op::Range { axis, kind } => {
@@ -839,10 +853,7 @@ impl Kernel {
                         && axis == 0
                         && let Some((grid_x, _)) = grid_wrap
                     {
-                        let _ = writeln!(
-                            shader,
-                            "{ind}let v{op_id}: {ty} = {ty}(gid.x + gid.y * {grid_x}u);"
-                        );
+                        let _ = writeln!(shader, "{ind}let v{op_id}: {ty} = {ty}(gid.x + gid.y * {grid_x}u);");
                         op_id = self.next_op(op_id);
                         continue;
                     }

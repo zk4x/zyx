@@ -415,9 +415,10 @@ fn match_acc_loop(
             continue;
         };
         if let Some(site) = parse_sum_store(kernel, id, max.max_acc, max.score, &loop_map, order, max_span.end, acc_span.header)
-            && sum_site.replace(site).is_some() {
-                return None;
-            }
+            && sum_site.replace(site).is_some()
+        {
+            return None;
+        }
     }
     let mut acc = sum_site?;
 
@@ -518,9 +519,10 @@ fn match_acc_loop(
             }
             if let Some((out_acc, _, _)) = acc.out
                 && *dst == out_acc
-                && !is_const_zero(kernel, *src) {
-                    return None;
-                }
+                && !is_const_zero(kernel, *src)
+            {
+                return None;
+            }
         }
     }
     if !sum_init {

@@ -241,17 +241,15 @@ fn naive_matvec(dev: Dev, n: i64, k: i64) -> Kernel {
 
 #[test]
 fn naive_decode_gate() -> Result<(), ZyxError> {
-    let Some(dev) =
-        Dev::all().into_iter().find(|d| {
-            !matches!(d, Dev::C | Dev::Host)
-                && d.info().ok().is_some_and(|i| {
-                    i.supports_dtype(DType::F16).any()
-                        && i.supports_dtype(DType::U8).any()
-                        && i.supports_dtype(DType::U16).any()
-                        && i.supports_dtype(DType::I8).any()
-                })
-        })
-    else {
+    let Some(dev) = Dev::all().into_iter().find(|d| {
+        !matches!(d, Dev::C | Dev::Host)
+            && d.info().ok().is_some_and(|i| {
+                i.supports_dtype(DType::F16).any()
+                    && i.supports_dtype(DType::U8).any()
+                    && i.supports_dtype(DType::U16).any()
+                    && i.supports_dtype(DType::I8).any()
+            })
+    }) else {
         return Ok(());
     };
     const N: i64 = FFN;
@@ -382,17 +380,15 @@ fn q8_1_host(x: &[f32]) -> (Vec<i8>, Vec<u32>) {
 
 #[test]
 fn q8_1_quantize_matches_llama() -> Result<(), ZyxError> {
-    let Some(dev) =
-        Dev::all().into_iter().find(|d| {
-            !matches!(d, Dev::C | Dev::Host)
-                && d.info().ok().is_some_and(|i| {
-                    i.supports_dtype(DType::F16).any()
-                        && i.supports_dtype(DType::U8).any()
-                        && i.supports_dtype(DType::U16).any()
-                        && i.supports_dtype(DType::I8).any()
-                })
-        })
-    else {
+    let Some(dev) = Dev::all().into_iter().find(|d| {
+        !matches!(d, Dev::C | Dev::Host)
+            && d.info().ok().is_some_and(|i| {
+                i.supports_dtype(DType::F16).any()
+                    && i.supports_dtype(DType::U8).any()
+                    && i.supports_dtype(DType::U16).any()
+                    && i.supports_dtype(DType::I8).any()
+            })
+    }) else {
         return Ok(());
     };
     const K: i64 = HIDDEN;
@@ -624,17 +620,15 @@ fn vec_dot_ref(raw: &[u8], payload: &[i8], ds: &[u32], row: i64, k: i64) -> f32 
 
 #[test]
 fn fast_decode_gate() -> Result<(), ZyxError> {
-    let Some(dev) =
-        Dev::all().into_iter().find(|d| {
-            !matches!(d, Dev::C | Dev::Host)
-                && d.info().ok().is_some_and(|i| {
-                    i.supports_dtype(DType::F16).any()
-                        && i.supports_dtype(DType::U8).any()
-                        && i.supports_dtype(DType::U16).any()
-                        && i.supports_dtype(DType::I8).any()
-                })
-        })
-    else {
+    let Some(dev) = Dev::all().into_iter().find(|d| {
+        !matches!(d, Dev::C | Dev::Host)
+            && d.info().ok().is_some_and(|i| {
+                i.supports_dtype(DType::F16).any()
+                    && i.supports_dtype(DType::U8).any()
+                    && i.supports_dtype(DType::U16).any()
+                    && i.supports_dtype(DType::I8).any()
+            })
+    }) else {
         return Ok(());
     };
     const N: i64 = FFN;
@@ -645,8 +639,12 @@ fn fast_decode_gate() -> Result<(), ZyxError> {
         let x: Vec<f32> = (0..K).map(|i| ((i * 29 % 197) as f32 - 98.0) / 131.0).collect();
         q8_1_host(&x)
     };
-    let a32: Vec<u32> =
-        payload.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8])).collect();
+    let a32: Vec<u32> = payload
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes([c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8]))
+        .collect();
 
     let a8: Tensor = Tensor::from_vec(a32, [K / 4])?.to(dev)?;
     let ds: Tensor = Tensor::from_vec(ds_host.clone(), [K / QK])?.to(dev)?;
@@ -790,17 +788,15 @@ fn naive_int8_matvec(dev: Dev, n: i64, k: i64) -> Kernel {
 /// the q8_1 operands built on the host: the fast kernel per shape.
 #[test]
 fn fast_all_projections() -> Result<(), ZyxError> {
-    let Some(dev) =
-        Dev::all().into_iter().find(|d| {
-            !matches!(d, Dev::C | Dev::Host)
-                && d.info().ok().is_some_and(|i| {
-                    i.supports_dtype(DType::F16).any()
-                        && i.supports_dtype(DType::U8).any()
-                        && i.supports_dtype(DType::U16).any()
-                        && i.supports_dtype(DType::I8).any()
-                })
-        })
-    else {
+    let Some(dev) = Dev::all().into_iter().find(|d| {
+        !matches!(d, Dev::C | Dev::Host)
+            && d.info().ok().is_some_and(|i| {
+                i.supports_dtype(DType::F16).any()
+                    && i.supports_dtype(DType::U8).any()
+                    && i.supports_dtype(DType::U16).any()
+                    && i.supports_dtype(DType::I8).any()
+            })
+    }) else {
         return Ok(());
     };
     for (name, n, k) in [
@@ -815,8 +811,12 @@ fn fast_all_projections() -> Result<(), ZyxError> {
         let w: Tensor = Tensor::zeros([n * k / WBLOCK * WWORDS], DType::U16).to(dev)?;
         let kk = usize::try_from(k).unwrap();
         let (payload, ds_host) = q8_1_host(&vec![0.25f32; kk]);
-        let a32: Vec<u32> =
-            payload.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8])).collect();
+        let a32: Vec<u32> = payload
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes([c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8]))
+            .collect();
         let a8: Tensor = Tensor::from_vec(a32, [k / 4])?.to(dev)?;
         let ds: Tensor = Tensor::from_vec(ds_host, [k / QK])?.to(dev)?;
         let out: Tensor = Tensor::zeros([n], DType::F32).to(dev)?;
@@ -838,17 +838,15 @@ fn fast_all_projections() -> Result<(), ZyxError> {
 fn pass_generates_fast_matvec() -> Result<(), ZyxError> {
     use zyx::kernel::PTXOp;
 
-    let Some(dev) =
-        Dev::all().into_iter().find(|d| {
-            !matches!(d, Dev::C | Dev::Host)
-                && d.info().ok().is_some_and(|i| {
-                    i.supports_dtype(DType::F16).any()
-                        && i.supports_dtype(DType::U8).any()
-                        && i.supports_dtype(DType::U16).any()
-                        && i.supports_dtype(DType::I8).any()
-                })
-        })
-    else {
+    let Some(dev) = Dev::all().into_iter().find(|d| {
+        !matches!(d, Dev::C | Dev::Host)
+            && d.info().ok().is_some_and(|i| {
+                i.supports_dtype(DType::F16).any()
+                    && i.supports_dtype(DType::U8).any()
+                    && i.supports_dtype(DType::U16).any()
+                    && i.supports_dtype(DType::I8).any()
+            })
+    }) else {
         return Ok(());
     };
     const N: i64 = FFN;
@@ -859,8 +857,12 @@ fn pass_generates_fast_matvec() -> Result<(), ZyxError> {
         let x: Vec<f32> = (0..K).map(|i| ((i * 53 % 181) as f32 - 90.0) / 113.0).collect();
         q8_1_host(&x)
     };
-    let a32: Vec<u32> =
-        payload.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8])).collect();
+    let a32: Vec<u32> = payload
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes([c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8]))
+        .collect();
     let a8: Tensor = Tensor::from_vec(a32, [K / 4])?.to(dev)?;
     let ds: Tensor = Tensor::from_vec(ds_host.clone(), [K / QK])?.to(dev)?;
     let w: Tensor = Tensor::from_vec(pq2_words(&raw), [N * K / WBLOCK * WWORDS])?.to(dev)?;

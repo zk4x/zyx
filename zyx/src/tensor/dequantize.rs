@@ -19,9 +19,7 @@ use crate::{DType, QDType, Tensor, ZyxError};
 
 /// Nibble lookup values for [`QDType::IQ4_NL`] and [`QDType::IQ4_XS`]
 /// (`kvalues` in `gguf-py`).
-const KVALUES_IQ4NL: [i8; 16] = [
-    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
-];
+const KVALUES_IQ4NL: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
 
 /// Sign bytes for the IQ2/IQ3 family (`ksigns` in `gguf-py`).
 const KSIGNS_HEX: &str = concat!(
@@ -522,9 +520,7 @@ fn is_affine(q: QDType) -> bool {
 impl Tensor {
     fn dequantize_blocks_check(&self, q: QDType, what: &str) -> Result<(), ZyxError> {
         if self.dtype() != DType::U8 {
-            return Err(ZyxError::dtype_error(
-                format!("{what}: expected U8 blocks for {q}, got {}", self.dtype()).into(),
-            ));
+            return Err(ZyxError::dtype_error(format!("{what}: expected U8 blocks for {q}, got {}", self.dtype()).into()));
         }
         let shape = self.resolve_shape();
         if shape.len() != 2 || shape[1] != q.block_bytes() {
@@ -549,9 +545,7 @@ impl Tensor {
     pub fn dequantize_parts(&self, q: QDType) -> Result<(Tensor, Tensor), ZyxError> {
         self.dequantize_blocks_check(q, "dequantize_parts")?;
         if is_affine(q) {
-            return Err(ZyxError::dtype_error(
-                format!("dequantize_parts: {q} is affine; use dequantize_parts_offset").into(),
-            ));
+            return Err(ZyxError::dtype_error(format!("dequantize_parts: {q} is affine; use dequantize_parts_offset").into()));
         }
         let (code, scale) = match q {
             QDType::Q4_0 => parts_q4_0(self)?,
@@ -626,11 +620,7 @@ impl Tensor {
             | QDType::PTQ1_0 => unreachable!("non-affine formats are rejected above"),
         };
         let (groups, _) = part_layout(q);
-        Ok((
-            code.reshape([-1i64, q.elems_per_block()])?,
-            scale.reshape([-1i64, groups])?,
-            offset.reshape([-1i64, groups])?,
-        ))
+        Ok((code.reshape([-1i64, q.elems_per_block()])?, scale.reshape([-1i64, groups])?, offset.reshape([-1i64, groups])?))
     }
 
     /// Dequantizes GGUF super-blocks to a flat dense float tensor with plain
@@ -653,9 +643,7 @@ impl Tensor {
     pub fn dequantize_dense(&self, q: QDType, dtype: DType) -> Result<Tensor, ZyxError> {
         self.dequantize_blocks_check(q, "dequantize_dense")?;
         if !matches!(dtype, DType::F32 | DType::F16 | DType::BF16) {
-            return Err(ZyxError::dtype_error(
-                format!("dequantize_dense: output dtype must be a float, got {dtype}").into(),
-            ));
+            return Err(ZyxError::dtype_error(format!("dequantize_dense: output dtype must be a float, got {dtype}").into()));
         }
         let (groups, width) = part_layout(q);
         let (code, scale, offset) = if is_affine(q) {
@@ -813,11 +801,12 @@ fn parts_iq2_xxs(blocks: &Tensor) -> Result<(Tensor, Tensor), ZyxError> {
     let grid = grid_tensor(IQ2_XXS_HEX, 2, &[8, 25, 43], 256, 8)?;
     let ksigns = Tensor::from(hex_bytes(KSIGNS_HEX)?);
     let hi = Tensor::cat(&(0..8).map(|p| u32le(blocks, 6 + 8 * p)).collect::<Result<Vec<_>, ZyxError>>()?, 1)?;
-    let scale = d.unsqueeze(2)? * (Tensor::from(0.5f32) + ((hi.clone() >> 28u32) & 15u32).cast(DType::F32)).unsqueeze(2)? * 0.25f32;
+    let scale =
+        d.unsqueeze(2)? * (Tensor::from(0.5f32) + ((hi.clone() >> 28u32) & 15u32).cast(DType::F32)).unsqueeze(2)? * 0.25f32;
     let s_idx = ((hi.unsqueeze(2)? >> Tensor::from([0u32, 7, 14, 21])) & 127u32).cast(DType::U8);
     let idx = col(blocks, 2, 64)?.reshape([-1i64, 8, 8])?.narrow(2, 0i64, 4i64)?.flatten(1..)?;
-    let code = lut_row(&grid, &idx, 8)?.reshape([-1i64, 256])?
-        * sign_bits(&lut_row(&ksigns, &s_idx, 1)?)?.reshape([-1i64, 256])?;
+    let code =
+        lut_row(&grid, &idx, 8)?.reshape([-1i64, 256])? * sign_bits(&lut_row(&ksigns, &s_idx, 1)?)?.reshape([-1i64, 256])?;
     Ok((code, scale))
 }
 

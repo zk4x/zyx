@@ -1161,92 +1161,94 @@ fn spawn_worker(
                         // dimensions unchanged, so the captured layout only
                         // needs fresh output allocations and the variable
                         // upload (plus any changed dynamic grid).
-                        if !dry_run && let Some(g) = cached.as_deref_mut()
-                            && g.bound == bound && g.resolved_dims == dims {
-                                let mut fast_fresh: Vec<(OpId, ChunkId, usize)> = Vec::new();
-                                let mut layout_matches = true;
-                                for item in &g.layout {
-                                    if let LayoutItem::Output { slot, dtype, dims: odims, dead: false } = item {
-                                        let bytes =
-                                            odims.iter().map(|d| dims_map[d]).fold(dtype.bit_size() as i64 / 8, |a, b| a * b);
-                                        if bytes < 0 {
-                                            for &(_, prev, _) in &fast_fresh {
-                                                chunks.release(prev);
-                                            }
-                                            return Err(BackendError {
-                                                status: ErrorStatus::MemoryAllocation,
-                                                context: format!("replay allocated negative bytes for {slot:?}").into(),
-                                            });
+                        if !dry_run
+                            && let Some(g) = cached.as_deref_mut()
+                            && g.bound == bound
+                            && g.resolved_dims == dims
+                        {
+                            let mut fast_fresh: Vec<(OpId, ChunkId, usize)> = Vec::new();
+                            let mut layout_matches = true;
+                            for item in &g.layout {
+                                if let LayoutItem::Output { slot, dtype, dims: odims, dead: false } = item {
+                                    let bytes = odims.iter().map(|d| dims_map[d]).fold(dtype.bit_size() as i64 / 8, |a, b| a * b);
+                                    if bytes < 0 {
+                                        for &(_, prev, _) in &fast_fresh {
+                                            chunks.release(prev);
                                         }
-                                        let id = chunks.allocate(&mut mem_ctx, bytes)?;
-                                        if g.regions.get(slot) != Some(&(id, 0)) {
-                                            chunks.release(id);
-                                            for &(_, prev, _) in &fast_fresh {
-                                                chunks.release(prev);
-                                            }
-                                            layout_matches = false;
-                                            break;
+                                        return Err(BackendError {
+                                            status: ErrorStatus::MemoryAllocation,
+                                            context: format!("replay allocated negative bytes for {slot:?}").into(),
+                                        });
+                                    }
+                                    let id = chunks.allocate(&mut mem_ctx, bytes)?;
+                                    if g.regions.get(slot) != Some(&(id, 0)) {
+                                        chunks.release(id);
+                                        for &(_, prev, _) in &fast_fresh {
+                                            chunks.release(prev);
                                         }
-                                        fast_fresh.push((*slot, id, bytes as usize));
+                                        layout_matches = false;
+                                        break;
                                     }
-                                }
-                                if layout_matches {
-                                    if !g.var_host.is_empty() {
-                                        let packed = pack_vars(&mut g.var_host, &g.var_slots)?;
-                                        debug_assert_eq!(packed, g.var_slots.len());
-                                        unsafe {
-                                            (cuMemcpyHtoDAsync)(
-                                                g.var_device,
-                                                g.var_host.as_ptr().cast(),
-                                                g.var_host.len(),
-                                                streams[0].stream,
-                                            )
-                                        }
-                                        .check(ErrorStatus::KernelLaunch)?;
-                                    }
-                                    let mut dirty_nodes: Vec<usize> = Vec::new();
-                                    for &idx in &g.dynamic_launches {
-                                        let program = g.launches[idx].program;
-                                        let (grid, _) = geometry_of(program.program_id, &g.launches[idx].grid_args)?;
-                                        if grid != g.grids[idx] {
-                                            g.grids[idx] = grid;
-                                            dirty_nodes.push(idx);
-                                        }
-                                    }
-                                    for idx in dirty_nodes {
-                                        let node = g.launches[idx].node;
-                                        let program = g.launches[idx].program;
-                                        let off = g.launches[idx].arg_off as usize;
-                                        let len = g.launches[idx].arg_len as usize;
-                                        let grid = g.grids[idx];
-                                        let CUDAProgram { function, lws, .. } = &programs[program.program_id];
-                                        let function = *function;
-                                        let lws = *lws;
-                                        let start_ptr = g.arg_values[off..off + len].as_mut_ptr();
-                                        let mut kernel_params: Vec<*mut core::ffi::c_void> =
-                                            (0..len).map(|k| unsafe { start_ptr.add(k).cast() }).collect();
-                                        let node_params = CUDA_KERNEL_NODE_PARAMS {
-                                            func: function,
-                                            grid_dim_x: grid[0],
-                                            grid_dim_y: grid[1],
-                                            grid_dim_z: grid[2],
-                                            block_dim_x: lws[0],
-                                            block_dim_y: lws[1],
-                                            block_dim_z: lws[2],
-                                            shared_mem_bytes: 0,
-                                            kernel_params: kernel_params.as_mut_ptr(),
-                                            extra: ptr::null_mut(),
-                                            kern: ptr::null_mut(),
-                                            ctx: ptr::null_mut(),
-                                        };
-                                        unsafe { (cuGraphExecKernelNodeSetParams)(g.exec, node, &node_params) }
-                                            .check(ErrorStatus::KernelLaunch)?;
-                                    }
-                                    unsafe { (cuGraphLaunch)(g.exec, streams[0].stream) }.check(ErrorStatus::KernelLaunch)?;
-                                    chunks.note_submit();
-                                    return Ok(ReplayResult { fresh: fast_fresh, graph });
+                                    fast_fresh.push((*slot, id, bytes as usize));
                                 }
                             }
+                            if layout_matches {
+                                if !g.var_host.is_empty() {
+                                    let packed = pack_vars(&mut g.var_host, &g.var_slots)?;
+                                    debug_assert_eq!(packed, g.var_slots.len());
+                                    unsafe {
+                                        (cuMemcpyHtoDAsync)(
+                                            g.var_device,
+                                            g.var_host.as_ptr().cast(),
+                                            g.var_host.len(),
+                                            streams[0].stream,
+                                        )
+                                    }
+                                    .check(ErrorStatus::KernelLaunch)?;
+                                }
+                                let mut dirty_nodes: Vec<usize> = Vec::new();
+                                for &idx in &g.dynamic_launches {
+                                    let program = g.launches[idx].program;
+                                    let (grid, _) = geometry_of(program.program_id, &g.launches[idx].grid_args)?;
+                                    if grid != g.grids[idx] {
+                                        g.grids[idx] = grid;
+                                        dirty_nodes.push(idx);
+                                    }
+                                }
+                                for idx in dirty_nodes {
+                                    let node = g.launches[idx].node;
+                                    let program = g.launches[idx].program;
+                                    let off = g.launches[idx].arg_off as usize;
+                                    let len = g.launches[idx].arg_len as usize;
+                                    let grid = g.grids[idx];
+                                    let CUDAProgram { function, lws, .. } = &programs[program.program_id];
+                                    let function = *function;
+                                    let lws = *lws;
+                                    let start_ptr = g.arg_values[off..off + len].as_mut_ptr();
+                                    let mut kernel_params: Vec<*mut core::ffi::c_void> =
+                                        (0..len).map(|k| unsafe { start_ptr.add(k).cast() }).collect();
+                                    let node_params = CUDA_KERNEL_NODE_PARAMS {
+                                        func: function,
+                                        grid_dim_x: grid[0],
+                                        grid_dim_y: grid[1],
+                                        grid_dim_z: grid[2],
+                                        block_dim_x: lws[0],
+                                        block_dim_y: lws[1],
+                                        block_dim_z: lws[2],
+                                        shared_mem_bytes: 0,
+                                        kernel_params: kernel_params.as_mut_ptr(),
+                                        extra: ptr::null_mut(),
+                                        kern: ptr::null_mut(),
+                                        ctx: ptr::null_mut(),
+                                    };
+                                    unsafe { (cuGraphExecKernelNodeSetParams)(g.exec, node, &node_params) }
+                                        .check(ErrorStatus::KernelLaunch)?;
+                                }
+                                unsafe { (cuGraphLaunch)(g.exec, streams[0].stream) }.check(ErrorStatus::KernelLaunch)?;
+                                chunks.note_submit();
+                                return Ok(ReplayResult { fresh: fast_fresh, graph });
+                            }
+                        }
                         // Resident (chunk, offset) by slot, then fresh allocations.
                         let mut slot_chunk: Map<OpId, (ChunkId, usize)> = Map::default();
                         slot_chunk.reserve(bound.len() + cmds.len() * 2);
@@ -2572,9 +2574,10 @@ fn print_sass(ptx: &[u8], cc: [c_int; 2]) {
                 println!("{line}");
             }
             if out.status.success()
-                && let Ok(sass) = std::process::Command::new("cuobjdump").arg("-sass").arg(&cubin_path).output() {
-                    println!("{}", String::from_utf8_lossy(&sass.stdout));
-                }
+                && let Ok(sass) = std::process::Command::new("cuobjdump").arg("-sass").arg(&cubin_path).output()
+            {
+                println!("{}", String::from_utf8_lossy(&sass.stdout));
+            }
         }
         Err(e) => println!("ZYX_SASS: ptxas did not run: {e}"),
     }

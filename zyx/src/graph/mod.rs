@@ -781,14 +781,15 @@ impl Runtime {
             };
             let dev_pool = device_id.pool();
             if let Op::Program { outputs, .. } = self.ops[nid].op
-                && !outputs.is_null() {
-                    let Op::Stack { ref ops } = self.ops[outputs].op else {
-                        unreachable!()
-                    };
-                    for &oc in ops {
-                        pool_of.insert(oc, dev_pool);
-                    }
+                && !outputs.is_null()
+            {
+                let Op::Stack { ref ops } = self.ops[outputs].op else {
+                    unreachable!()
+                };
+                for &oc in ops {
+                    pool_of.insert(oc, dev_pool);
                 }
+            }
             let inputs: Vec<OpId> = if inputs.is_null() {
                 Vec::new()
             } else {

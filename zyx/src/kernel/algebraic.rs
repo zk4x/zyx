@@ -101,16 +101,19 @@ impl Kernel {
                 if dtype.is_int() && xdtype.is_int() && dtype.bit_size() <= xdtype.bit_size() {
                     let mut terms = Vec::new();
                     let mut konst = 0i64;
-                    if flatten_add(self, x, &mut terms, &mut konst) && konst != 0 && !terms.is_empty()
-                        && let Some(c) = scaled_constant(konst, 0, dtype) {
-                            let mut sum = terms[0];
-                            for &term in &terms[1..] {
-                                sum = self.insert_before(op_id, Op::Binary { x: sum, y: term, bop: BOp::Add });
-                            }
-                            let narrow = self.insert_before(op_id, Op::Cast { x: sum, dtype });
-                            let c = self.insert_before(op_id, Op::Const(c));
-                            self.ops[op_id].op = Op::Binary { x: narrow, y: c, bop: BOp::Add };
+                    if flatten_add(self, x, &mut terms, &mut konst)
+                        && konst != 0
+                        && !terms.is_empty()
+                        && let Some(c) = scaled_constant(konst, 0, dtype)
+                    {
+                        let mut sum = terms[0];
+                        for &term in &terms[1..] {
+                            sum = self.insert_before(op_id, Op::Binary { x: sum, y: term, bop: BOp::Add });
                         }
+                        let narrow = self.insert_before(op_id, Op::Cast { x: sum, dtype });
+                        let c = self.insert_before(op_id, Op::Const(c));
+                        self.ops[op_id].op = Op::Binary { x: narrow, y: c, bop: BOp::Add };
+                    }
                 }
                 op_id = next;
                 continue;
@@ -1080,9 +1083,7 @@ impl Kernel {
                             record(&mut remaps, op_id, x);
                         } else {
                             let comp = |a: OpId, b: OpId| matches!(self.at(a), Op::Unary { x, uop: UOp::Not } if *x == b);
-                            if (bop == BOp::And && (comp(x, y) || comp(y, x)))
-                                || (bop == BOp::Or && (comp(x, y) || comp(y, x)))
-                            {
+                            if (bop == BOp::And && (comp(x, y) || comp(y, x))) || (bop == BOp::Or && (comp(x, y) || comp(y, x))) {
                                 self.ops[op_id].op = Op::Const(Constant::Bool(bop == BOp::Or));
                                 rewrites += 1;
                             } else {
@@ -2917,12 +2918,7 @@ impl Kernel {
     /// The residue is returned as indices so the caller can keep using the
     /// *original* term ops: rebuilding a residue term's product would clone a
     /// subexpression the kernel already has (and change what later passes see).
-    fn split_by_factor(
-        &self,
-        terms: &[(Dim, Vec<OpId>)],
-        konst: Dim,
-        f: &(Dim, Vec<OpId>),
-    ) -> Option<SplitByFactor> {
+    fn split_by_factor(&self, terms: &[(Dim, Vec<OpId>)], konst: Dim, f: &(Dim, Vec<OpId>)) -> Option<SplitByFactor> {
         let mut quotients = Vec::new();
         let mut residue = Vec::new();
         for (i, term) in terms.iter().enumerate() {

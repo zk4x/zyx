@@ -142,7 +142,8 @@ fn q4k_bf16_bcast_mul() -> Result<(), ZyxError> {
 #[test]
 fn q4k_repack_whole() -> Result<(), ZyxError> {
     if !Tensor::dtype_capability(DType::F16).any()
-        || !Tensor::dtype_capability(DType::BF16).contains(DTypeCapability::CAST | DTypeCapability::STORAGE | DTypeCapability::MUL)
+        || !Tensor::dtype_capability(DType::BF16)
+            .contains(DTypeCapability::CAST | DTypeCapability::STORAGE | DTypeCapability::MUL)
     {
         return Ok(());
     }

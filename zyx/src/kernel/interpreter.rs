@@ -243,11 +243,7 @@ impl Kernel {
             Op::Binary { x, y, bop } => {
                 let shape = self.shape(id);
                 let n = product(&shape);
-                let dtype = if bop.returns_bool() {
-                    DType::Bool
-                } else {
-                    values[x][0].dtype
-                };
+                let dtype = if bop.returns_bool() { DType::Bool } else { values[x][0].dtype };
                 let per_thread = (0..nthreads)
                     .map(|t| {
                         let (a, b) = (val(*x, t), val(*y, t));

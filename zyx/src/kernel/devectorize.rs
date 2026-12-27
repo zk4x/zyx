@@ -165,9 +165,10 @@ impl Kernel {
         };
         for (a, b) in [(*x, *y), (*y, *x)] {
             if let Op::Unroll { len, .. } = self.at(a)
-                && let Some(base) = self.resolve_const(b).and_then(Constant::as_dim) {
-                    return Some((base, i64::from(*len)));
-                }
+                && let Some(base) = self.resolve_const(b).and_then(Constant::as_dim)
+            {
+                return Some((base, i64::from(*len)));
+            }
         }
         None
     }

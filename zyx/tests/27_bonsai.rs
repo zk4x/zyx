@@ -179,10 +179,7 @@ fn quantized_linear(w: &Tensor, x: &Tensor, rows: i64, cols: i64) -> Result<Tens
     let (w_code, w_scale) = w.dequantize_parts(QDType::PQ2_0)?;
     let groups = cols / 32;
     let w_code = w_code.reshape([1i64, rows, groups, 32i64])?;
-    let w_scale = w_scale
-        .reshape([rows, cols / 128, 1i64])?
-        .expand([rows, cols / 128, 4])?
-        .reshape([1i64, rows, groups])?;
+    let w_scale = w_scale.reshape([rows, cols / 128, 1i64])?.expand([rows, cols / 128, 4])?.reshape([1i64, rows, groups])?;
     let x_code = x_code.reshape([-1i64, 1i64, groups, 32i64])?;
     let x_scale = x_scale.reshape([-1i64, 1i64, groups])?;
     let dot = (x_code.cast(DType::I32) * w_code.cast(DType::I32)).sum_dtype([3], DType::I32)?;
@@ -889,10 +886,7 @@ fn full_v_projection_cache_assign() -> Result<(), ZyxError> {
     let (_winner, nanos) = BeamSearch::new().run([k], &all, &[], |_| {}, |_| 0)?;
     let compiled = values.compile()?;
     let out = compiled
-        .forward(
-            &[&w, &x_code_t, &x_scale_t, &pos, &real_t],
-            vec![[Tensor::from(CACHE), Tensor::from(KV_DIM)]],
-        )?
+        .forward(&[&w, &x_code_t, &x_scale_t, &pos, &real_t], vec![[Tensor::from(CACHE), Tensor::from(KV_DIM)]])?
         .pop()
         .unwrap();
     let got: Vec<f32> = out.cast(DType::F32).try_into()?;
@@ -1964,9 +1958,8 @@ fn ffn_swiglu() -> Result<(), ZyxError> {
     let tape = Tape::new([&gate_w, &up_w, &down_w, &norm_t, &rot, &signs_h, &signs_f])?;
     tape.add(&x)?;
 
-    let linear = |x: &Tensor, w: &Tensor, rows: i64, cols: i64| -> Result<Tensor, ZyxError> {
-        quantized_linear(w, x, rows, cols)
-    };
+    let linear =
+        |x: &Tensor, w: &Tensor, rows: i64, cols: i64| -> Result<Tensor, ZyxError> { quantized_linear(w, x, rows, cols) };
     // `RMSNorm::forward`, then two folded projections of the same `h`.
     let eps = EPS as f32;
     let h = &x * ((&x * &x).mean_keepdim([-1])? + Tensor::from(EPS).cast(DType::F32)).rsqrt() * &norm_t;

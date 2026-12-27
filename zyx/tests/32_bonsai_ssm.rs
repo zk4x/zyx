@@ -135,7 +135,7 @@ fn conv_and_gates(
 /// (`--ignored`), with `ZYX_DEBUG=8` for the IR or `1` for the per-kernel
 /// measured lines and `256` for the naive one-launch form.
 #[test]
-#[ignore = "measurement harness: the autotune search runs at the user's configured budget"]
+#[ignore = "measurement harness: the autotune search runs at the caller's configured budget"]
 fn ssm_core_decode_zoo() -> Result<(), ZyxError> {
     let qkv_vals = seq_vals(CONV_DIM, 5);
     let h_vals = seq_vals(HISTORY * CONV_DIM, 4);
@@ -193,7 +193,7 @@ fn ssm_core_decode_zoo() -> Result<(), ZyxError> {
 /// Measurement harness, run explicitly with `--ignored` (see
 /// `ssm_core_decode_zoo`).
 #[test]
-#[ignore = "measurement harness: the autotune search runs at the user's configured budget"]
+#[ignore = "measurement harness: the autotune search runs at the caller's configured budget"]
 fn ssm_core_prefill_zoo() -> Result<(), ZyxError> {
     let h_vals = seq_vals(HISTORY * CONV_DIM, 4);
     let qkv_vals = seq_vals(SEQ * CONV_DIM, 5);
@@ -240,7 +240,7 @@ fn ssm_core_prefill_zoo() -> Result<(), ZyxError> {
 /// single run stays short and the search's measured numbers belong to these
 /// kernels alone. Measurement harness, run explicitly with `--ignored`.
 #[test]
-#[ignore = "measurement harness: the autotune search runs at the user's configured budget"]
+#[ignore = "measurement harness: the autotune search runs at the caller's configured budget"]
 fn ssm_delta_step_zoo() -> Result<(), ZyxError> {
     let q_vals = seq_vals(V_HEADS * SSM_STATE, 13);
     let k_vals = seq_vals(V_HEADS * SSM_STATE, 14);
@@ -276,7 +276,7 @@ fn ssm_delta_step_zoo() -> Result<(), ZyxError> {
 /// the gate and beta activation. Measurement harness, run explicitly with
 /// `--ignored`.
 #[test]
-#[ignore = "measurement harness: the autotune search runs at the user's configured budget"]
+#[ignore = "measurement harness: the autotune search runs at the caller's configured budget"]
 fn ssm_conv_zoo() -> Result<(), ZyxError> {
     let qkv_vals = seq_vals(CONV_DIM, 5);
     let h_vals = seq_vals(HISTORY * CONV_DIM, 4);

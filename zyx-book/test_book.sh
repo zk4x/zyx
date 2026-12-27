@@ -24,17 +24,12 @@ fi
 echo ""
 echo "=== Testing code examples from markdown ==="
 # Book-local target dir: the shared cache holds many stale duplicate rlibs per
-# crate and rustdoc fails on multiple candidates.
-RUSTDOCFLAGS=""
-for rlib in target/debug/deps/libzyx-*.rlib target/debug/deps/libzyx_nn-*.rlib target/debug/deps/libzyx_optim-*.rlib; do
-    if [ -f "$rlib" ]; then
-        basename=$(basename "$rlib")
-        crate_name=$(echo "$basename" | sed 's/^lib//; s/-[0-9a-f]*\.rlib$//')
-        RUSTDOCFLAGS="$RUSTDOCFLAGS --extern $crate_name=$(pwd)/$rlib"
-    fi
-done
-
-RUSTDOCFLAGS="$RUSTDOCFLAGS" mdbook test --library-path "$(pwd)/target/debug/deps" 2>&1
+# crate and rustdoc fails on multiple candidates. Cargo may place dependency
+# rlibs/proc-macro .so files directly in target/debug/deps or under
+# target/debug/build/<crate>/<hash>/out, so put every directory holding build
+# artifacts on the crate search path.
+lib_dirs=$(find target/debug -type f \( -name '*.rlib' -o -name '*.so' \) -printf '%h\n' | sort -u | paste -sd, -)
+mdbook test --library-path "$lib_dirs" 2>&1
 
 echo ""
 echo "=== All book tests passed ==="

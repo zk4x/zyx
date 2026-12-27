@@ -367,10 +367,7 @@ fn quantized_matmul_q4_0_dequant() -> Result<(), ZyxError> {
 fn quantized_matmul_q8_0_dequant() -> Result<(), ZyxError> {
     let Some(dev) = tensor_core_dev() else { return Ok(()) };
     let info = dev.info().unwrap();
-    if !info.supports_dtype(DType::U8).any()
-        || !info.supports_dtype(DType::U16).any()
-        || !info.supports_dtype(DType::I8).any()
-    {
+    if !info.supports_dtype(DType::U8).any() || !info.supports_dtype(DType::U16).any() || !info.supports_dtype(DType::I8).any() {
         return Ok(());
     }
     const M: i64 = 64;
@@ -412,7 +409,10 @@ fn quantized_matmul_q8_0_dequant() -> Result<(), ZyxError> {
             want[i * N as usize + j] = sum;
         }
     }
-    check(&out, &want, 1e-1);
+    // tinygrad (and Vulkan's f16 arithmetic) rounds the f16*f16 product before
+    // the f32 accumulation, while the host reference keeps the exact f32
+    // product; allow the f16 product rounding error.
+    check(&out, &want, 2e-1);
     Ok(())
 }
 

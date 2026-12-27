@@ -181,13 +181,29 @@ impl Chain {
     /// the contraction element.
     fn coords(&self, kernel: &mut Kernel, before: OpId, index: OpId) -> (OpId, OpId) {
         let ke = Op::Const(Constant::idx(self.k_extent));
-        let ke = if before.is_null() { kernel.push_back(ke) } else { kernel.insert_before(before, ke) };
+        let ke = if before.is_null() {
+            kernel.push_back(ke)
+        } else {
+            kernel.insert_before(before, ke)
+        };
         let op = Op::Binary { x: index, y: ke, bop: BOp::Div };
-        let row = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+        let row = if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        };
         let ke = Op::Const(Constant::idx(self.k_extent));
-        let ke = if before.is_null() { kernel.push_back(ke) } else { kernel.insert_before(before, ke) };
+        let ke = if before.is_null() {
+            kernel.push_back(ke)
+        } else {
+            kernel.insert_before(before, ke)
+        };
         let op = Op::Binary { x: index, y: ke, bop: BOp::Mod };
-        let kk = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+        let kk = if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        };
         (row, kk)
     }
 
@@ -1384,21 +1400,49 @@ fn coop_fill_load_with(
     // The vector width is the innermost lane (axis 1: the access's own
     // elements), the step is the outer one (axis 0: copies of the access).
     let op = Op::Unroll { axis: 1, len: u16::try_from(vec).expect("fill vector width") };
-    let vector = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let vector = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     let op = Op::Const(Constant::idx(per_row));
-    let prc = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let prc = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     let op = Op::Const(Constant::idx(vec));
-    let vc = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let vc = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     let step = if iters > 1 {
         let op = Op::Unroll { axis: 0, len: u16::try_from(iters).expect("fill step count") };
-        let lanes = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+        let lanes = if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        };
         let op = Op::Const(Constant::idx(threads / per_row));
-        let per = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+        let per = if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        };
         let op = Op::Binary { x: lanes, y: per, bop: BOp::Mul };
-        if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) }
+        if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        }
     } else {
         let op = Op::Const(Constant::idx(0i64));
-        if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) }
+        if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        }
     };
     // The thread's own outer row and inner vector from its linear id: a shift
     // and a mask when the vectors per row is a power of two — the reference's
@@ -1407,19 +1451,43 @@ fn coop_fill_load_with(
     let pr_n = u32::try_from(per_row).expect("cooperative fill: vectors per row");
     let (tid_row, tid_col) = if pr_n.is_power_of_two() {
         let op = Op::Const(Constant::idx(i64::from(pr_n.trailing_zeros())));
-        let sh = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+        let sh = if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        };
         let op = Op::Binary { x: lane, y: sh, bop: BOp::BitShiftRight };
-        let row = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+        let row = if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        };
         let op = Op::Const(Constant::idx(i64::from(pr_n) - 1));
-        let m = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+        let m = if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        };
         let op = Op::Binary { x: lane, y: m, bop: BOp::BitAnd };
-        let col = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+        let col = if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        };
         (row, col)
     } else {
         let op = Op::Binary { x: lane, y: prc, bop: BOp::Div };
-        let row = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+        let row = if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        };
         let op = Op::Binary { x: lane, y: prc, bop: BOp::Mod };
-        let col = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+        let col = if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        };
         (row, col)
     };
     // The outer row is the thread's own row plus the step it walks: two terms,
@@ -1432,19 +1500,39 @@ fn coop_fill_load_with(
         tid_row
     } else {
         let op = Op::Const(Constant::idx(outer_stride));
-        let c = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+        let c = if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        };
         let op = Op::Binary { x: tid_row, y: c, bop: BOp::Mul };
-        if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) }
+        if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        }
     };
     let op = Op::Binary { x: tid_col, y: vc, bop: BOp::Mul };
-    let cterm = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let cterm = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     let rterm_s = if outer_stride == 1 {
         rrow
     } else {
         let op = Op::Const(Constant::idx(outer_stride));
-        let c = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+        let c = if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        };
         let op = Op::Binary { x: rrow, y: c, bop: BOp::Mul };
-        if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) }
+        if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        }
     };
     // The element's two coordinates, handed to the chain instead of the linear
     // index it would have to divide them back out of: the row/column is the
@@ -1452,48 +1540,116 @@ fn coop_fill_load_with(
     // plus the chunk's K origin, which the tile-local column does not carry.
     // A transposed view swaps which coordinate is the outer row.
     let op = Op::Binary { x: tid_row, y: rrow, bop: BOp::Add };
-    let outer = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let outer = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     let op = Op::Binary { x: cterm, y: vector, bop: BOp::Add };
-    let inner = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let inner = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     let (mut row, mut coord_k) = if trans { (inner, outer) } else { (outer, inner) };
     if let Some(chain) = chain {
         if trans {
             let op = Op::Const(Constant::idx(sc));
-            let ke = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+            let ke = if before.is_null() {
+                kernel.push_back(op)
+            } else {
+                kernel.insert_before(before, op)
+            };
             let op = Op::Binary { x: base, y: ke, bop: BOp::Mod };
-            let roff = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+            let roff = if before.is_null() {
+                kernel.push_back(op)
+            } else {
+                kernel.insert_before(before, op)
+            };
             let op = Op::Binary { x: base, y: ke, bop: BOp::Div };
-            let koff = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+            let koff = if before.is_null() {
+                kernel.push_back(op)
+            } else {
+                kernel.insert_before(before, op)
+            };
             let op = Op::Binary { x: row, y: roff, bop: BOp::Add };
-            row = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+            row = if before.is_null() {
+                kernel.push_back(op)
+            } else {
+                kernel.insert_before(before, op)
+            };
             let op = Op::Binary { x: coord_k, y: koff, bop: BOp::Add };
-            coord_k = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+            coord_k = if before.is_null() {
+                kernel.push_back(op)
+            } else {
+                kernel.insert_before(before, op)
+            };
         } else {
             let op = Op::Const(Constant::idx(chain.k_extent));
-            let ke = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+            let ke = if before.is_null() {
+                kernel.push_back(op)
+            } else {
+                kernel.insert_before(before, op)
+            };
             let op = Op::Binary { x: base, y: ke, bop: BOp::Mod };
-            let koff = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+            let koff = if before.is_null() {
+                kernel.push_back(op)
+            } else {
+                kernel.insert_before(before, op)
+            };
             let op = Op::Binary { x: base, y: ke, bop: BOp::Div };
-            let roff = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+            let roff = if before.is_null() {
+                kernel.push_back(op)
+            } else {
+                kernel.insert_before(before, op)
+            };
             let op = Op::Binary { x: coord_k, y: koff, bop: BOp::Add };
-            coord_k = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+            coord_k = if before.is_null() {
+                kernel.push_back(op)
+            } else {
+                kernel.insert_before(before, op)
+            };
             let op = Op::Binary { x: row, y: roff, bop: BOp::Add };
-            row = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+            row = if before.is_null() {
+                kernel.push_back(op)
+            } else {
+                kernel.insert_before(before, op)
+            };
         }
     }
     let value = match chain {
         Some(chain) => chain.clone_at_coords(kernel, before, row, coord_k),
         None => {
             let op = Op::Binary { x: base, y: rterm_v, bop: BOp::Add };
-            let gidx = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+            let gidx = if before.is_null() {
+                kernel.push_back(op)
+            } else {
+                kernel.insert_before(before, op)
+            };
             let op = Op::Binary { x: gidx, y: cterm, bop: BOp::Add };
-            let gidx = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+            let gidx = if before.is_null() {
+                kernel.push_back(op)
+            } else {
+                kernel.insert_before(before, op)
+            };
             let op = Op::Binary { x: gidx, y: rterm_s, bop: BOp::Add };
-            let gidx = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+            let gidx = if before.is_null() {
+                kernel.push_back(op)
+            } else {
+                kernel.insert_before(before, op)
+            };
             let op = Op::Binary { x: gidx, y: vector, bop: BOp::Add };
-            let gidx = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+            let gidx = if before.is_null() {
+                kernel.push_back(op)
+            } else {
+                kernel.insert_before(before, op)
+            };
             let op = Op::Load { src, src_idx: gidx };
-            if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) }
+            if before.is_null() {
+                kernel.push_back(op)
+            } else {
+                kernel.insert_before(before, op)
+            }
         }
     };
     // The shared slot is the k-block-major tile layout —
@@ -1505,13 +1661,29 @@ fn coop_fill_load_with(
     // reference's 16 KB per operand, and the 32 KB that keeps two blocks
     // resident per SM.
     let op = Op::Const(Constant::idx(LDMATRIX_LOG2));
-    let three = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let three = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     let op = Op::Const(Constant::idx(LDMATRIX_EDGE - 1));
-    let seven = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let seven = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     let op = Op::Binary { x: outer, y: three, bop: BOp::BitShiftRight };
-    let outer_blk = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let outer_blk = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     let op = Op::Binary { x: cterm, y: three, bop: BOp::BitShiftRight };
-    let inner_blk = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let inner_blk = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     // Row swizzle: the eight lanes of a store share a row of their 128-byte
     // block and differ only in their inner block, so with a linear index every
     // one of them lands on banks 0-3 (measured: 8-way conflict on each of the
@@ -1521,46 +1693,106 @@ fn coop_fill_load_with(
     // without the XOR: the two are the staged layout's axis, and every read of
     // the tile takes the flag of the fill that wrote it.
     let op = Op::Binary { x: outer, y: seven, bop: BOp::BitAnd };
-    let mrow = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let mrow = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     let mrow = if swizzle {
         let op = Op::Binary { x: inner_blk, y: seven, bop: BOp::BitAnd };
-        let swz = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+        let swz = if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        };
         let op = Op::Binary { x: mrow, y: swz, bop: BOp::BitXor };
-        if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) }
+        if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        }
     } else {
         mrow
     };
     let op = Op::Binary { x: mrow, y: three, bop: BOp::BitShiftLeft };
-    let mrow = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let mrow = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     // The inner axis' offset inside its eight-half block: the slot is
     // `... + (c%8)`, and `vector` only covers the vector's own lanes. Without
     // this term every thread of a row writes the same eight halves, so a tile
     // holds one vector per row instead of the whole window.
     let op = Op::Binary { x: cterm, y: seven, bop: BOp::BitAnd };
-    let kin = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let kin = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     let op = Op::Const(Constant::idx(rows / LDMATRIX_EDGE));
-    let rblk = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let rblk = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     let blk = if trans {
         let op = Op::Binary { x: outer_blk, y: rblk, bop: BOp::Mul };
-        let kblk = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+        let kblk = if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        };
         let op = Op::Binary { x: kblk, y: inner_blk, bop: BOp::Add };
-        if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) }
+        if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        }
     } else {
         let op = Op::Binary { x: inner_blk, y: rblk, bop: BOp::Mul };
-        let kblk = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+        let kblk = if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        };
         let op = Op::Binary { x: kblk, y: outer_blk, bop: BOp::Add };
-        if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) }
+        if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        }
     };
     let op = Op::Const(Constant::idx(LDMATRIX_BLOCK));
-    let pack = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let pack = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     let op = Op::Binary { x: blk, y: pack, bop: BOp::Mul };
-    let slot = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let slot = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     let op = Op::Binary { x: slot, y: mrow, bop: BOp::Add };
-    let slot = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let slot = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     let op = Op::Binary { x: slot, y: kin, bop: BOp::Add };
-    let slot = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let slot = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     let op = Op::Binary { x: slot, y: vector, bop: BOp::Add };
-    let slot = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let slot = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     (slot, value)
 }
 
@@ -1574,10 +1806,18 @@ fn coop_fill_store(kernel: &mut Kernel, before: OpId, tile: OpId, slot_base: OpI
         slot
     } else {
         let op = Op::Binary { x: slot, y: slot_base, bop: BOp::Add };
-        if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) }
+        if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        }
     };
     let op = Op::Store { dst: tile, dst_idx: slot, src: value };
-    if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
 }
 
 /// One `I8` code of an explicit int8 operand at the linear element address
@@ -1715,35 +1955,91 @@ fn ldmatrix_lane_base(kernel: &mut Kernel, before: OpId, lane: OpId, rows: Dim, 
     // The lane's row inside the loaded region, and — with more than one K step
     // in the load — which 8-K block the upper lane groups read.
     let op = Op::Const(Constant::idx(rows));
-    let rconst = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let rconst = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     let op = Op::Binary { x: lane, y: rconst, bop: BOp::Mod };
-    let row = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let row = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     // k-block-major: the row's block is `(m/8)`, its eight-half row `m%8`.
     let op = Op::Const(Constant::idx(LDMATRIX_LOG2));
-    let three = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let three = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     let op = Op::Const(Constant::idx(LDMATRIX_EDGE - 1));
-    let seven = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let seven = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     let op = Op::Binary { x: row, y: three, bop: BOp::BitShiftRight };
-    let mblk = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let mblk = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     let op = Op::Binary { x: row, y: seven, bop: BOp::BitAnd };
-    let mrow = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let mrow = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     let op = Op::Binary { x: mrow, y: three, bop: BOp::BitShiftLeft };
-    let mrow = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let mrow = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     let op = Op::Const(Constant::idx(LDMATRIX_BLOCK));
-    let pack = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let pack = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     let op = Op::Binary { x: mblk, y: pack, bop: BOp::Mul };
-    let mut addr = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let mut addr = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     let op = Op::Binary { x: addr, y: mrow, bop: BOp::Add };
-    addr = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    addr = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     if k / LDMATRIX_EDGE > 1 {
         let op = Op::Binary { x: lane, y: rconst, bop: BOp::Div };
-        let seg = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+        let seg = if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        };
         let op = Op::Const(Constant::idx(tile_rows / LDMATRIX_EDGE * LDMATRIX_BLOCK));
-        let kstride = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+        let kstride = if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        };
         let op = Op::Binary { x: seg, y: kstride, bop: BOp::Mul };
-        let ko = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+        let ko = if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        };
         let op = Op::Binary { x: addr, y: ko, bop: BOp::Add };
-        addr = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+        addr = if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        };
     }
     addr
 }
@@ -1782,7 +2078,11 @@ fn coop_ldmatrix(
         addr
     } else {
         let op = Op::Binary { x: addr, y: slot_base, bop: BOp::Add };
-        if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) }
+        if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        }
     };
     // A K offset in halves is `k_offset / 8` k-blocks, each one 64-half block
     // per eight tile rows: the k-block-major pack strides them by
@@ -1790,9 +2090,17 @@ fn coop_ldmatrix(
     // element lives in is chosen by the k-block of *this* unit, so the key has
     // to see the sub-tile's offset, not just the tile's base.
     let op = Op::Const(Constant::idx(k_offset * (tile_rows / LDMATRIX_EDGE * LDMATRIX_EDGE)));
-    let off = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let off = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     let op = Op::Binary { x: addr, y: off, bop: BOp::Add };
-    let addr = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+    let addr = if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    };
     // Row swizzle, the read half. The fill XORs the row field with the k-block
     // it wrote, so the read must address the row the element actually lives in:
     // XOR the same field (8 halves per row, bits 3..5 of the element index) with
@@ -1812,9 +2120,17 @@ fn coop_ldmatrix(
     // address the lane base gives is already the slot the fill wrote.
     let addr = if swizzle {
         let op = Op::Const(Constant::idx(1i64));
-        let one = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+        let one = if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        };
         let op = Op::Const(Constant::idx(LDMATRIX_EDGE));
-        let eight = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+        let eight = if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        };
         let key = if trans {
             // A transposed tile lays each 8x8 block out with K as the row
             // field and the output rows as the contiguous column field, so
@@ -1822,22 +2138,54 @@ fn coop_ldmatrix(
             // The block index in the tile is `K_blk * N_blocks + N_blk`, so
             // the key is that index modulo the tile's output-row blocks.
             let op = Op::Const(Constant::idx(LDMATRIX_BLOCK));
-            let pack = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+            let pack = if before.is_null() {
+                kernel.push_back(op)
+            } else {
+                kernel.insert_before(before, op)
+            };
             let op = Op::Binary { x: addr, y: pack, bop: BOp::Div };
-            let blk = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+            let blk = if before.is_null() {
+                kernel.push_back(op)
+            } else {
+                kernel.insert_before(before, op)
+            };
             let op = Op::Const(Constant::idx(tile_rows / LDMATRIX_EDGE));
-            let nblocks = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+            let nblocks = if before.is_null() {
+                kernel.push_back(op)
+            } else {
+                kernel.insert_before(before, op)
+            };
             let op = Op::Binary { x: blk, y: nblocks, bop: BOp::Mod };
-            let key = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+            let key = if before.is_null() {
+                kernel.push_back(op)
+            } else {
+                kernel.insert_before(before, op)
+            };
             let op = Op::Const(Constant::idx(LDMATRIX_EDGE - 1));
-            let seven = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+            let seven = if before.is_null() {
+                kernel.push_back(op)
+            } else {
+                kernel.insert_before(before, op)
+            };
             let op = Op::Binary { x: key, y: seven, bop: BOp::BitAnd };
-            if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) }
+            if before.is_null() {
+                kernel.push_back(op)
+            } else {
+                kernel.insert_before(before, op)
+            }
         } else {
             let op = Op::Const(Constant::idx(tile_rows / LDMATRIX_EDGE * LDMATRIX_BLOCK));
-            let kbh = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+            let kbh = if before.is_null() {
+                kernel.push_back(op)
+            } else {
+                kernel.insert_before(before, op)
+            };
             let op = Op::Binary { x: addr, y: kbh, bop: BOp::Div };
-            let key = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+            let key = if before.is_null() {
+                kernel.push_back(op)
+            } else {
+                kernel.insert_before(before, op)
+            };
             // The key must be the k-block *inside the operand's tile*, the way the
             // fill writes it: the absolute address also carries the tile's base, so
             // the key is folded to the same width as the store's. The fill XORs the
@@ -1846,16 +2194,36 @@ fn coop_ldmatrix(
             // fold the read key the same way, or the XOR reaches bit 6 and names the
             // wrong k-block.
             let op = Op::Const(Constant::idx(kblocks.clamp(1, LDMATRIX_EDGE)));
-            let nkb = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+            let nkb = if before.is_null() {
+                kernel.push_back(op)
+            } else {
+                kernel.insert_before(before, op)
+            };
             let op = Op::Binary { x: nkb, y: one, bop: BOp::Sub };
-            let kmask = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+            let kmask = if before.is_null() {
+                kernel.push_back(op)
+            } else {
+                kernel.insert_before(before, op)
+            };
             let op = Op::Binary { x: key, y: kmask, bop: BOp::BitAnd };
-            if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) }
+            if before.is_null() {
+                kernel.push_back(op)
+            } else {
+                kernel.insert_before(before, op)
+            }
         };
         let op = Op::Binary { x: key, y: eight, bop: BOp::Mul };
-        let swz = if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) };
+        let swz = if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        };
         let op = Op::Binary { x: addr, y: swz, bop: BOp::BitXor };
-        if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) }
+        if before.is_null() {
+            kernel.push_back(op)
+        } else {
+            kernel.insert_before(before, op)
+        }
     } else {
         addr
     };
@@ -1867,7 +2235,11 @@ fn coop_ldmatrix(
         src: tile,
         addr,
     }));
-    if before.is_null() { kernel.push_back(op) } else { kernel.insert_before(before, op) }
+    if before.is_null() {
+        kernel.push_back(op)
+    } else {
+        kernel.insert_before(before, op)
+    }
 }
 
 fn acc_frag_index(
@@ -2239,14 +2611,7 @@ fn gcl_pack_word(
 
 /// The product of a grouped operand's scale factors at one output row and
 /// group.
-fn gcl_scale(
-    kernel: &mut Kernel,
-    before: OpId,
-    op: &GroupedOperand,
-    g_loop: OpId,
-    g_val: OpId,
-    row_coord: OpId,
-) -> Option<OpId> {
+fn gcl_scale(kernel: &mut Kernel, before: OpId, op: &GroupedOperand, g_loop: OpId, g_val: OpId, row_coord: OpId) -> Option<OpId> {
     let mut val = OpId::NULL;
     for &f in &op.factors {
         let mut subs: Map<OpId, OpId> = Map::default();
@@ -2302,10 +2667,7 @@ fn gcl_fill_payload(
             (tid, None)
         }
     } else {
-        let step = kernel.insert_before(
-            before,
-            Op::Unroll { axis, len: u16::try_from(steps).expect("grouped fill step count") },
-        );
+        let step = kernel.insert_before(before, Op::Unroll { axis, len: u16::try_from(steps).expect("grouped fill step count") });
         let th = kernel.insert_before(before, Op::Const(Constant::idx(threads)));
         let st = kernel.insert_before(before, Op::Binary { x: step, y: th, bop: BOp::Mul });
         let mut w = kernel.insert_before(before, Op::Binary { x: tid, y: st, bop: BOp::Add });
@@ -2372,10 +2734,8 @@ fn gcl_fill_scales(
             (tid, None)
         }
     } else {
-        let step = kernel.insert_before(
-            before,
-            Op::Unroll { axis, len: u16::try_from(steps).expect("grouped scale fill step count") },
-        );
+        let step =
+            kernel.insert_before(before, Op::Unroll { axis, len: u16::try_from(steps).expect("grouped scale fill step count") });
         let th = kernel.insert_before(before, Op::Const(Constant::idx(threads)));
         let st = kernel.insert_before(before, Op::Binary { x: step, y: th, bop: BOp::Mul });
         let mut w = kernel.insert_before(before, Op::Binary { x: tid, y: st, bop: BOp::Add });
@@ -2540,10 +2900,8 @@ fn tile_to_wmma_s8_grouped_grid(
     if let Op::Storage { len: l, .. } = &mut kernel.ops[g.out_acc].op {
         *l = Dim::from(acc_len as i64);
     }
-    let clear_lane = kernel.insert_before(
-        g.out_init,
-        Op::Unroll { axis: 0, len: u16::try_from(acc_len).expect("grouped accumulator words") },
-    );
+    let clear_lane =
+        kernel.insert_before(g.out_init, Op::Unroll { axis: 0, len: u16::try_from(acc_len).expect("grouped accumulator words") });
     kernel.insert_before(g.out_init, Op::Store { dst: g.out_acc, dst_idx: clear_lane, src: zero_f });
     kernel.remove_op(g.out_init);
 
@@ -2630,17 +2988,24 @@ fn tile_to_wmma_s8_grouped_grid(
     let threads = Dim::from(warps * warp);
     if staged {
         gcl_fill_payload(
-            kernel, anchor, tid, xt, &g.a, m_base, g.g_loop, g.g_loop, g.k_loop, fill_a_rows, kg, threads, stride, 2,
+            kernel,
+            anchor,
+            tid,
+            xt,
+            &g.a,
+            m_base,
+            g.g_loop,
+            g.g_loop,
+            g.k_loop,
+            fill_a_rows,
+            kg,
+            threads,
+            stride,
+            2,
         );
-        gcl_fill_scales(
-            kernel, anchor, tid, xt, &g.a, m_base, g.g_loop, g.g_loop, fill_a_rows, kg, threads, stride, payload, 2,
-        );
-        gcl_fill_payload(
-            kernel, anchor, tid, yt, &g.b, n_base, g.g_loop, g.g_loop, g.k_loop, rows_b, kg, threads, stride, 3,
-        );
-        gcl_fill_scales(
-            kernel, anchor, tid, yt, &g.b, n_base, g.g_loop, g.g_loop, rows_b, kg, threads, stride, payload, 3,
-        );
+        gcl_fill_scales(kernel, anchor, tid, xt, &g.a, m_base, g.g_loop, g.g_loop, fill_a_rows, kg, threads, stride, payload, 2);
+        gcl_fill_payload(kernel, anchor, tid, yt, &g.b, n_base, g.g_loop, g.g_loop, g.k_loop, rows_b, kg, threads, stride, 3);
+        gcl_fill_scales(kernel, anchor, tid, yt, &g.b, n_base, g.g_loop, g.g_loop, rows_b, kg, threads, stride, payload, 3);
         kernel.insert_before(anchor, Op::Barrier);
     }
 
@@ -2741,9 +3106,7 @@ fn tile_to_wmma_s8_grouped_grid(
                     for h in 0..2usize {
                         let hoff = kernel.insert_before(anchor, Op::Const(Constant::idx(h as i64 * fk_u as i64)));
                         let k_val = kernel.insert_before(anchor, Op::Binary { x: tig4, y: hoff, bop: BOp::Add });
-                        let word = gcl_pack_word(
-                            kernel, anchor, &g.a, g.g_loop, group_expr, g.k_loop, k_val, row_global,
-                        );
+                        let word = gcl_pack_word(kernel, anchor, &g.a, g.g_loop, group_expr, g.k_loop, k_val, row_global);
                         words[f + 2 * h] = word;
                     }
                 }
@@ -2832,9 +3195,7 @@ fn tile_to_wmma_s8_grouped_grid(
                     for (h, slot) in w.iter_mut().enumerate() {
                         let hoff = kernel.insert_before(anchor, Op::Const(Constant::idx(h as i64 * fk_u as i64)));
                         let k_val = kernel.insert_before(anchor, Op::Binary { x: tig4, y: hoff, bop: BOp::Add });
-                        *slot = gcl_pack_word(
-                            kernel, anchor, &g.b, g.g_loop, group_expr, g.k_loop, k_val, row_global,
-                        );
+                        *slot = gcl_pack_word(kernel, anchor, &g.b, g.g_loop, group_expr, g.k_loop, k_val, row_global);
                     }
                     (w[0], w[1])
                 };
@@ -2908,10 +3269,7 @@ fn tile_to_wmma_s8_grouped_grid(
                         let db = if slot == 0 { db0 } else { db1 };
                         let sc = kernel.insert_before(anchor, Op::Binary { x: da, y: db, bop: BOp::Mul });
                         let prod = kernel.insert_before(anchor, Op::Binary { x: prod, y: sc, bop: BOp::Mul });
-                        let idx = kernel.insert_before(
-                            anchor,
-                            Op::Const(Constant::idx((base_idx + slot) as i64)),
-                        );
+                        let idx = kernel.insert_before(anchor, Op::Const(Constant::idx((base_idx + slot) as i64)));
                         let prev = kernel.insert_before(anchor, Op::Load { src: g.out_acc, src_idx: idx });
                         let sum = kernel.insert_before(anchor, Op::Binary { x: prod, y: prev, bop: BOp::Add });
                         kernel.insert_before(anchor, Op::Store { dst: g.out_acc, dst_idx: idx, src: sum });
@@ -2952,19 +3310,10 @@ fn tile_to_wmma_s8_grouped_grid(
 
     for ai in 0..mt_w {
         for bj in 0..nt_w {
-            let combo = kernel.insert_before(
-                g.g_loop,
-                Op::Const(Constant::idx((ai * nt_w + bj) as i64)),
-            );
-            let sl = kernel.insert_before(
-                g.g_loop,
-                Op::Unroll { axis: 2, len: u16::try_from(slots).expect("C words") },
-            );
+            let combo = kernel.insert_before(g.g_loop, Op::Const(Constant::idx((ai * nt_w + bj) as i64)));
+            let sl = kernel.insert_before(g.g_loop, Op::Unroll { axis: 2, len: u16::try_from(slots).expect("C words") });
             for &store in &g.epilogue {
-                gcl_scatter(
-                    kernel, g, store, combo, sl, gid, tig2, nt_w, slots, fm, fn_, warp_off_m, warp_off_n, m_base,
-                    n_base,
-                );
+                gcl_scatter(kernel, g, store, combo, sl, gid, tig2, nt_w, slots, fm, fn_, warp_off_m, warp_off_n, m_base, n_base);
             }
         }
     }
@@ -3083,36 +3432,8 @@ fn tile_to_wmma_s8_cell(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: b
     let threads = Dim::from(warps) * Dim::from(warp);
     let cstride = kernel.insert_before(end, Op::Const(Constant::idx(stride)));
     if staged {
-        s8_fill_tile(
-            kernel,
-            end,
-            tid,
-            t.a_src,
-            t.a_chain.as_ref(),
-            a_base,
-            t.a_m,
-            fill_a_rows,
-            chunk,
-            threads,
-            xt,
-            stride,
-            2,
-        );
-        s8_fill_tile(
-            kernel,
-            end,
-            tid,
-            t.b_src,
-            t.b_chain.as_ref(),
-            b_base,
-            t.b_n,
-            rows_b,
-            chunk,
-            threads,
-            yt,
-            stride,
-            3,
-        );
+        s8_fill_tile(kernel, end, tid, t.a_src, t.a_chain.as_ref(), a_base, t.a_m, fill_a_rows, chunk, threads, xt, stride, 2);
+        s8_fill_tile(kernel, end, tid, t.b_src, t.b_chain.as_ref(), b_base, t.b_n, rows_b, chunk, threads, yt, stride, 3);
         kernel.insert_before(end, Op::Barrier);
     }
 
@@ -3341,10 +3662,8 @@ fn tile_to_wmma_s8_cell(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: b
                         let rm = kernel.insert_before(end, Op::Binary { x: row, y: sm, bop: BOp::Mul });
                         kernel.insert_before(end, Op::Binary { x: a_base, y: rm, bop: BOp::Add })
                     };
-                    let kg = kernel.insert_before(
-                        end,
-                        Op::Const(Constant::idx(Dim::from(i64::try_from(g).expect("group")) * Q8_1_GROUP)),
-                    );
+                    let kg = kernel
+                        .insert_before(end, Op::Const(Constant::idx(Dim::from(i64::try_from(g).expect("group")) * Q8_1_GROUP)));
                     let k = kernel.insert_before(end, Op::Binary { x: kg, y: tig4, bop: BOp::Add });
                     let addr = kernel.insert_before(end, Op::Binary { x: row_addr, y: k, bop: BOp::Add });
                     *word = s8_pack_word(kernel, end, t.a_src, t.a_chain.as_ref(), addr);
@@ -3372,10 +3691,8 @@ fn tile_to_wmma_s8_cell(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: b
                         let rm = kernel.insert_before(end, Op::Binary { x: row, y: sn, bop: BOp::Mul });
                         kernel.insert_before(end, Op::Binary { x: b_base, y: rm, bop: BOp::Add })
                     };
-                    let kg = kernel.insert_before(
-                        end,
-                        Op::Const(Constant::idx(Dim::from(i64::try_from(g).expect("group")) * Q8_1_GROUP)),
-                    );
+                    let kg = kernel
+                        .insert_before(end, Op::Const(Constant::idx(Dim::from(i64::try_from(g).expect("group")) * Q8_1_GROUP)));
                     let k = kernel.insert_before(end, Op::Binary { x: kg, y: tig4, bop: BOp::Add });
                     let addr = kernel.insert_before(end, Op::Binary { x: row_addr, y: k, bop: BOp::Add });
                     s8_pack_word(kernel, end, t.b_src, t.b_chain.as_ref(), addr)
@@ -3396,10 +3713,8 @@ fn tile_to_wmma_s8_cell(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: b
     // ---- write-back: the same C fragment geometry as the other forms ----
     for ai in 0..usize::try_from(mt_w).expect("m fragments") {
         for bj in 0..usize::try_from(nt_w).expect("n fragments") {
-            let combo = kernel.insert_before(
-                t.loop_id,
-                Op::Const(Constant::idx(i64::try_from(ai * n_bands + bj).expect("fragment lane"))),
-            );
+            let combo = kernel
+                .insert_before(t.loop_id, Op::Const(Constant::idx(i64::try_from(ai * n_bands + bj).expect("fragment lane"))));
             let sl = kernel.insert_before(t.loop_id, Op::Unroll { axis: 2, len: u16::try_from(slots).expect("C words") });
             scatter_epilogue(kernel, t, combo, sl, gid, tig, nt_w, slots, fm, fn_, warp_off_m, warp_off_n);
         }
@@ -4383,7 +4698,7 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
         // tile to shared memory indexed by warp, then every warp re-reads and
         // adds all partials.
         let acc_len = t.mt * t.nt * t.slots;
-        let red = insert_local_storage(kernel, DType::F32, Dim::from(wk) * Dim::from(warp) * acc_len);
+        let red = insert_local_storage(kernel, v.c_dtype, Dim::from(wk) * Dim::from(warp) * acc_len);
         let cw = |kernel: &mut Kernel| -> OpId { kernel.insert_const_idx_before(anchor, Dim::from(warp)) };
         let cl = |kernel: &mut Kernel| -> OpId { kernel.insert_const_idx_before(anchor, acc_len) };
         // One lane over the accumulator's elements: the partial write and the
@@ -4430,7 +4745,7 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
         let rows = t.mt * fm;
         let cols = t.nt * fn_;
         let kiw = Dim::from(wk) * cols + Dim::from(4);
-        let combine_buf = insert_local_storage(kernel, DType::F32, rows * kiw);
+        let combine_buf = insert_local_storage(kernel, v.c_dtype, rows * kiw);
         // llama.cpp always runs with `threadIdx.y`; one warp is warp 0.
         let wid = if warp_var.is_null() {
             kernel.insert_const_idx_before(anchor, 0i64)
@@ -4735,10 +5050,7 @@ impl Kernel {
             let Some(inner_end) = matching_end(inner_pos) else {
                 continue;
             };
-            if order[inner_pos + 1..inner_end]
-                .iter()
-                .any(|&id| matches!(self.at(id), Op::Loop { .. } | Op::EndLoop))
-            {
+            if order[inner_pos + 1..inner_end].iter().any(|&id| matches!(self.at(id), Op::Loop { .. } | Op::EndLoop)) {
                 continue;
             }
             let Some(outer_pos) = enclosing_loop(inner_pos) else {
@@ -4751,12 +5063,7 @@ impl Kernel {
             let Some(outer_end) = matching_end(outer_pos) else {
                 continue;
             };
-            if order[outer_pos + 1..outer_end]
-                .iter()
-                .filter(|&&id| matches!(self.at(id), Op::Loop { .. }))
-                .count()
-                != 1
-            {
+            if order[outer_pos + 1..outer_end].iter().filter(|&&id| matches!(self.at(id), Op::Loop { .. })).count() != 1 {
                 continue;
             }
             let _ = outer_len;
@@ -4775,9 +5082,7 @@ impl Kernel {
             let Op::Store { dst: dot_acc, dst_idx: dot_idx, src: dot_src } = *self.at(dot_update) else {
                 continue;
             };
-            if self.dtype(dot_acc) != DType::I32
-                || !matches!(self.at(dot_acc), Op::Storage { scope: MemScope::Register, .. })
-            {
+            if self.dtype(dot_acc) != DType::I32 || !matches!(self.at(dot_acc), Op::Storage { scope: MemScope::Register, .. }) {
                 continue;
             }
             let Op::Binary { x: dx, y: dy, bop: BOp::Add } = *self.at(dot_src) else {
@@ -4786,8 +5091,7 @@ impl Kernel {
             let dot_prod = if matches!(self.at(dx), Op::Load { src, src_idx } if *src == dot_acc && same_index(self, *src_idx, dot_idx))
             {
                 dy
-            } else if matches!(self.at(dy), Op::Load { src, src_idx } if *src == dot_acc && same_index(self, *src_idx, dot_idx))
-            {
+            } else if matches!(self.at(dy), Op::Load { src, src_idx } if *src == dot_acc && same_index(self, *src_idx, dot_idx)) {
                 dx
             } else {
                 continue;
@@ -4842,8 +5146,7 @@ impl Kernel {
             let scaled = if matches!(self.at(ox), Op::Load { src, src_idx } if *src == out_acc && same_index(self, *src_idx, out_idx))
             {
                 oy
-            } else if matches!(self.at(oy), Op::Load { src, src_idx } if *src == out_acc && same_index(self, *src_idx, out_idx))
-            {
+            } else if matches!(self.at(oy), Op::Load { src, src_idx } if *src == out_acc && same_index(self, *src_idx, out_idx)) {
                 ox
             } else {
                 continue;
@@ -4919,7 +5222,11 @@ impl Kernel {
             if !loops_ok(&a_leaves) || !loops_ok(&b_leaves) {
                 continue;
             }
-            if a_leaves.contains(&dot_acc) || b_leaves.contains(&dot_acc) || a_leaves.contains(&out_acc) || b_leaves.contains(&out_acc) {
+            if a_leaves.contains(&dot_acc)
+                || b_leaves.contains(&dot_acc)
+                || a_leaves.contains(&out_acc)
+                || b_leaves.contains(&out_acc)
+            {
                 continue;
             }
             let mut a_only: Vec<(OpId, OpId)> = Vec::new();
@@ -5041,12 +5348,7 @@ impl Kernel {
                     }
                 }
             }
-            if extra_store
-                || dot_stores != 2
-                || out_stores != 2
-                || dot_loads != 2
-                || out_loads != epi_loads.len() + 1
-            {
+            if extra_store || dot_stores != 2 || out_stores != 2 || dot_loads != 2 || out_loads != epi_loads.len() + 1 {
                 continue;
             }
             let (a, b) = (
@@ -6148,8 +6450,7 @@ impl Kernel {
                             (Some(a), Some(b)) => (a, b, true),
                             _ => (x, y, false),
                         };
-                        if let (Some((_, _, xi)), Some((_, _, yi))) =
-                            (operand_view(self, px, true), operand_view(self, py, true))
+                        if let (Some((_, _, xi)), Some((_, _, yi))) = (operand_view(self, px, true), operand_view(self, py, true))
                             && xi != yi
                         {
                             product_candidate = Some((px, py, xi, yi, is_i8));
@@ -6490,7 +6791,6 @@ impl Kernel {
                     }
                 }
             }
-
         }
 
         Tensorize { plans, regions, tiled, grouped }

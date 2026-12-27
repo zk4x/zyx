@@ -57,7 +57,7 @@ fn kv_cache_narrow_assign_symbolic() -> Result<(), ZyxError> {
     let k_assign = k.squeeze([0]).transpose(0, 1).unwrap();
     // Invalid: the cache's zeros kernel is a pure const fill with no backing
     // buffer — assign through a view of it would write into an orphaned copy.
-    // The error tells the user to materialize with `.contiguous()` first.
+    // The error says to materialize with `.contiguous()` first.
     assert!(
         matches!(cache.narrow(0, start.clone(), len.clone())?.assign(&k_assign), Err(ZyxError::ShapeError(_))),
         "assign through a view of an unmaterialized base must be rejected"

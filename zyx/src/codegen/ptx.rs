@@ -604,14 +604,7 @@ impl Compiler {
         Ok(out)
     }
 
-    fn emit_store(
-        &mut self,
-        shape: &[Dim],
-        dtype: DType,
-        regs: &[u16],
-        addr: &str,
-        aligned: bool,
-    ) -> Result<(), BackendError> {
+    fn emit_store(&mut self, shape: &[Dim], dtype: DType, regs: &[u16], addr: &str, aligned: bool) -> Result<(), BackendError> {
         if matches!(dtype, DType::F16 | DType::BF16) && shape.is_empty() {
             let tmp = self.new_reg(DType::U16, Vec::new(), 1);
             _ = writeln!(self.body, "{}mov.b16 %r{tmp}, %r{};", self.indent, regs[0]);

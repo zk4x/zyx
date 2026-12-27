@@ -1052,9 +1052,10 @@ fn match_rmsnorm(kz: &Kernelizer<'_>, out: OpId, dims: &mut Vec<OpId>) -> Option
     };
     let h_value = scalar_const(kz, h_expr)?;
     if let Some(last) = kz.resolve_symbolic_class(kz.graph_id, last_dim).and_then(|c| c.as_dim())
-        && (last as f64 - h_value).abs() > 0.5 {
-            return None;
-        }
+        && (last as f64 - h_value).abs() > 0.5
+    {
+        return None;
+    }
     let Op::Reduce { x: square, rop: BOp::Add, .. } = kz.ops[reduce].op else {
         return None;
     };

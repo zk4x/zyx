@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only WITH Classpath-exception-2.0
 
 use super::{
-    AllocPlan, BackendError, Cmd, ChunkId, ChunkPool, DeviceInfo, ErrorStatus, GwsDim, LaunchArg, MemCtx, Placement, Pool,
-    Shard,
+    AllocPlan, BackendError, ChunkId, ChunkPool, Cmd, DeviceInfo, ErrorStatus, GwsDim, LaunchArg, MemCtx, Placement, Pool, Shard,
 };
 use crate::{
     DType, Map, Set,
@@ -51,7 +50,15 @@ pub(super) fn reserved_size(bytes: usize) -> usize {
 /// WGSL uniform member `(size, alignment)` for one scalar parameter type.
 fn uniform_scalar_layout(dt: DType) -> Result<(usize, usize), BackendError> {
     Ok(match dt {
-        DType::Bool | DType::I8 | DType::I16 | DType::I32 | DType::I64 | DType::U8 | DType::U16 | DType::U32 | DType::U64
+        DType::Bool
+        | DType::I8
+        | DType::I16
+        | DType::I32
+        | DType::I64
+        | DType::U8
+        | DType::U16
+        | DType::U32
+        | DType::U64
         | DType::F32 => (4, 4),
         DType::F16 => (2, 2),
         _ => {
@@ -633,11 +640,7 @@ impl WGPUDevice {
         let mut padded = vec![0u8; padded_len];
         padded[..n].copy_from_slice(stage_slice);
         let dst_pool = super::lock(self.memory_pool, pool(id)?);
-        self.queue.write_buffer(
-            &dst_pool.chunks.chunks[dst_shard.chunk].buffer.wgpu().buffer,
-            dst_shard.offset as u64,
-            &padded,
-        );
+        self.queue.write_buffer(&dst_pool.chunks.chunks[dst_shard.chunk].buffer.wgpu().buffer, dst_shard.offset as u64, &padded);
         // Staging is caller-owned: release it through the held guard
         // (Pool::release would re-lock the held host pool).
         hpool.release(stage);
@@ -720,10 +723,7 @@ impl WGPUDevice {
                     });
                     self.queue.write_buffer(&uniform, 0, &bytes);
                     uniform_keep = Some(uniform);
-                    binds.push(wgpu::BindGroupEntry {
-                        binding,
-                        resource: uniform_keep.as_ref().unwrap().as_entire_binding(),
-                    });
+                    binds.push(wgpu::BindGroupEntry { binding, resource: uniform_keep.as_ref().unwrap().as_entire_binding() });
                 }
                 set = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: None,
@@ -906,10 +906,7 @@ impl WGPUPartition {
                             });
                         }
                     }
-                    debug_assert!(
-                        dev.programs.contains_id(program.program_id),
-                        "replay: launch of unknown program"
-                    );
+                    debug_assert!(dev.programs.contains_id(program.program_id), "replay: launch of unknown program");
                     dev.pending.push((program.program_id, launch_args));
                 }
                 Cmd::Alias { class, to } => {

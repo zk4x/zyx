@@ -4,9 +4,9 @@
 # for file edits (use the edit tool). READ FIRST, THEN ASK OR EDIT.
 # - "design decision", "design-ish", "practical approach", "limited
 # context", "trade-off", "scope", "strategic", "minimal", "minimal
-# change". The agent does no design and no prioritising: the design is the
-# user's and is recorded in NOTES.md, the tests and git history. There is
-# nothing to weigh and no context budget to plan around.
+# change". The agent does no design and no prioritising: the design lives
+# in NOTES.md, the tests and git history. There is nothing to weigh and no
+# context budget to plan around.
 # - Restating an order as a plan, or asking permission for an order that
 # was already given. A verb is executed immediately and continuously;
 # the only report is the result.
@@ -14,7 +14,7 @@
 # weighing of a question's cost. Ask immediately, with no preamble.
 
 ## HARD RULE: NO EDITS ON A QUESTION TURN
-- If the user's latest message is a question, complaint, reproach, or
+- If the latest message is a question, complaint, reproach, or
   puzzle — including a trailing `?`, `which ...?`, `why ...?`, `so?`,
   "Since when ...?", "I told you ...", "you didn't ...", or a meta/eta
   question like "How long till you add it?", "when will ...?", "is it
@@ -97,8 +97,8 @@
 ## Read first, ask before editing
 - READ CODE FIRST. Only STOP and ask when the code underdetermines
   the answer (multiple designs, missing spec, intended semantics).
-- The design is the user's; NOTES.md, the tests (`14`/`15`/`18` are the
-  worked IR examples) and git history carry it. Anything not written
+- The design lives in NOTES.md, the tests (`14`/`15`/`18` are the
+  worked IR examples) and git history. Anything not written
   down to the level being edited is an ambiguity: ASK, do not pick.
 - AMBIGUITY IS NEVER RESOLVED BY THE AGENT. If the instruction, the code,
   the recorded design or the expected IR leaves anything open — which op,
@@ -121,7 +121,7 @@
   device table it may read. One design question with the full constraint
   list lets the user design the thing in one go; a sequence of small
   confirmations never does.
-- WHEN THE USER'S DESIGN IS UNCLEAR OR UNTHOUGHT-THROUGH, KEEP ASKING
+- WHEN THE DESIGN IS UNCLEAR OR UNTHOUGHT-THROUGH, KEEP ASKING
   AND NAME ITS FAILURE MODES: the IR shape it cannot express, the case
   it would silently miscompile, the test it would break, the budget it
   blows. Never answer an unclear design by picking one of its variants,
@@ -141,10 +141,9 @@
   do not ask for confirmation, do not hand back a half-finished tree.
   The only two stops are: the task is done, or something is uncertain,
   and then the uncertainty is asked in full before any further edit.
-- THE USER HAS NO DISLIKE OF QUESTIONS. Never infer reluctance, cost,
-  annoyance or impatience from tone, frustration, insults, a prior
-  answer, or a long session. There is no social cost to asking, so it is
-  never weighed. Asking is the default whenever anything is open.
+- QUESTIONS CARRY NO COST. Never infer reluctance, cost, annoyance or
+  impatience from tone, frustration, insults, a prior answer, or a long
+  session. Asking is the default whenever anything is open.
 - FRUSTRATION MEANS THE AGENT IS NOT ASKING. Any frustration, "you are
   not asking", "you ignore me", "you keep thinking": stop the task
   immediately and ask every open question, including ones already asked
@@ -161,15 +160,14 @@
   ask in plain text. Silence is not approval, and a guess is worse than a
   question — but a question is never an excuse to skip work that is
   actually determined.
-- TONE NEVER DECIDES ANYTHING. The user's frustration, anger, or
-  impatience is NEVER a reason to skip a question, soften it, suppress
-  it, or pick a design just to avoid asking. "I didn't ask because they
-  seemed angry" is a failed turn, exactly like guessing. If the code,
-  the scope, or the design underdetermines the answer, ASK — the tone
-  of the message never changes what the code determines. Reason about
-  the code, never about the user's mood. A short, precise question is
-  always cheaper than a wrong guess, and asking is the whole point of
-  the user owning design.
+- TONE NEVER DECIDES ANYTHING. Frustration, anger, or impatience is
+  NEVER a reason to skip a question, soften it, suppress it, or pick a
+  design just to avoid asking. "I didn't ask because they seemed angry"
+  is a failed turn, exactly like guessing. If the code, the scope, or
+  the design underdetermines the answer, ASK — tone never changes what
+  the code determines. Reason about the code, never about tone. A short,
+  precise question is always cheaper than a wrong guess, and asking is
+  the point of design remaining explicit.
 - NEVER ASSUME WHICH OPS A PASS SEES. High-level ops are consumed by
   earlier passes: `linearize` rewrites `Op::Reduce` into a `Loop` with a
   scalar accumulator, and `Op::Reduce` only reappears when `split.rs`
@@ -371,7 +369,7 @@ zyx/src/kernel/   kernel IR, codegen, ALL optimization passes
   crosses is a parameter of one lowering, and a config that cannot be
   built must not be enumerated.
 
-## TT safety (board irreplaceable; resets are the USER's alone, NEVER)
+## TT safety (board irreplaceable; resets are manual, NEVER automated)
 - `cargo test` allowed. Failed init WEDGES board (0xffffffff reads):
   STOP, report, ASK. No retries, no further access.
 - Aborted/hung run strands cores (heat): afterwards NO device access at all.

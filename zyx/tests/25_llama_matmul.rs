@@ -21,7 +21,7 @@
 //! tile, four warps as a 2 x 2 grid (a 64 x 64 warp tile), operands staged
 //! through two block-wide shared buffers of a two-K-step window filled with
 //! 16-byte vector loads and read back with `ldmatrix.x4`. In the tensor
-//! recipe that is tile `(128, 128, 64)`, staged, warp layout `(2, 2, 1)`.
+//! recipe that is tile `(128, 128, 32)`, staged, warp layout `(2, 2, 1)`.
 
 use zyx::kernel::autotune::BeamSearch;
 use zyx::kernel::{Dev, Kernel, MemScope};
@@ -32,11 +32,11 @@ use zyx::{DType, Tensor, ZyxError};
 /// operand form, two staged layouts each), then one block per tile grid the
 /// device's instructions allow in each operand orientation, holding only the
 /// warp layouts and staging levels that grid can be emitted at — never a
-/// fallback, never a duplicate. This one is the direct orientation of
-/// `(m lanes 128, n lanes 128, k lanes 64)` (8 `m16n8k8` K steps per K chunk)
-/// at warp layout `(2, 2, 1)`, staged and swizzled: four warps as a 2 x 2
-/// grid, i.e. a 64 x 64 warp tile.
-const TORCH_TILE_4_WARPS: u64 = 69;
+/// fallback, never a duplicate. This one is the transposed orientation of
+/// `(m lanes 128, n lanes 128, k lanes 32)` (4 `m16n8k8` K steps per K chunk)
+/// at warp layout `(2, 2, 1)`, staged: four warps as a 2 x 2 grid, i.e. a
+/// 64 x 64 warp tile.
+const TORCH_TILE_4_WARPS: u64 = 80;
 
 #[test]
 fn llama_gate_proj() -> Result<(), ZyxError> {
@@ -48,12 +48,9 @@ fn llama_gate_proj() -> Result<(), ZyxError> {
     // The optimizations read the device's warp size and budgets, so the
     // kernel is bound to a concrete device up front. Without a GPU there is
     // no warp size and no tensor core to measure: skip rather than fail.
-    let Some(dev) =
-        Dev::all().into_iter().find(|d| {
-            !matches!(d, Dev::C | Dev::Host)
-                && d.info().ok().is_some_and(|i| i.tensor_cores && i.supports_dtype(DType::F16).any())
-        })
-    else {
+    let Some(dev) = Dev::all().into_iter().find(|d| {
+        !matches!(d, Dev::C | Dev::Host) && d.info().ok().is_some_and(|i| i.tensor_cores && i.supports_dtype(DType::F16).any())
+    }) else {
         return Ok(());
     };
 

@@ -238,8 +238,9 @@ fn llama_decode_attention_graph() -> Result<(), ZyxError> {
     const LCTX: i64 = 4096;
     const LT: i64 = 100;
     const LREP: i64 = LH / LKV;
-    let Some(dev) =
-        Dev::all().into_iter().find(|d| !matches!(d, Dev::C | Dev::Host) && d.info().ok().is_some_and(|i| i.supports_dtype(DType::F16).any()))
+    let Some(dev) = Dev::all()
+        .into_iter()
+        .find(|d| !matches!(d, Dev::C | Dev::Host) && d.info().ok().is_some_and(|i| i.supports_dtype(DType::F16).any()))
     else {
         return Ok(());
     };
