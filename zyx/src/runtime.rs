@@ -841,7 +841,7 @@ impl Runtime {
         let local = self.graphs[gid].max_input_id;
         self.graphs[gid].max_input_id += 1;
         let id = local.wrapping_shl(16) | u32::from(gid.0);
-        let kind = if dtype == IDX_T && shape.is_null() {
+        let kind = if matches!(leaf, Leaf::Symbolic(_)) && dtype == IDX_T && shape.is_null() {
             ParamKind::Variable
         } else {
             ParamKind::Global

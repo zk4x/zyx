@@ -1933,6 +1933,7 @@ fn initialize_backend() -> Result<(Vec<Mutex<CUDAMemoryPool>>, Vec<Mutex<CUDADev
                         | DTypeCapability::EXP2
                         | DTypeCapability::LN
                         | DTypeCapability::LOG2
+                        | DTypeCapability::POW
                         | DTypeCapability::SIN
                         | DTypeCapability::COS;
                     capability[DType::F64 as usize] = missing.invert();

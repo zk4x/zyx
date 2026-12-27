@@ -1,12 +1,12 @@
 [package]
 name = "zyx-onnx"
-version = "0.17.0"
+version = "0.18.0"
 edition = "2021"
 license = "LGPL-3.0-only WITH Classpath-exception-2.0"
 
 [dependencies]
-zyx = { version = "*", path = "../zyx" }
-zyx-nn = { version = "*", path = "../zyx-nn" }
+zyx = { version = "0.18.0", path = "../zyx" }
+zyx-nn = { version = "0.18.0", path = "../zyx-nn" }
 prost = "0.12.1"
 quick-protobuf = "0.8.1"
 sha1 = "0.10"

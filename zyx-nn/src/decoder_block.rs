@@ -18,7 +18,7 @@ use zyx_derive::Module;
 
 /// Pre-norm decoder block with grouped-query attention and a SwiGLU MLP.
 #[derive(Debug, Clone, Module)]
-#[cfg_attr(feature = "py", pyo3::pyclass)]
+#[cfg_attr(feature = "py", pyo3::pyclass(from_py_object))]
 pub struct DecoderBlock {
     #[gguf("embedding_length", default = 0)]
     n_embd_meta: i64,

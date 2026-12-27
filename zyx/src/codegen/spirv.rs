@@ -9,7 +9,7 @@ use crate::{
     backend::{GwsDim, gws_from_kernel},
     dtype::Constant,
     error::{BackendError, ErrorStatus},
-    kernel::{BOp, GPUOp, IDX_T, Kernel, MemScope, Op, OpId, ParamKind, RangeKind, SpirvOp, UOp},
+    kernel::{BOp, GPUOp, IDX_T, Kernel, MemScope, Op, OpId, PTXOp, ParamKind, RangeKind, SpirvOp, UOp},
     shape::Dim,
     slab::Slab,
 };
@@ -131,6 +131,7 @@ pub enum OpCode {
     OpLogicalNot = 168,
     OpShiftLeftLogical = 196,
     OpShiftRightLogical = 194,
+    OpShiftRightArithmetic = 195,
     OpBitwiseAnd = 199,
     OpBitwiseOr = 197,
     OpBitwiseXOr = 198,
@@ -226,6 +227,7 @@ impl TryFrom<u16> for OpCode {
             168 => Ok(Self::OpLogicalNot),
             196 => Ok(Self::OpShiftLeftLogical),
             194 => Ok(Self::OpShiftRightLogical),
+            195 => Ok(Self::OpShiftRightArithmetic),
             199 => Ok(Self::OpBitwiseAnd),
             197 => Ok(Self::OpBitwiseOr),
             198 => Ok(Self::OpBitwiseXOr),
@@ -1057,6 +1059,17 @@ impl Kernel {
                             });
                         }
                     }
+                    Op::PTX(ref p) if matches!(p.as_ref(), PTXOp::Prmt { .. } | PTXOp::Dp4a { .. }) => {
+                        for val in [8u32, 12, 15, 16, 24, 128, 255] {
+                            let key = Constant::U32(val);
+                            const_pool.entry(key).or_insert_with(|| {
+                                let tid = type_cache[&DType::U32];
+                                let cid = asm.id();
+                                const_entries.push((tid, cid, vec![val]));
+                                cid
+                            });
+                        }
+                    }
                     _ => {}
                 }
                 // Track work sizes from Index ops
@@ -1355,7 +1368,122 @@ impl Kernel {
                         }
                     },
                     Op::Spirv(_) => todo!(),
-                    Op::PTX(_) => todo!(),
+                    Op::PTX(ref p) => match p.as_ref() {
+                        PTXOp::Prmt { a, b, c } => {
+                            let u32_ty = type_cache[&DType::U32];
+                            let bool_ty = type_cache[&DType::Bool];
+                            let a_id = spv_values[a];
+                            let b_id = spv_values[b];
+                            let c_id = spv_values[c];
+                            let c0 = const_pool[&Constant::U32(0)];
+                            let c3 = const_pool[&Constant::U32(3)];
+                            let c4 = const_pool[&Constant::U32(4)];
+                            let c7 = const_pool[&Constant::U32(7)];
+                            let c8 = const_pool[&Constant::U32(8)];
+                            let c15 = const_pool[&Constant::U32(15)];
+                            let c128 = const_pool[&Constant::U32(128)];
+                            let c255 = const_pool[&Constant::U32(255)];
+                            let mut out = c0;
+                            for (i, shift) in [0u32, 4, 8, 12].into_iter().enumerate() {
+                                let sel_raw = asm.id();
+                                if shift == 0 {
+                                    asm.emit_typed(OpBitwiseAnd, u32_ty, sel_raw, &[c_id, c15]);
+                                } else {
+                                    let shifted = asm.id();
+                                    let sh = const_pool[&Constant::U32(shift)];
+                                    asm.emit_typed(OpShiftRightLogical, u32_ty, shifted, &[c_id, sh]);
+                                    asm.emit_typed(OpBitwiseAnd, u32_ty, sel_raw, &[shifted, c15]);
+                                }
+                                let idx = asm.id();
+                                asm.emit_typed(OpBitwiseAnd, u32_ty, idx, &[sel_raw, c7]);
+                                let hi = asm.id();
+                                asm.emit_typed(OpUGreaterThanEqual, bool_ty, hi, &[idx, c4]);
+                                let word = asm.id();
+                                asm.emit_typed(OpSelect, u32_ty, word, &[hi, b_id, a_id]);
+                                let byte_off = asm.id();
+                                asm.emit_typed(OpBitwiseAnd, u32_ty, byte_off, &[idx, c3]);
+                                let bit_sh = asm.id();
+                                asm.emit_typed(OpShiftLeftLogical, u32_ty, bit_sh, &[byte_off, c3]);
+                                let byte = asm.id();
+                                asm.emit_typed(OpShiftRightLogical, u32_ty, byte, &[word, bit_sh]);
+                                asm.emit_typed(OpBitwiseAnd, u32_ty, byte, &[byte, c255]);
+                                let sign_bit = asm.id();
+                                asm.emit_typed(OpBitwiseAnd, u32_ty, sign_bit, &[byte, c128]);
+                                let is_neg = asm.id();
+                                asm.emit_typed(OpINotEqual, bool_ty, is_neg, &[sign_bit, c0]);
+                                let sign = asm.id();
+                                asm.emit_typed(OpSelect, u32_ty, sign, &[is_neg, c255, c0]);
+                                let rep_bit = asm.id();
+                                asm.emit_typed(OpBitwiseAnd, u32_ty, rep_bit, &[sel_raw, c8]);
+                                let rep = asm.id();
+                                asm.emit_typed(OpINotEqual, bool_ty, rep, &[rep_bit, c0]);
+                                let chosen = asm.id();
+                                asm.emit_typed(OpSelect, u32_ty, chosen, &[rep, sign, byte]);
+                                let part = asm.id();
+                                let out_shift = const_pool[&Constant::U32((i as u32) * 8)];
+                                if out_shift == c0 {
+                                    asm.emit_typed(OpBitwiseOr, u32_ty, part, &[out, chosen]);
+                                } else {
+                                    let placed = asm.id();
+                                    asm.emit_typed(OpShiftLeftLogical, u32_ty, placed, &[chosen, out_shift]);
+                                    asm.emit_typed(OpBitwiseOr, u32_ty, part, &[out, placed]);
+                                }
+                                out = part;
+                            }
+                            spv_values.insert(op_id, out);
+                        }
+                        PTXOp::Dp4a { a, b, c } => {
+                            let u32_ty = type_cache[&DType::U32];
+                            let i32_ty = type_cache[&DType::I32];
+                            let a_id = spv_values[a];
+                            let b_id = spv_values[b];
+                            let c_id = spv_values[c];
+                            let c24 = const_pool[&Constant::U32(24)];
+                            let mut acc = asm.id();
+                            asm.emit_typed(OpBitcast, i32_ty, acc, &[c_id]);
+                            for shift in [0u32, 8, 16, 24] {
+                                let shift_id = const_pool[&Constant::U32(shift)];
+                                let byte = |asm: &mut Asm, word: u32| -> u32 {
+                                    let shifted = asm.id();
+                                    if shift == 0 {
+                                        asm.emit_typed(OpShiftLeftLogical, u32_ty, shifted, &[word, c24]);
+                                    } else {
+                                        let right = asm.id();
+                                        asm.emit_typed(OpShiftRightLogical, u32_ty, right, &[word, shift_id]);
+                                        asm.emit_typed(OpShiftLeftLogical, u32_ty, shifted, &[right, c24]);
+                                    }
+                                    let bits = asm.id();
+                                    asm.emit_typed(OpBitcast, i32_ty, bits, &[shifted]);
+                                    let signed = asm.id();
+                                    asm.emit_typed(OpShiftRightArithmetic, i32_ty, signed, &[bits, c24]);
+                                    signed
+                                };
+                                let av = byte(&mut asm, a_id);
+                                let bv = byte(&mut asm, b_id);
+                                let prod = asm.id();
+                                asm.emit_typed(OpIMul, i32_ty, prod, &[av, bv]);
+                                let sum = asm.id();
+                                asm.emit_typed(OpIAdd, i32_ty, sum, &[acc, prod]);
+                                acc = sum;
+                            }
+                            let rid = asm.id();
+                            asm.emit_typed(OpBitcast, u32_ty, rid, &[acc]);
+                            spv_values.insert(op_id, rid);
+                        }
+                        PTXOp::VLdMatrix { .. }
+                        | PTXOp::LdMatrix { .. }
+                        | PTXOp::CvtaShared { .. }
+                        | PTXOp::SharedBase { .. }
+                        | PTXOp::LdShared { .. }
+                        | PTXOp::StShared { .. }
+                        | PTXOp::CvtRni { .. }
+                        | PTXOp::Bytes(_) => {
+                            return Err(BackendError {
+                                status: ErrorStatus::KernelCompilation,
+                                context: "SPIR-V: device-specific PTX op reached codegen".into(),
+                            });
+                        }
+                    },
                     // A lane vector that reached here was kept by `devectorize`
                     // because the device advertises that width in
                     // `supported_vec_lens`, but this renderer has no vector

@@ -152,8 +152,8 @@ fn build_softmax_kernel(kz: &Kernelizer<'_>, m: SoftmaxMatch) -> Option<JitKerne
     // Params must all precede GlobalMut/non-param ops in a post-linearize
     // kernel, so create every Variable leaf first.
     for &c in &order {
-        if let Op::Param { dtype, shape, id: cons_id, .. } = &kz.ops[c].op {
-            if !shape.is_null() || *dtype != crate::kernel::IDX_T {
+        if let Op::Param { kind, dtype, shape, id: cons_id, .. } = &kz.ops[c].op {
+            if *kind != ParamKind::Variable || !shape.is_null() || *dtype != crate::kernel::IDX_T {
                 return None;
             }
             let op_id = kernel.variable(crate::kernel::IDX_T);

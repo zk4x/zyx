@@ -290,15 +290,15 @@ impl Kernelizer<'_> {
                 // Boundary input: load the class from storage, same as a leaf.
                 // A shape-NULL leaf is a scalar variable — replayed on demand
                 // by its consumers, never materialized.
-                if matches!(&self.ops[nid].op, Op::Param { shape, dtype, .. } if shape.is_null() && dtype == &IDX_T) {
+                if matches!(&self.ops[nid].op, Op::Param { kind: ParamKind::Variable, .. }) {
                     continue;
                 }
                 let (kid, op_id) = self.new_load_kernel(cid, rcs[&cid]);
                 visited.insert(cid, (kid, op_id));
             } else {
                 match self.ops[nid].op {
-                    Op::Param { shape, dtype, .. } => {
-                        if shape.is_null() && dtype == IDX_T {
+                    Op::Param { shape, kind, .. } => {
+                        if kind == ParamKind::Variable {
                             // Scalar dim variable: replayed on demand by its
                             // consumers, never materialized.
                         } else {
@@ -767,7 +767,7 @@ impl Kernelizer<'_> {
                             // slice, never on the kernel's contents.
                             let dst_kernel = self.jit_kernels[dst_kid].kernel.clone();
                             let dst_loads = self.jit_kernels[dst_kid].loads.clone();
-                            let is_var_class = |g: &Self, c: OpId| matches!(&g.ops[c].op, Op::Param { dtype, shape, .. } if dtype == &IDX_T && shape.is_null());
+                            let is_var_class = |g: &Self, c: OpId| matches!(&g.ops[c].op, Op::Param { kind: ParamKind::Variable, .. });
 
                             // Backtrace to dst's base param: the op the store writes
                             // through, whatever else the slice computes around it.

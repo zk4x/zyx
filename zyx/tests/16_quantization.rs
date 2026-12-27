@@ -5,7 +5,7 @@
 //! pipeline on 4 super-blocks. Each part tested alone with exact asserts,
 //! then the whole thing byte-exact. Runs on C; that is expected.
 
-use zyx::{DType, QDType, Tensor, ZyxError, f16};
+use zyx::{DType, DTypeCapability, QDType, Tensor, ZyxError, f16};
 
 /// One quantized reference case: dtype, raw block bytes, and the
 /// `(index, expected)` spot checks.
@@ -121,7 +121,7 @@ fn q4k_u8_to_bf16_cast() -> Result<(), ZyxError> {
 
 #[test]
 fn q4k_bf16_bcast_mul() -> Result<(), ZyxError> {
-    if !Tensor::dtype_capability(DType::BF16).any() {
+    if !Tensor::dtype_capability(DType::BF16).contains(DTypeCapability::CAST | DTypeCapability::STORAGE | DTypeCapability::MUL) {
         return Ok(());
     }
     let a: Vec<f32> = vec![1.0, 0.5, 2.0, 3.0];
@@ -141,7 +141,9 @@ fn q4k_bf16_bcast_mul() -> Result<(), ZyxError> {
 
 #[test]
 fn q4k_repack_whole() -> Result<(), ZyxError> {
-    if !Tensor::dtype_capability(DType::F16).any() || !Tensor::dtype_capability(DType::BF16).any() {
+    if !Tensor::dtype_capability(DType::F16).any()
+        || !Tensor::dtype_capability(DType::BF16).contains(DTypeCapability::CAST | DTypeCapability::STORAGE | DTypeCapability::MUL)
+    {
         return Ok(());
     }
     // 16 super-blocks = 64x64 weights = 4 tiles = 1 page. Full pipeline

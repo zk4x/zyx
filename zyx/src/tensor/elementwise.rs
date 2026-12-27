@@ -865,7 +865,16 @@ impl Tensor {
     /// Returns an error if the tensors are non-broadcastable.
     pub fn minimum(&self, rhs: impl Into<Tensor>) -> Result<Tensor, ZyxError> {
         let (x, y) = Tensor::broadcast(self.clone(), rhs)?;
-        let x_lt_y = x.cmplt(y.clone())?;
-        x_lt_y.select(x, y)
+        if x.dtype().is_float() {
+            // `min(x, y) = -max(-x, -y)` keeps Max's tie-splitting gradient
+            // while staying exact for infinities and without rounding through
+            // an extra arithmetic formula.
+            let neg_x = -&x;
+            let neg_y = -&y;
+            Ok(-neg_x.maximum(neg_y)?)
+        } else {
+            let x_lt_y = x.cmplt(y.clone())?;
+            x_lt_y.select(x, y)
+        }
     }
 }

@@ -134,6 +134,71 @@ fn slot_base(kernel: &Kernel, idx: OpId) -> u16 {
     u16::try_from(at).expect("PTX: register slot out of range")
 }
 
+/// The factor the lane-0 offset of an index expression is known to be
+/// divisible by. `0` means "always divisible" (an `Unroll` lane starts at
+/// offset 0). The vector codegen uses this to keep `ld/st.v4` only on
+/// naturally aligned addresses; PTX vector accesses fault otherwise, and a
+/// cumsum window or an odd row stride is not alignable.
+fn index_align_factor(kernel: &Kernel, id: OpId) -> i64 {
+    let gcd = |mut a: i64, mut b: i64| {
+        while b != 0 {
+            let r = a % b;
+            a = b;
+            b = r;
+        }
+        a.abs()
+    };
+    match kernel.at(id) {
+        Op::Const(c) => c.as_dim().map(|v| v.saturating_abs()).unwrap_or(1),
+        Op::Unroll { .. } => 0,
+        Op::Cast { x, .. } | Op::Bitcast { x, .. } | Op::Unary { x, .. } => index_align_factor(kernel, *x),
+        Op::Binary { x, y, bop } => {
+            let kx = index_align_factor(kernel, *x);
+            let ky = index_align_factor(kernel, *y);
+            match bop {
+                BOp::Add | BOp::Sub => gcd(kx, ky),
+                BOp::Mul => {
+                    if kx == 0 || ky == 0 {
+                        0
+                    } else {
+                        kx.saturating_mul(ky)
+                    }
+                }
+                BOp::Div => match kernel.resolve_const(*y).and_then(Constant::as_dim) {
+                    Some(c) if c > 0 && (kx == 0 || kx % c == 0) => {
+                        if kx == 0 {
+                            0
+                        } else {
+                            kx / c
+                        }
+                    }
+                    _ => 1,
+                },
+                BOp::BitShiftLeft => match kernel.resolve_const(*y).and_then(Constant::as_dim) {
+                    Some(s) if (0..=62).contains(&s) => {
+                        if kx == 0 {
+                            0
+                        } else {
+                            kx.saturating_mul(1i64 << s)
+                        }
+                    }
+                    _ => 1,
+                },
+                _ => 1,
+            }
+        }
+        _ => 1,
+    }
+}
+
+fn index_aligned(kernel: &Kernel, idx: OpId, width: Dim) -> bool {
+    if width <= 1 {
+        return true;
+    }
+    let factor = index_align_factor(kernel, idx);
+    factor == 0 || factor % width == 0
+}
+
 struct Compiler {
     var_map: Map<OpId, u16>,
     /// Ops that name an existing register instead of owning one (a component
@@ -403,7 +468,15 @@ impl Compiler {
 
     /// Emit a load from `[ %address ]` into the register(s) at `reg`.
     /// `space` is one of "global", "shared", "local".
-    fn emit_load(&mut self, shape: &[Dim], dtype: DType, reg: u16, space: &str, addr: &str) -> Result<(), BackendError> {
+    fn emit_load(
+        &mut self,
+        shape: &[Dim],
+        dtype: DType,
+        reg: u16,
+        space: &str,
+        addr: &str,
+        aligned: bool,
+    ) -> Result<(), BackendError> {
         match shape {
             [] if dtype == DType::Bool => {
                 // A predicate has no memory form: read the byte, then compare.
@@ -422,7 +495,18 @@ impl Compiler {
                     _ = writeln!(self.body, "{}ld.{}.{} %r{reg}, [{addr}];", self.indent, space, dtype.mem_ptx());
                 }
             }
-            [4] if dtype == DType::F32 => {
+            [n] if dtype == DType::Bool => {
+                let n = usize::try_from(*n).expect("PTX: vector width");
+                for i in 0..n {
+                    let off = i;
+                    let a = if off == 0 { addr.to_string() } else { format!("{addr}+{off}") };
+                    let tmp = self.new_reg(DType::U32, Vec::new(), 1);
+                    _ = writeln!(self.body, "{}ld.{}.u8 %r{tmp}, [{a}];", self.indent, space);
+                    _ = writeln!(self.body, "{}setp.ne.u32 %r{}, %r{tmp}, 0;", self.indent, reg + i as u16);
+                    self.release_reg(tmp);
+                }
+            }
+            [4] if dtype == DType::F32 && aligned => {
                 _ = writeln!(
                     self.body,
                     "{}ld.{}.v4.f32 {{%r{reg}, %r{}, %r{}, %r{}}}, [{addr}];",
@@ -434,8 +518,9 @@ impl Compiler {
                 );
             }
             // A vector of f16 pairs: one 32-bit word per pair, unpacked into
-            // one 16-bit slot per element.
-            [n] if matches!(dtype, DType::F16 | DType::BF16) && *n % 2 == 0 && *n <= 8 => {
+            // one 16-bit slot per element. Only on a naturally aligned
+            // address; otherwise the generic arm reads each element scalar.
+            [n] if aligned && matches!(dtype, DType::F16 | DType::BF16) && *n % 2 == 0 && *n <= 8 => {
                 let words = usize::try_from(n / 2).expect("pack word count");
                 let t = self.new_reg(DType::U32, vec![Dim::from(words as i64)], words as u32);
                 match words {
@@ -519,14 +604,21 @@ impl Compiler {
         Ok(out)
     }
 
-    fn emit_store(&mut self, shape: &[Dim], dtype: DType, regs: &[u16], addr: &str) -> Result<(), BackendError> {
+    fn emit_store(
+        &mut self,
+        shape: &[Dim],
+        dtype: DType,
+        regs: &[u16],
+        addr: &str,
+        aligned: bool,
+    ) -> Result<(), BackendError> {
         if matches!(dtype, DType::F16 | DType::BF16) && shape.is_empty() {
             let tmp = self.new_reg(DType::U16, Vec::new(), 1);
             _ = writeln!(self.body, "{}mov.b16 %r{tmp}, %r{};", self.indent, regs[0]);
             _ = writeln!(self.body, "{}st.global.b16 [{addr}], %r{tmp};", self.indent);
             self.release_reg(tmp);
         } else {
-            self.emit_store_space(shape, dtype, regs, "global", addr)?;
+            self.emit_store_space(shape, dtype, regs, "global", addr, aligned)?;
         }
         Ok(())
     }
@@ -540,28 +632,44 @@ impl Compiler {
         regs: &[u16],
         space: &str,
         addr: &str,
+        aligned: bool,
     ) -> Result<(), BackendError> {
         let list = |regs: &[u16]| regs.iter().map(|r| format!("%r{r}")).collect::<Vec<_>>().join(", ");
         match shape {
+            [] if dtype == DType::Bool => {
+                let gstu = self.new_reg(DType::U32, Vec::new(), 1);
+                _ = writeln!(self.body, "{}selp.u32 %r{gstu}, 1, 0, %r{};", self.indent, regs[0]);
+                _ = writeln!(self.body, "{}st.{}.u8 [{addr}], %r{gstu};", self.indent, space);
+                self.release_reg(gstu);
+            }
             [] => {
                 _ = writeln!(self.body, "{}st.{}.{} [{addr}], %r{};", self.indent, space, dtype.mem_ptx(), regs[0]);
+            }
+            [n] if dtype == DType::Bool => {
+                let n = usize::try_from(*n).expect("vector width");
+                for i in 0..n {
+                    let off = i;
+                    let a = if off == 0 { addr.to_string() } else { format!("{addr}+{off}") };
+                    let r = if regs.len() == 1 { regs[0] } else { regs[i] };
+                    let gstu = self.new_reg(DType::U32, Vec::new(), 1);
+                    _ = writeln!(self.body, "{}selp.u32 %r{gstu}, 1, 0, %r{r};", self.indent);
+                    _ = writeln!(self.body, "{}st.{}.u8 [{a}], %r{gstu};", self.indent, space);
+                    self.release_reg(gstu);
+                }
             }
             // A vector of f32 (or any non-f16 element): one `v<n>` store of
             // the operand's registers, in component order — a `Stack` of
             // accumulator slots is exactly this. A value with a single
-            // component broadcasts into every lane.
-            [n] if dtype != DType::F16 && dtype != DType::BF16 && *n <= 4 => {
+            // component broadcasts into every lane. v2/v4 require natural
+            // alignment; unaligned accesses fall through to scalar stores.
+            [n] if aligned && dtype != DType::F16 && dtype != DType::BF16 && (*n == 2 || *n == 4) => {
                 let v = usize::try_from(*n).expect("vector width");
                 let regs: Vec<u16> = if regs.len() == 1 { vec![regs[0]; v] } else { regs.to_vec() };
-                let (op, list) = if v == 1 {
-                    (format!("st.{}.{}", space, dtype.mem_ptx()), list(&regs))
-                } else {
-                    (format!("st.{}.v{v}.{}", space, dtype.mem_ptx()), list(&regs))
-                };
-                _ = writeln!(self.body, "{}{op} [{addr}], {{{list}}};", self.indent);
+                let op = format!("st.{}.v{v}.{}", space, dtype.mem_ptx());
+                _ = writeln!(self.body, "{}{op} [{addr}], {{{list}}};", self.indent, list = list(&regs));
             }
             // A vector of f16 pairs: pack the 16-bit slots into 32-bit words.
-            [n] if matches!(dtype, DType::F16 | DType::BF16) && *n % 2 == 0 && *n <= 8 => {
+            [n] if aligned && matches!(dtype, DType::F16 | DType::BF16) && *n % 2 == 0 && *n <= 8 => {
                 let words = usize::try_from(n / 2).expect("pack word count");
                 let t = self.new_reg(DType::U32, vec![Dim::from(words as i64)], words as u32);
                 for w in 0..words {
@@ -729,7 +837,7 @@ impl Kernel {
                         let reg = comp.new_var(op_id, dtype, Vec::new(), rc);
                         let ptr = comp.new_reg(DType::U64, Vec::new(), 1);
                         _ = writeln!(comp.body, "{}ld.param.u64 %r{ptr}, [g{op_id}];", comp.indent);
-                        comp.emit_load(&[], dtype, reg, "global", &format!("%r{ptr}"))?;
+                        comp.emit_load(&[], dtype, reg, "global", &format!("%r{ptr}"), true)?;
                         comp.release_reg(ptr);
                     }
                     ParamKind::Global | ParamKind::GlobalMut => {
@@ -848,7 +956,11 @@ impl Kernel {
                                 Op::Param { kind: ParamKind::Global, .. } => "global.nc.L2::128B",
                                 _ => "global",
                             };
-                            comp.emit_load(&access_shape, dtype, reg, space, &addr)?;
+                            let aligned = match access_shape.as_slice() {
+                                [width] => index_aligned(self, src_idx, *width),
+                                _ => true,
+                            };
+                            comp.emit_load(&access_shape, dtype, reg, space, &addr, aligned)?;
                             comp.release_reg(address);
                         }
                         MemScope::Local => {
@@ -869,7 +981,11 @@ impl Kernel {
                             _ = writeln!(comp.body, "{}add.u32 %r{address}, %r{address}, %r{t};", comp.indent);
                             comp.release_reg(t);
                             let addr = format!("%r{address}");
-                            comp.emit_load(&access_shape, dtype, reg, "shared", &addr)?;
+                            let aligned = match access_shape.as_slice() {
+                                [width] => index_aligned(self, src_idx, *width),
+                                _ => true,
+                            };
+                            comp.emit_load(&access_shape, dtype, reg, "shared", &addr, aligned)?;
                             comp.release_reg(address);
                         }
                         MemScope::Register => {
@@ -916,37 +1032,26 @@ impl Kernel {
                             // so consecutive accesses cannot overlap their
                             // address math and ptxas must serialize them.
                             let address = comp.new_reg(DType::U64, Vec::new(), 1);
-                            if dtype == DType::Bool {
-                                let gstu = comp.new_reg(DType::U32, Vec::new(), 1);
-                                let idx = comp.get_var_addr(dst_idx);
-                                let x = comp.get_var(x);
-                                _ = writeln!(comp.body, "{}selp.u32 %r{gstu}, 1, 0, %r{x};", comp.indent);
-                                if IDX_T.bit_size() == 64 {
-                                    if offset != idx {
-                                        _ = writeln!(comp.body, "{}mov.u64 %r{offset}, %r{idx};", comp.indent);
-                                    }
-                                } else {
-                                    _ = writeln!(comp.body, "{}cvt.u64.u32 %r{offset}, %r{idx};", comp.indent);
+                            let idx = comp.get_var_addr(dst_idx);
+                            let regs = comp.components_of(self, x, &dtypes)?;
+                            let regs = comp.convert_store(&regs, value_dtype, dtype)?;
+                            if IDX_T.bit_size() == 64 {
+                                if offset != idx {
+                                    _ = writeln!(comp.body, "{}mov.u64 %r{offset}, %r{idx};", comp.indent);
                                 }
-                                _ = writeln!(comp.body, "{}add.u64 %r{address}, %p{dst_buf}, %r{offset};", comp.indent);
-                                _ = writeln!(comp.body, "{}st.global.u8 [%r{address}], %r{gstu};", comp.indent);
-                                comp.release_reg(gstu);
                             } else {
-                                let idx = comp.get_var_addr(dst_idx);
-                                let regs = comp.components_of(self, x, &dtypes)?;
-                                let regs = comp.convert_store(&regs, value_dtype, dtype)?;
-                                if IDX_T.bit_size() == 64 {
-                                    if offset != idx {
-                                        _ = writeln!(comp.body, "{}mov.u64 %r{offset}, %r{idx};", comp.indent);
-                                    }
-                                } else {
-                                    _ = writeln!(comp.body, "{}cvt.u64.u32 %r{offset}, %r{idx};", comp.indent);
-                                }
-                                _ = writeln!(comp.body, "{}shl.b64 %r{offset}, %r{offset}, {byte_shift};", comp.indent);
-                                _ = writeln!(comp.body, "{}add.u64 %r{address}, %p{dst_buf}, %r{offset};", comp.indent);
-                                let addr = format!("%r{address}");
-                                comp.emit_store(&access_shape, dtype, &regs, &addr)?;
+                                _ = writeln!(comp.body, "{}cvt.u64.u32 %r{offset}, %r{idx};", comp.indent);
                             }
+                            if dtype != DType::Bool {
+                                _ = writeln!(comp.body, "{}shl.b64 %r{offset}, %r{offset}, {byte_shift};", comp.indent);
+                            }
+                            _ = writeln!(comp.body, "{}add.u64 %r{address}, %p{dst_buf}, %r{offset};", comp.indent);
+                            let addr = format!("%r{address}");
+                            let aligned = match access_shape.as_slice() {
+                                [width] => index_aligned(self, dst_idx, *width),
+                                _ => true,
+                            };
+                            comp.emit_store(&access_shape, dtype, &regs, &addr, aligned)?;
                             comp.release_reg(address);
                         }
                         MemScope::Local => {
@@ -968,7 +1073,11 @@ impl Kernel {
                             _ = writeln!(comp.body, "{}add.u32 %r{address}, %r{address}, %r{t};", comp.indent);
                             comp.release_reg(t);
                             let addr = format!("%r{address}");
-                            comp.emit_store_space(&access_shape, dtype, &regs, "shared", &addr)?;
+                            let aligned = match access_shape.as_slice() {
+                                [width] => index_aligned(self, dst_idx, *width),
+                                _ => true,
+                            };
+                            comp.emit_store_space(&access_shape, dtype, &regs, "shared", &addr, aligned)?;
                             comp.release_reg(address);
                         }
                         MemScope::Register => {
@@ -1971,7 +2080,7 @@ impl Kernel {
                         let a = comp.get_var_addr(*addr);
                         let reg = comp.new_var(op_id, dtype, access_shape.clone(), rcs[&op_id]);
                         let addr = format!("%r{a}");
-                        comp.emit_load(&access_shape, dtype, reg, "shared", &addr)?;
+                        comp.emit_load(&access_shape, dtype, reg, "shared", &addr, false)?;
                     }
                     // `st.shared` at a byte offset the IR computed.
                     PTXOp::StShared { addr, src, .. } => {
@@ -1980,7 +2089,7 @@ impl Kernel {
                         let a = comp.get_var_addr(*addr);
                         let regs = comp.components_of(self, *src, &dtypes)?;
                         let addr = format!("%r{a}");
-                        comp.emit_store_space(&access_shape, dtype, &regs, "shared", &addr)?;
+                        comp.emit_store_space(&access_shape, dtype, &regs, "shared", &addr, false)?;
                     }
                 },
                 Op::Copy { .. } => {

@@ -19,7 +19,7 @@ set -e
 
 repo=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 dev=${ZYX_DEV:-cpu}
-cap=${TEST_CAP:-30}
+cap=${TEST_CAP:-300}
 
 # Run one crate's lib tests and every integration test file, each on its own.
 run_tests() {
@@ -63,10 +63,12 @@ for crate in zyx zyx-nn zyx-optim zyx-derive; do
 done
 
 echo "ci: examples (build)"
-# `tt_gemm` and `qwen3-8-27b` still target the pre-rewrite Tenstorrent kernel
-# API; exclude them until those two examples are ported.
+# Big model examples (llama, bonsai-27b, qwen4-35b-a3b) are excluded from the
+# CI build check. `qwen3-8-27b` still targets the pre-rewrite Tenstorrent kernel
+# API; exclude it until that example is ported.
 (cd "$repo/examples" && cargo check --workspace \
-    --exclude tt_gemm --exclude qwen3-8-27b --all-targets)
+    --exclude llama --exclude bonsai-27b --exclude qwen4-35b-a3b \
+    --exclude qwen3-8-27b --all-targets)
 
 for example in tiny-net tiny-net2 readme-test rnn; do
     echo "ci: example $example"

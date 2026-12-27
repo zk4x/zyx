@@ -303,8 +303,8 @@ fn build_quantize_kernel(kz: &Kernelizer<'_>, m: QuantizeMatch) -> Option<JitKer
     let mut map: Map<OpId, OpId> = Map::default();
 
     for &c in &order {
-        if let Op::Param { dtype, shape, id: cons_id, .. } = &kz.ops[c].op {
-            if !shape.is_null() || *dtype != crate::kernel::IDX_T {
+        if let Op::Param { kind, dtype, shape, id: cons_id, .. } = &kz.ops[c].op {
+            if *kind != ParamKind::Variable || !shape.is_null() || *dtype != crate::kernel::IDX_T {
                 return None;
             }
             let op_id = kernel.variable(crate::kernel::IDX_T);

@@ -20,6 +20,8 @@
   - [x] mma fragments: stack lanes into one fragment
 
 - [ ] backend
+  - [ ] cleanup op variants - PTX only for PTX, SPIRV only for SPIRV, etc.
+        with all things that have lowring for multiple being GPUOp
   - [x] c (clang)
     - [x] optional openmp
   - [x] cuda

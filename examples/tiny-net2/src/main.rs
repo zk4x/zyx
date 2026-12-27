@@ -36,6 +36,7 @@ fn main() -> Result<(), ZyxError> {
 
     for _ in 0..100 {
         let tape = Tape::new(&net)?;
+        tape.extend(optim.iter())?;
         let y = net.forward(&x);
         let loss = y.mse_loss(&target)?;
         let grads = tape.gradient(&loss, &net);

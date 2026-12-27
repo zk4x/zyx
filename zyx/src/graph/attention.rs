@@ -733,8 +733,8 @@ fn build_attention_kernel(kz: &Kernelizer<'_>, out: OpId, out_steps: &[OutStep],
     let order = kz.symbolic_postorder(&all_dims).ok()?;
     let mut map: Map<OpId, OpId> = Map::default();
     for &c in &order {
-        if let Op::Param { dtype, shape, id: cons_id, .. } = &kz.ops[c].op {
-            if !shape.is_null() || *dtype != crate::kernel::IDX_T {
+        if let Op::Param { kind, dtype, shape, id: cons_id, .. } = &kz.ops[c].op {
+            if *kind != ParamKind::Variable || !shape.is_null() || *dtype != crate::kernel::IDX_T {
                 return None;
             }
             let op_id = kernel.variable(crate::kernel::IDX_T);
@@ -1083,8 +1083,8 @@ fn build_rmsnorm_kernel(kz: &Kernelizer<'_>, m: &NormMatch, steps: &[OutStep], d
     let mut loads: Vec<OpId> = Vec::new();
     let mut map: Map<OpId, OpId> = Map::default();
     for &c in &order {
-        if let Op::Param { dtype, shape, id: cons_id, .. } = &kz.ops[c].op {
-            if !shape.is_null() || *dtype != crate::kernel::IDX_T {
+        if let Op::Param { kind, dtype, shape, id: cons_id, .. } = &kz.ops[c].op {
+            if *kind != ParamKind::Variable || !shape.is_null() || *dtype != crate::kernel::IDX_T {
                 return None;
             }
             let op_id = kernel.variable(crate::kernel::IDX_T);
