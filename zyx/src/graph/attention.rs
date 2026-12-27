@@ -1082,7 +1082,6 @@ fn match_rmsnorm(kz: &Kernelizer<'_>, out: OpId, dims: &mut Vec<OpId>) -> Option
 }
 
 fn build_rmsnorm_kernel(kz: &Kernelizer<'_>, m: &NormMatch, steps: &[OutStep], dims: &[OpId]) -> Option<JitKernelData> {
-    const THREADS: u32 = 512;
     let producer: Map<OpId, (JitKernelId, usize)> =
         kz.jit_kernels.iter().flat_map(|(kid, d)| d.stores.iter().map(move |&cid| (cid, (kid, 0)))).collect();
     let mut all_dims = dims.to_vec();
@@ -1166,27 +1165,18 @@ fn build_rmsnorm_kernel(kz: &Kernelizer<'_>, m: &NormMatch, steps: &[OutStep], d
     let h_dim = dim_of(&map, out_shape[rank - 1]);
     let zero_i = kernel.const_idx(0i64);
     let one_i = kernel.const_idx(1i64);
-    let block_i = kernel.const_idx(i64::from(THREADS));
     let mut rows = one_i;
     for &d in &out_shape[..rank - 1] {
         rows = kernel.mul(rows, dim_of(&map, d));
     }
     let row = kernel.group_range(0, rows);
     let row_coords = unflatten_index(&mut kernel, &map, row, &out_shape[..rank - 1]);
-    let tx = kernel.local_range(0, THREADS);
-    let h_minus_1 = kernel.sub(h_dim, one_i);
-    let padded = kernel.add(h_minus_1, block_i);
-    let trips = kernel.div(padded, block_i);
     let zero = kernel.const_val(0.0f32);
     let acc = kernel.storage(DType::F32, MemScope::Register, 1);
-    let shared = kernel.storage(DType::F32, MemScope::Local, i64::from(THREADS / 32));
     kernel.store(acc, zero, zero_i);
-    kernel.loop_over(trips, |k, trip| {
-        let d = k.mad(trip, block_i, tx);
-        let valid = k.cmplt(d, h_dim);
-        let d_safe = k.select(valid, d, zero_i);
+    kernel.loop_over(h_dim, |k, d| {
         let mut coords = row_coords.clone();
-        coords.push(d_safe);
+        coords.push(d);
         let xv = eval_bound_expr(k, &map, kz, &leaf_params, x_view.root, &coords);
         let xf = if k.dtype(xv) == DType::F32 {
             xv
@@ -1194,53 +1184,26 @@ fn build_rmsnorm_kernel(kz: &Kernelizer<'_>, m: &NormMatch, steps: &[OutStep], d
             k.cast(xv, DType::F32)
         };
         let sq = k.mul(xf, xf);
-        let masked = k.select(valid, sq, zero);
         let prev = k.load(acc, zero_i);
-        let sum = k.add(prev, masked);
+        let sum = k.add(prev, sq);
         k.store(acc, sum, zero_i);
     });
-    let partial = kernel.load(acc, zero_i);
-    let warp_sum = kernel.warp_reduce(partial);
-    let thirty_two = kernel.const_idx(32i64);
-    let lane = kernel.mod_(tx, thirty_two);
-    let warp_id = kernel.div(tx, thirty_two);
-    let is_lane0 = kernel.equal(lane, zero_i);
-    kernel.if_over(is_lane0, |k| {
-        k.store(shared, warp_sum, warp_id);
-    });
-    kernel.barrier();
-    let total_acc = kernel.storage(DType::F32, MemScope::Register, 1);
-    kernel.if_over(is_lane0, |k| {
-        k.store(total_acc, zero, zero_i);
-        k.loop_over(i64::from(THREADS / 32), |k, i| {
-            let v = k.load(shared, i);
-            let p = k.load(total_acc, zero_i);
-            let s = k.add(p, v);
-            k.store(total_acc, s, zero_i);
-        });
-        let total = k.load(total_acc, zero_i);
-        k.store(shared, total, zero_i);
-    });
-    kernel.barrier();
-    let total = kernel.load(shared, zero_i);
+    let total = kernel.load(acc, zero_i);
     let h_f = kernel.cast(h_dim, DType::F32);
     let mean = kernel.div(total, h_f);
     let eps = kernel.const_val(m.eps);
     let shifted = kernel.add(mean, eps);
     let inv = kernel.rsqrt(shifted);
-    kernel.loop_over(trips, |k, trip| {
-        let d = k.mad(trip, block_i, tx);
-        let valid = k.cmplt(d, h_dim);
-        let d_safe = k.select(valid, d, zero_i);
+    kernel.loop_over(h_dim, |k, d| {
         let mut coords = row_coords.clone();
-        coords.push(d_safe);
+        coords.push(d);
         let xv = eval_bound_expr(k, &map, kz, &leaf_params, x_view.root, &coords);
         let xf = if k.dtype(xv) == DType::F32 {
             xv
         } else {
             k.cast(xv, DType::F32)
         };
-        let wv = eval_bound_expr(k, &map, kz, &leaf_params, w_view.root, &[d_safe]);
+        let wv = eval_bound_expr(k, &map, kz, &leaf_params, w_view.root, &[d]);
         let wf = if k.dtype(wv) == DType::F32 {
             wv
         } else {
@@ -1259,9 +1222,7 @@ fn build_rmsnorm_kernel(kz: &Kernelizer<'_>, m: &NormMatch, steps: &[OutStep], d
             val = k.cast(val, m.out_dtype);
         }
         let out_idx = flatten_index(k, &map, &coords, out_shape);
-        k.if_over(valid, |k| {
-            k.store(out_param, val, out_idx);
-        });
+        k.store(out_param, val, out_idx);
     });
     Some(JitKernelData { kernel, outputs: Vec::new(), loads, stores: vec![m.output] })
 }

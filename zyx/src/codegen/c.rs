@@ -48,6 +48,7 @@ impl Kernel {
         let mut var_params: Map<OpId, DType> = Map::with_hasher(BuildHasherDefault::new());
 
         let mut loop_id: u8 = 0;
+        let mut omp_first_private: usize = 0;
         let mut global_cast = String::new();
         let mut n_params: usize = 0;
         {
@@ -206,6 +207,7 @@ impl Kernel {
                         });
                     };
                     if index_loop_depth == 0 && has_openmp {
+                        omp_first_private = registers.len();
                         _ = writeln!(source, "{indent}#pragma omp parallel for zyx_omp_private");
                     }
                     let len = get_var(len, &constants, &indices, &reg_map, &mut registers, loop_id, &var_params)?;
@@ -728,12 +730,21 @@ impl Kernel {
         }
 
         if has_openmp && source.contains("zyx_omp_private") {
-            let private = if registers.is_empty() {
-                String::new()
-            } else {
-                format!(" private({})", (0..registers.len()).map(|i| format!("r{i}")).collect::<Vec<_>>().join(", "))
-            };
-            source = source.replace(" zyx_omp_private", &private);
+            // Registers assigned before the parallel loop hold loop-invariant
+            // values: each thread must start with a copy (firstprivate), not
+            // an uninitialized private slot. Registers created inside the loop
+            // belong solely to that thread.
+            let first = omp_first_private.min(registers.len());
+            let mut clauses = String::new();
+            if first > 0 {
+                let list = (0..first).map(|i| format!("r{i}")).collect::<Vec<_>>().join(", ");
+                _ = write!(clauses, " firstprivate({list})");
+            }
+            if registers.len() > first {
+                let list = (first..registers.len()).map(|i| format!("r{i}")).collect::<Vec<_>>().join(", ");
+                _ = write!(clauses, " private({list})");
+            }
+            source = source.replace(" zyx_omp_private", &clauses);
         }
         let mut reg_str = String::new();
         if !registers.is_empty() {

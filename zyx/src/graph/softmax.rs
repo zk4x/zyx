@@ -6,7 +6,7 @@
 //! This pass runs after the kernelizer has filled every structural gap and
 //! produced its competing JIT kernels. It matches the lowered trailing-axis
 //! softmax graph (`(x - max) -> exp2 -> / sum`) and adds a hand-written,
-//! post-linearize [`JitKernelData`](super::kernelizer::JitKernelData) candidate
+//! post-linearize [`JitKernelData`] candidate
 //! next to the kernelizer kernels. The normal autotune/extract path then picks
 //! whichever candidate is faster.
 //!

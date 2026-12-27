@@ -6718,10 +6718,10 @@ mod tests {
         };
         kernel.verify();
 
-        let dev = match Dev::all().into_iter().find(|d| !matches!(d, Dev::C | Dev::Host)) {
+        let dev = match Dev::all().into_iter().find(|d| matches!(d, Dev::Cuda(_))) {
             Some(d) => d,
             None => {
-                eprintln!("skipping the value check: no device");
+                eprintln!("skipping the value check: no CUDA device");
                 return;
             }
         };
@@ -7076,10 +7076,10 @@ mod tests {
         k.verify();
 
         // One input pair for both kernels: resolve the device once.
-        let dev = match Dev::all().into_iter().find(|d| !matches!(d, Dev::C | Dev::Host)) {
+        let dev = match Dev::all().into_iter().find(|d| matches!(d, Dev::Cuda(_))) {
             Some(d) => d,
             None => {
-                eprintln!("skipping: no device");
+                eprintln!("skipping: no CUDA device");
                 return;
             }
         };
@@ -7238,10 +7238,10 @@ mod tests {
         ks.default_epilogue();
         ks.verify();
 
-        let dev = match Dev::all().into_iter().find(|d| !matches!(d, Dev::C | Dev::Host)) {
+        let dev = match Dev::all().into_iter().find(|d| matches!(d, Dev::Cuda(_))) {
             Some(d) => d,
             None => {
-                eprintln!("skipping: no device");
+                eprintln!("skipping: no CUDA device");
                 return;
             }
         };
@@ -7323,10 +7323,10 @@ mod tests {
             "the warp-private tile syncs its own warp"
         );
 
-        let dev = match Dev::all().into_iter().find(|d| !matches!(d, Dev::C | Dev::Host)) {
+        let dev = match Dev::all().into_iter().find(|d| matches!(d, Dev::Cuda(_))) {
             Some(d) => d,
             None => {
-                eprintln!("skipping: no device");
+                eprintln!("skipping: no CUDA device");
                 return;
             }
         };

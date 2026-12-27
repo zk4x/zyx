@@ -1,6 +1,6 @@
 [package]
 name = "zyx-optim"
-version = "0.17.0"
+version = "0.18.0"
 edition = "2021"
 authors = ["zk4x"]
 description = "Zyx optimizers"
@@ -16,8 +16,8 @@ rust-version = "1.88.0"
 maintenance = { status = "actively-developed" }
 
 [dependencies]
-zyx = { version = "0.17.0", path = "../zyx" }
-zyx-derive = { version = "0.17.0", path = "../zyx-derive" }
+zyx = { version = "0.18.0", path = "../zyx" }
+zyx-derive = { version = "0.18.0", path = "../zyx-derive" }
 
 [dependencies.pyo3]
 version = "0.29.0"

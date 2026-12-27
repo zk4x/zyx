@@ -26,10 +26,10 @@
 //!    (a tensorize candidate on the graph's dequantize kernel faults on the
 //!    device; see their docs).
 //!
-//! The naive kernel is the one test 26 established as what the linearizer emits
-//! for this fused dequant-matmul: two group ranges over the output, one K loop,
-//! one register accumulator, the PQ2_0 super-block dequantized inline and the
-//! q8_1 activation dequantized inline, `acc += f32(f16(w) * f16(a))`.
+//! The naive kernel is the explicit grouped `I8 x I8 -> I32` form test 26
+//! established as what the linearizer emits: two group ranges over the output,
+//! an outer loop over the 32-wide groups, an inner `I8 x I8 -> I32` dot loop,
+//! per-group `F32` scales and an `F32` accumulator.
 
 use std::time::Instant;
 
@@ -61,14 +61,16 @@ const PROJS: [(&str, i64, i64); 10] = [
     ("ffn_down", 17408, 5120),
 ];
 
-/// The config index `opt_tensorize` assigns to the `mmq` block, in the pass's
-/// own enumeration order (read off the pass with `ZYX_PLANS=1`). The plan table
-/// is the same for all ten projections — every `M`, `N` and `K` here is a whole
-/// number of `128x128` tiles at a `128`-wide K chunk, so every plan the smaller
-/// shapes admit the larger ones admit too — so the one index names the block in
-/// each. `qwen_prefill_tensorize_shape` re-derives the shape it builds and
-/// fails if the index stops naming it.
-const TILE_CFG: u64 = 502;
+/// The config index `opt_tensorize` assigns to the `mmq` block, in the grouped
+/// plan's own enumeration order (read off the pass with `ZYX_PLANS=1`): the
+/// `16x16` tile grid, `kg = 4` (a `128`-wide K chunk), staged and swizzled at
+/// the `4x2` warp layout. The plan table is the same for all ten projections —
+/// every `M`, `N` and `K` here is a whole number of `128x128` tiles at a
+/// `128`-wide K chunk, so every plan the smaller shapes admit the larger ones
+/// admit too — so the one index names the block in each.
+/// `qwen_prefill_tensorize_shape` re-derives the shape it builds and fails if
+/// the index stops naming it.
+const TILE_CFG: u64 = 68;
 
 fn kgroup(k: i64) -> i64 {
     k / QG
@@ -78,84 +80,54 @@ fn kgroup(k: i64) -> i64 {
 // The naive kernel the linearizer emits
 // ===========================================================================
 
-/// The scalar fused-dequant matmul the linearizer emits for
-/// `x.dot_dtype_output(w.dequantize(PQ2_0))`: `[M x K] x [N x K]^T`, one output
-/// element per thread, the PQ2_0 super-block and the q8_1 group dequantized
-/// inline, an f32 register accumulator (`K`, `N` are the projection's own).
+/// The explicit grouped `I8 x I8 -> I32` matmul the linearizer emits for
+/// `[M x K] x [N x K]^T`: one output element per thread, an outer loop over the
+/// 32-wide groups, an inner `I8 x I8 -> I32` dot loop, the per-group `F32`
+/// scales applied to the widened dot, and an `F32` accumulator (`K`, `N` are
+/// the projection's own).
 fn naive_gemm(dev: Dev, kd: i64, nd: i64) -> Kernel {
     let mut k = Kernel::new(dev);
-    // The operands in the width the kernel reads them: the q8_1 payload as u32
-    // words (four int8 each), the PQ2_0 super-block as its 17 u16 words.
-    let a8 = k.param(DType::U32);
-    // The q8_1 scale is the f16 `d` llama.cpp's quantizer stores.
-    let sa = k.param(DType::F16);
-    let w = k.param(DType::U16);
+    let a_code = k.param(DType::I8);
+    let a_scale = k.param(DType::F32);
+    let b_code = k.param(DType::I8);
+    let b_scale = k.param(DType::F32);
     let c = k.param_mut(DType::F32);
     let m = k.group_range(0, M);
     let n = k.group_range(1, nd);
     let acc = k.storage(DType::F32, MemScope::Register, 1);
-    let zero = k.const_val(0.0f32);
-    k.store(acc, zero, 0i64);
-    k.loop_over(kd, |k, k_loop| {
-        // The weight's element index in the [N, K] row-major projection.
-        let elem = k.mad(n, kd, k_loop);
-        let blk = k.div(elem, BLOCK);
-        let off = k.mod_(elem, BLOCK);
-        // The 34-byte super-block as its 17 u16 words: word 0 is the f16
-        // scale, words 1..17 the 32 code bytes, eight 2-bit codes per word.
-        let c17 = k.const_val(17i64);
-        let wrow = k.mul(blk, c17);
-        let two = k.const_val(2i64);
-        let eight_i = k.const_val(8i64);
-        let off_word = k.div(off, eight_i);
-        let word_in_row = k.add(1i64, off_word);
-        let word_idx = k.add(wrow, word_in_row);
-        let word = k.load(w, word_idx);
-        let off_mod = k.mod_(off, eight_i);
-        let shift = k.mul(off_mod, two);
-        // The shift amount is an operand of the word's own dtype (u16).
-        let shift = k.cast(shift, DType::U16);
-        let shifted = k.bit_shift_right(word, shift);
-        let mask = k.const_val(3u16);
-        let code = k.bit_and(shifted, mask);
-        // The block's scale: the little-endian f16 in the super-block's first
-        // two bytes, one u16 load.
-        let bits = k.load(w, wrow);
-        let scale_f16 = k.bitcast(bits, DType::F16);
-        let scale = k.cast(scale_f16, DType::F32);
-        let code_f32 = k.cast(code, DType::F32);
-        let centered = k.sub(code_f32, 1.0f32);
-        let val = k.mul(centered, scale);
-        // The projection is an f16 x f16 multiply with an f32 accumulate.
-        let val = k.cast(val, DType::F16);
-        // The activation's q8_1 dequant: one int8 value and the scale of its
-        // 32-element group, the payload read as u32 words (four int8 each).
-        let act_idx = k.mad(m, kd, k_loop);
-        let four = k.const_val(4i64);
-        let word_i = k.div(act_idx, four);
-        let aword = k.load(a8, word_i);
-        let byte_off = k.mod_(act_idx, four);
-        let bo32 = k.cast(byte_off, DType::U32);
-        let eight_u = k.const_val(8u32);
-        let sh = k.mul(bo32, eight_u);
-        let bword = k.bit_shift_right(aword, sh);
-        let bmask = k.const_val(0xffu32);
-        let byte_bits = k.bit_and(bword, bmask);
-        let byte_u = k.cast(byte_bits, DType::U8);
-        let byte = k.bitcast(byte_u, DType::I8);
-        let byte_f = k.cast(byte, DType::F32);
-        let group = k.div(k_loop, kgroup(kd));
-        let kg = k.const_val(kgroup(kd));
-        let sa_idx = k.mad(m, kg, group);
-        // The stored f16 scale, widened to the f32 the product multiplies.
-        let sa_v = k.load(sa, sa_idx);
-        let sa_f = k.cast(sa_v, DType::F32);
-        let act = k.mul(byte_f, sa_f);
-        let act = k.cast(act, DType::F16);
-        let prod = k.mul(val, act);
-        let prod = k.cast(prod, DType::F32);
+    let zero_f = k.const_val(0.0f32);
+    k.store(acc, zero_f, 0i64);
+    let dot = k.storage(DType::I32, MemScope::Register, 1);
+    let zero_i = k.const_val(0i32);
+    let ck = k.const_val(kd);
+    let ckg = k.const_val(kgroup(kd));
+    let cqg = k.const_val(QG);
+    k.loop_over(kgroup(kd), |k, group| {
+        k.store(dot, zero_i, 0i64);
+        k.loop_over(QG, |k, kk| {
+            let gbase = k.mul(group, cqg);
+            let abs_k = k.add(gbase, kk);
+            let a_idx = k.mad(m, ck, abs_k);
+            let a_v = k.load(a_code, a_idx);
+            let a_i = k.cast(a_v, DType::I32);
+            let b_idx = k.mad(n, ck, abs_k);
+            let b_v = k.load(b_code, b_idx);
+            let b_i = k.cast(b_v, DType::I32);
+            let prod = k.mul(a_i, b_i);
+            let prev = k.load(dot, 0i64);
+            let sum = k.add(prod, prev);
+            k.store(dot, sum, 0i64);
+        });
+        let d = k.load(dot, 0i64);
+        let df = k.cast(d, DType::F32);
+        let sa_idx = k.mad(m, ckg, group);
+        let sb_idx = k.mad(n, ckg, group);
+        let sa = k.load(a_scale, sa_idx);
+        let sb = k.load(b_scale, sb_idx);
+        let dot_scaled = k.mul(df, sa);
+        let scaled = k.mul(dot_scaled, sb);
         let prev = k.load(acc, 0i64);
-        let sum = k.add(prod, prev);
+        let sum = k.add(scaled, prev);
         k.store(acc, sum, 0i64);
     });
     let res = k.load(acc, 0i64);
@@ -170,8 +142,9 @@ fn naive_gemm(dev: Dev, kd: i64, nd: i64) -> Kernel {
 // ===========================================================================
 
 /// The kernel the graph hands to the optimization passes for every prefill
-/// projection — the naive fused-dequant matmul above — measured on the device
-/// by the search's own single launch (the seed, `ZYX_DEBUG=256`'s NoSearch IR).
+/// projection — the naive grouped `I8 x I8 -> I32` matmul above — measured on
+/// the device by the search's own single launch (the seed, `ZYX_DEBUG=256`'s
+/// NoSearch IR).
 ///
 /// Long by nature: the naive form re-reads the weight once per activation row,
 /// so one launch is ~9.9 s for the FFN projections and the search launches it
@@ -211,10 +184,10 @@ fn qwen_prefill_gemm_ms() -> Result<(), ZyxError> {
     };
     for (name, kk, nn) in PROJS {
         let naive = naive_gemm(dev, kk, nn);
-        let (a32, sa, w16, out) = operands(dev, kk, nn)?;
+        let (a_code, a_scale, b_code, b_scale, out) = operands(dev, kk, nn)?;
         let flop = 2.0 * (M * kk * nn) as f64;
         let values = naive.clone();
-        let (_winner, nanos) = BeamSearch::new().run([naive], &[&a32, &sa, &w16, &out], &[], |_| {}, |_| 0)?;
+        let (_winner, nanos) = BeamSearch::new().run([naive], &[&a_code, &a_scale, &b_code, &b_scale, &out], &[], |_| {}, |_| 0)?;
         let ms = nanos as f64 * 1e-6;
         println!("qwen prefill {name} [{M}x{kk}]x[{kk}x{nn}]: {ms:.4} ms, {:.2} TFLOP/s (naive)", flop / (ms * 1e-3) * 1e-12);
         let _ = values;
@@ -222,15 +195,16 @@ fn qwen_prefill_gemm_ms() -> Result<(), ZyxError> {
     Ok(())
 }
 
-/// The four buffers a prefill projection's kernel binds: the q8_1 payload as
-/// u32 words, its per-32 scales, the PQ2_0 super-block as its 17 u16 words,
+/// The five buffers a prefill projection's kernel binds: the `I8` activation
+/// code and per-32 `F32` scale, the `I8` weight code and per-32 `F32` scale,
 /// and the f32 output.
-fn operands(dev: Dev, kk: i64, nn: i64) -> Result<(Tensor, Tensor, Tensor, Tensor), ZyxError> {
-    let a32: Tensor = Tensor::rand([M * kk / 4], DType::U32)?.to(dev)?;
-    let sa: Tensor = Tensor::rand([M * kgroup(kk)], DType::F16)?.to(dev)?;
-    let w16: Tensor = Tensor::rand([nn * kk / BLOCK * 17], DType::U16)?.to(dev)?;
+fn operands(dev: Dev, kk: i64, nn: i64) -> Result<(Tensor, Tensor, Tensor, Tensor, Tensor), ZyxError> {
+    let a_code: Tensor = Tensor::rand([M, kk], DType::I8)?.to(dev)?;
+    let a_scale: Tensor = Tensor::rand([M, kgroup(kk)], DType::F32)?.to(dev)?;
+    let b_code: Tensor = Tensor::rand([nn, kk], DType::I8)?.to(dev)?;
+    let b_scale: Tensor = Tensor::rand([nn, kgroup(kk)], DType::F32)?.to(dev)?;
     let out: Tensor = Tensor::zeros([M, nn], DType::F32).to(dev)?;
-    Ok((a32, sa, w16, out))
+    Ok((a_code, a_scale, b_code, b_scale, out))
 }
 
 // ===========================================================================
@@ -397,8 +371,14 @@ fn qwen_prefill_cfg_probe() -> Result<(), ZyxError> {
     recipe.apply(&mut k, cfg);
     k.default_epilogue();
     k.verify();
-    let (a32, sa, w16, out) = operands(dev, kk, nn)?;
-    let (_winner, nanos) = BeamSearch::new().run([k], &[&a32, &sa, &w16, &out], &[], |_| {}, |_| 0)?;
+    let (a_code, a_scale, b_code, b_scale, out) = operands(dev, kk, nn)?;
+    let (_winner, nanos) = BeamSearch::new().run(
+        [k],
+        &[&a_code, &a_scale, &b_code, &b_scale, &out],
+        &[],
+        |_| {},
+        |_| 0,
+    )?;
     eprintln!("probe cfg {cfg}: survived, {nanos} ns");
     Ok(())
 }

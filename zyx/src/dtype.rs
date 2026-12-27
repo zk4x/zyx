@@ -931,7 +931,7 @@ impl Debug for Constant {
 /// [`Tensor::load_gguf`](crate::Tensor::load_gguf) matches on. Every variant
 /// loads as raw `[num_blocks, block_bytes]` [`DType::U8`] via `load_gguf` and
 /// decodes to dense floats via
-/// [`Tensor::dequantize`](crate::Tensor::dequantize).
+/// [`Tensor::dequantize_dense`](crate::Tensor::dequantize_dense).
 // Variant names mirror `ggml.h` (`Q4_0`, `Q4_K`, ...) instead of UpperCamelCase
 // so they stay grep-compatible with the ggml docs and error messages.
 #[allow(non_camel_case_types)]

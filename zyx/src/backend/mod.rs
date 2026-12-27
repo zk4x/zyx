@@ -912,13 +912,13 @@ impl ChunkPool {
         self.free_bytes.load(Ordering::SeqCst) as Dim
     }
 
-    /// Record one submitted device batch (tinygrad's timeline[1]).
+    /// Record one submitted device batch (tinygrad's `timeline[1]`).
     pub(super) fn note_submit(&mut self) {
         self.submitted += 1;
     }
 
-    /// Record that every submitted batch has completed (timeline[0] reached
-    /// timeline[1]).
+    /// Record that every submitted batch has completed (`timeline[0]` reached
+    /// `timeline[1]`).
     pub(super) fn note_complete(&mut self) {
         self.completed = self.submitted;
     }

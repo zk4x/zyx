@@ -79,7 +79,7 @@ impl Kernelizer<'_> {
     /// The zyx graph is very granular — a single matmul produces dozens of structural nodes (Expand,
     /// Reduce, Permute, Cast, etc.). Materializing each as a separate kernel is impossible (e.g.,
     /// Expand to 2048×2048×2048 would OOM). [`Self::kernelize`] uses eager fusion to batch structural
-    /// nodes into larger kernels, ensuring the [`extract`](Graph::extract) invariant holds:
+    /// nodes into larger kernels, ensuring the [`extract`](Runtime::extract) invariant holds:
     ///
     /// > A path composed exclusively of [`Op::Program`] and [`Op::ToDevice`] nodes must exist
     /// > from leaves (realized classes) to every output.
@@ -144,7 +144,7 @@ impl Kernelizer<'_> {
     ///    symbolic expressions (consts, dim variables, computed dim
     ///    expressions) never enter `visited`/`jit_kernels` from their own
     ///    arms — a class missing from `visited` is replayed into the
-    ///    consumer's kernel on demand via [`Graph::replay_shape_into_kernel`]
+    ///    consumer's kernel on demand via [`Self::replay_shape_into_kernel`]
     ///    (the mirror of `Runtime::binary`'s slab passthrough). Every edge is
     ///    decremented exactly once: by `consume` (data operands) or an inline
     ///    decrement (replayed/skipped operands, movement descriptors, leaf
@@ -1692,7 +1692,7 @@ impl Kernelizer<'_> {
     /// `rc` remaining consumers.
     ///
     /// The load kernel holds a single `Param(Global)` (its only load) whose shape is replayed
-    /// symbolically from the egraph (see [`Graph::replay_symbolic_into_kernel`]). Its `outputs`
+    /// symbolically from the egraph (see [`Self::replay_symbolic_into_kernel`]). Its `outputs`
     /// list contains exactly `rc` copies of `cid` — one per remaining consumer; each
     /// `consume(cid, kid, ...)` will pop one. This is the canonical "class was stored, point
     /// remaining consumers at a fresh loader" contract used by [`Self::add_store`] and the assign

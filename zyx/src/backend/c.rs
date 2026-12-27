@@ -47,7 +47,7 @@ const C_FLAGS: [&str; 7] = [
 /// keys on the kernel IR and the compiler flags, neither of which can see a
 /// codegen fix, so without this a cached `.so` from the old renderer would
 /// outlive the fix.
-const C_CODEGEN_VERSION: u32 = 6;
+const C_CODEGEN_VERSION: u32 = 7;
 
 #[derive(Debug, DeJson)]
 #[nserde(default)]
