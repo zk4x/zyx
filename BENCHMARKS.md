@@ -4,32 +4,44 @@
 
 The whole model, not one block: 28 decoder layers over
 `Llama-3.2-3B-Instruct-f16.gguf` (f16 weights, f32 residual stream and norms,
-f32 accumulation), greedy sampling, 6-token prompt. zyx runs
-`zyx-bench llama e2e`, which generates the sequence twice and times the second
-pass, so nothing is compiled or autotuned inside the measured window; `Llama`
-freezes one plan per sequence length and replays it. Prefill is the 6-token
-prompt in one call, decode is one token per call with the kv-cache growing from
-position 6.
+f32 accumulation), greedy sampling. zyx runs `examples/llama` (`-n 96`/`-n 100`)
+or `zyx-bench llama e2e`; the canonical e2e harness generates the sequence twice
+and times the second pass, so nothing is compiled or autotuned inside the
+measured window, and `Llama` freezes one plan per sequence length and replays it.
+Prefill is the prompt in one call, decode is one token per call with the kv-cache
+growing from the prompt length.
 
 Device: NVIDIA GeForce RTX 2060 12GB, compute capability 7.5, driver 13.0,
-336 GB/s HBM. Same card and same GGUF for both frameworks.
+336 GB/s HBM. Same card and same GGUF for all frameworks below.
 
 | phase | framework | wall time | tok/s |
 |---|---|---|---|
 | prefill (6 tokens) | llama.cpp `e95dae18d` (ggml CUDA, f16, `pp6`) | 23.9 ms | 251.49 ± 0.28 |
 | prefill (6 tokens) | zyx 0.18-dev (CUDA, `n_launches=20`, replayed plan) | 65.5 ms | 91.64 |
 | decode (per token) | llama.cpp `e95dae18d` (ggml CUDA, f16, `tg8`) | 22.6 ms | 44.23 ± 0.01 |
-| decode (per token) | zyx 0.18-dev (CUDA, `n_launches=20`, replayed plan) | 39.3 ms | 25.43 |
+| decode (per token) | zyx (`examples/llama -n 96`, 3 runs, CUDA, replayed plan) | ~22.2 ms | 45.03–45.05 |
+
+Recorded decode comparisons with the same f16 GGUF on the same card (greedy,
+97 generated tokens unless noted):
+
+| framework | decode tok/s | notes |
+|---|---|---|
+| vLLM 0.21.0 | 45.17–45.19 (3/3 runs, 97 tokens) | TRITON_ATTN, eager mode, prompt token IDs; F16 GGUF needed the unquantized-path workaround |
+| zyx 0.18-dev (CUDA) | 45.03–45.05 recorded; 44.9–45.1 across later runs | `examples/llama`, replayed plan; exact f16 |
+| llama.cpp | 44.23 ± 0.01 recorded (`e95dae18d`, `tg8`); 44.46 current build (`tg97`) | newer build `43f31f400`, `-fa on`; `tg64`/`tg128` measured 44.49/44.47 |
+| Ollama 0.35.1 | 44.09 (97 tokens) | llama.cpp backend |
+| SGLang 0.5.17 | 42.93 (3/3 runs, 100 tokens) | Triton attention, no CUDA graph, native RMSNorm fallback (FlashInfer cutlass-dsl has no `sm_75`) |
+| Torch 2.11.0+cu130 / Transformers 5.5.4 | 37.69 (100 tokens) | eager, `float16`, default SDPA, local f16 GGUF |
 
 zyx's greedy tokens are `[12366, 13, 578, 6864, 315]`, the same five llama.cpp
 produces from this checkpoint, so the numbers above are for the same computation.
-
-Both zyx figures are wall clock around `forward` plus the readback that forces
-it: every host step a user pays per token is included, and the plan is already
-frozen and replayed. The weights are moved to the compute device once at load
-(`Llama::from_gguf`, `ZYX_LLAMA_DEVICE` picks it): a plan that leaves them in
-the mmap'd GGUF stages a disk-to-device copy of every weight on every replay,
-which costs more than the kernels by two orders of magnitude.
+The zyx CLI timing starts after the first 3 tokens and includes the host
+tokenizer/print work overlapped with GPU execution; the canonical `zyx-bench`
+figure is wall clock around `forward` plus the readback that forces it. The
+weights are moved to the compute device once at load (`Llama::from_gguf`,
+`ZYX_LLAMA_DEVICE` picks it): a plan that leaves them in the mmap'd GGUF stages
+a disk-to-device copy of every weight on every replay, which costs more than the
+kernels by two orders of magnitude.
 
 ### Reproduce
 
