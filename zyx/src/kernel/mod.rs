@@ -2841,17 +2841,17 @@ impl Kernel {
                         Constant::binary(a.cast(dt), b.cast(dt), *bop)
                     })
                 }
-                Op::Loop { len } => values.get(len).copied().flatten(),
+                // A loop or range node is a runtime loop/group index, not its
+                // length: its value is dynamic even when the trip count is a
+                // constant.
+                Op::Loop { .. } => None,
                 // A constant predicate picks its arm outright (same as
                 // folding); an unknown predicate is runtime data.
                 Op::Select { cond, if_true, if_false } => match values.get(cond).copied().flatten() {
                     Some(Constant::Bool(p)) => values.get(if p { if_true } else { if_false }).copied().flatten(),
                     _ => None,
                 },
-                &Op::Range { kind, .. } => match kind {
-                    RangeKind::Group(len) => values.get(&len).copied().flatten(),
-                    RangeKind::Local(len) => Some(Constant::idx(len)),
-                },
+                Op::Range { .. } => None,
                 // Param is dynamic
                 Op::Param { .. } => None,
                 // A loaded value (e.g. a lowered variable: Binary{mask, Load})

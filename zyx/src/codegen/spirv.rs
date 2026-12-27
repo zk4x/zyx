@@ -39,6 +39,7 @@ pub enum Decoration {
     DecBinding = 33,
     DecDescriptorSet = 34,
     DecOffset = 35,
+    DecNoContraction = 42,
 }
 
 impl TryFrom<u32> for Decoration {
@@ -52,6 +53,7 @@ impl TryFrom<u32> for Decoration {
             33 => Ok(Self::DecBinding),
             34 => Ok(Self::DecDescriptorSet),
             35 => Ok(Self::DecOffset),
+            42 => Ok(Self::DecNoContraction),
             _ => Err(()),
         }
     }
@@ -66,6 +68,7 @@ const EXEC_GL_COMPUTE: u32 = 5;
 
 // Execution modes
 const MODE_LOCAL_SIZE: u32 = 17;
+const MODE_ROUNDING_MODE_RTE: u32 = 4462;
 
 const LOOP_CTRL_NONE: u32 = 0;
 const SELECT_CTRL_NONE: u32 = 0;
@@ -728,6 +731,7 @@ impl Kernel {
         let mut var_entries: Vec<(u32, u32, u32, bool)> = Vec::with_capacity(16);
         let mut global_var_ids: Vec<u32> = Vec::with_capacity(4);
         let mut decorations: Vec<(u32, Decoration, Vec<u32>)> = Vec::with_capacity(8);
+        let mut late_decorations: Vec<(u32, Decoration)> = Vec::new();
         let mut member_decorations: Vec<(u32, u32, Decoration, Vec<u32>)> = Vec::with_capacity(4);
         let mut binding: u32 = 0;
         let mut spv_variables: Map<OpId, u32> = Map::with_capacity_and_hasher(20, BuildHasherDefault::new());
@@ -1220,8 +1224,19 @@ impl Kernel {
 
         // Execution mode
         asm.emit(OpExecutionMode, &[func_id, MODE_LOCAL_SIZE, lws[0] as u32, lws[1] as u32, lws[2] as u32]);
+        // The default conversion rounding mode is implementation-defined
+        // (NVIDIA's Vulkan compiler rounds f32->f16 toward zero); require
+        // round-to-nearest-even to match CUDA/C and the host references.
+        if dtypes.values().any(|(dt, _)| *dt == DType::F16) {
+            asm.emit(OpExecutionMode, &[func_id, MODE_ROUNDING_MODE_RTE, 16]);
+        }
+        asm.emit(OpExecutionMode, &[func_id, MODE_ROUNDING_MODE_RTE, 32]);
+        if dtypes.values().any(|(dt, _)| *dt == DType::F64) {
+            asm.emit(OpExecutionMode, &[func_id, MODE_ROUNDING_MODE_RTE, 64]);
+        }
 
         // Annotations
+        let annotations_pos = asm.words.len();
         for (var_id, dec, operands) in &decorations {
             let mut args = vec![*var_id, *dec as u32];
             args.extend_from_slice(operands);
@@ -2084,6 +2099,9 @@ impl Kernel {
                         } else if let Some(op) = int_op {
                             asm.emit_typed(op, result_type, rid, &[x_id, y_id]);
                         }
+                        if dt.is_float() && matches!(bop, BOp::Add | BOp::Sub | BOp::Mul | BOp::Div | BOp::Mod) {
+                            late_decorations.push((rid, Decoration::DecNoContraction));
+                        }
                         spv_values.insert(op_id, rid);
                     }
 
@@ -2199,6 +2217,18 @@ impl Kernel {
         // Return and end function
         asm.emit(OpReturn, &[]);
         asm.emit(OpFunctionEnd, &[]);
+
+        // Insert NoContraction decorations learned while emitting the body
+        // into the annotations section (which precedes types and functions).
+        if !late_decorations.is_empty() {
+            let mut words = Vec::with_capacity(late_decorations.len() * 3);
+            for &(id, dec) in &late_decorations {
+                words.push((3u32) << 16 | OpCode::OpDecorate as u32);
+                words.push(id);
+                words.push(dec as u32);
+            }
+            asm.words.splice(annotations_pos..annotations_pos, words);
+        }
 
         // Set bound
         asm.set_bound();

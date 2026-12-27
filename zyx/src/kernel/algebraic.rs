@@ -635,13 +635,21 @@ impl Kernel {
                     BOp::BitShiftRight => {
                         // `(x & (2^j - 1)) >> k` keeps bits k..j-1:
                         // `(x >> k) & (2^(j-k) - 1)`. No value is changed;
-                        // the mask shifts with the value.
-                        if let Op::Binary { x: inner, y: mask_op, bop: BOp::BitAnd } = *self.at(x)
-                            && self.dtype(op_id).is_int()
+                        // the mask shifts with the value. The BitAnd may carry
+                        // the constant mask on either side.
+                        if self.dtype(op_id).is_int()
                             && let Some(k) = self.resolve_const(y).and_then(Constant::as_dim)
                             && k > 0
                             && k < 64
-                            && let Some(m) = self.resolve_const(mask_op).and_then(Constant::as_dim)
+                            && let Op::Binary { x: bx, y: by, bop: BOp::BitAnd } = *self.at(x)
+                            && let Some((inner, mask_op, m)) = match (
+                                self.resolve_const(bx).and_then(Constant::as_dim),
+                                self.resolve_const(by).and_then(Constant::as_dim),
+                            ) {
+                                (Some(m), None) => Some((by, bx, m)),
+                                (None, Some(m)) => Some((bx, by, m)),
+                                _ => None,
+                            }
                             && m > 0
                             && m & (m + 1) == 0
                             && m >> k != m
@@ -869,10 +877,24 @@ impl Kernel {
                                     })
                                 });
                             if let Some((a, c, b)) = mul_like {
+                                // Truncated remainder keeps the dividend's sign, so
+                                // the mathematical-mod identities below only hold
+                                // when the x and b they compare are non-negative
+                                // and the sum cannot wrap.
+                                let nonneg = |o: OpId| bounds.get(&o).is_some_and(|&(lo, _)| lo >= 0);
+                                let no_overflow = |a: OpId, c: i64, b: OpId| -> bool {
+                                    let (Some(&(min_a, max_a)), Some(&(min_b, max_b))) = (bounds.get(&a), bounds.get(&b)) else {
+                                        return false;
+                                    };
+                                    let amag = min_a.unsigned_abs().max(max_a.unsigned_abs());
+                                    let bmag = min_b.unsigned_abs().max(max_b.unsigned_abs());
+                                    let total = u128::from(amag) * u128::from(c.unsigned_abs()) + u128::from(bmag);
+                                    total <= u128::from(dtype_max(self.dtype(a)))
+                                };
                                 // Pattern 2: (a*c + b) % c -> b % c (because (a*c) % c = 0)
                                 // Math: (a*c + b) % c = ((a*c) % c + b % c) % c = (0 + b % c) % c = b % c
                                 // Since c == dv: result = b % dv
-                                if c == dv {
+                                if c == dv && dv > 0 && nonneg(x) && nonneg(b) && no_overflow(a, c, b) {
                                     self.ops[op_id].op = Op::Binary { x: b, y: d, bop: BOp::Mod };
                                     rewrites += 1;
                                     // Pattern 1 on result: if 0 <= b < dv, b % dv = b
@@ -887,7 +909,7 @@ impl Kernel {
                                 // Pattern 2b: (a*c + b) % d when c % d == 1 -> (a + b) % d
                                 // Math: (a*c + b) % d = ((a*(c%d) + b) % d) = ((a*1 + b) % d) = (a + b) % d
                                 // checked_rem never fires (instead of panicking) when dv == 0.
-                                if c.checked_rem(dv) == Some(1) {
+                                if c.checked_rem(dv) == Some(1) && dv > 0 && nonneg(a) && nonneg(b) && no_overflow(a, c, b) {
                                     let a_plus_b = self.insert_before(op_id, Op::Binary { x: a, y: b, bop: BOp::Add });
                                     self.ops[op_id].op = Op::Binary { x: a_plus_b, y: d, bop: BOp::Mod };
                                     rewrites += 1;
@@ -1833,6 +1855,12 @@ impl Kernel {
                             let constant =
                                 constant.map(|cc| k.insert_before(op_id, Op::Binary { x: cc, y, bop: BOp::BitShiftRight }));
                             return (vec![], constant);
+                        }
+                        // A carried additive constant cannot be separated from
+                        // the shift's rounding: `(S + C) >> k` is not
+                        // `(S >> k) + C`. Treat the whole operand as the root.
+                        if matches!(constant, Some(cc) if !is_zero_const(k, cc)) {
+                            return (vec![root_slice(x, factor, Dim::MAX)], None);
                         }
                         let mut ok = true;
                         for s in &mut slices {

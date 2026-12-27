@@ -91,6 +91,10 @@ const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: u32 = 39;
 const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
 const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
 const VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: u32 = 8;
+const VK_STRUCTURE_TYPE_MEMORY_BARRIER: u32 = 46;
+const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: u32 = 0x0020;
+const VK_ACCESS_SHADER_READ_BIT: u32 = 0x0020;
+const VK_ACCESS_SHADER_WRITE_BIT: u32 = 0x0040;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1000059000;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: u32 = 1000082000;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR: u32 = 1000141000;
@@ -290,6 +294,13 @@ struct VkSubmitInfo {
     pCommandBuffers: *const VkCommandBuffer,
     signalSemaphoreCount: u32,
     pSignalSemaphores: *const std::ffi::c_void,
+}
+#[repr(C)]
+struct VkMemoryBarrier {
+    sType: u32,
+    pNext: *const std::ffi::c_void,
+    srcAccessMask: u32,
+    dstAccessMask: u32,
 }
 #[repr(C)]
 struct VkFenceCreateInfo {
@@ -1016,6 +1027,18 @@ fn submit_window(
         *const u32,
     ),
     vkCmdDispatch: unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32),
+    vkCmdPipelineBarrier: unsafe extern "system" fn(
+        VkCommandBuffer,
+        u32,
+        u32,
+        u32,
+        u32,
+        *const VkMemoryBarrier,
+        u32,
+        *const std::ffi::c_void,
+        u32,
+        *const std::ffi::c_void,
+    ),
     vkCreateFence: unsafe extern "system" fn(
         VkDevice,
         *const VkFenceCreateInfo,
@@ -1157,6 +1180,28 @@ fn submit_window(
         let (gx, gy, gz) = (u32::try_from(gx).unwrap(), u32::try_from(gy).unwrap(), u32::try_from(gz).unwrap());
 
         unsafe {
+            // Order this dispatch after every earlier dispatch in the queue:
+            // the scheduler reuses dead chunks, so without a memory barrier a
+            // later launch can overwrite a buffer the previous launch is still
+            // reading (WAR hazard), and writes must also be visible to reads.
+            let barrier = VkMemoryBarrier {
+                sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                pNext: std::ptr::null(),
+                srcAccessMask: VK_ACCESS_SHADER_WRITE_BIT,
+                dstAccessMask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+            };
+            vkCmdPipelineBarrier(
+                cmd,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0,
+                1,
+                &barrier,
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+            );
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, prog.pipeline);
             if prog.push_constants_size > 0 {
                 vkCmdPushConstants(
@@ -1751,6 +1796,18 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
             *const u32,
         ) = ld!("vkCmdBindDescriptorSets");
         let vkCmdDispatch: unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32) = ld!("vkCmdDispatch");
+        let vkCmdPipelineBarrier: unsafe extern "system" fn(
+            VkCommandBuffer,
+            u32,
+            u32,
+            u32,
+            u32,
+            *const VkMemoryBarrier,
+            u32,
+            *const std::ffi::c_void,
+            u32,
+            *const std::ffi::c_void,
+        ) = ld!("vkCmdPipelineBarrier");
         let vkCmdPushConstants: unsafe extern "system" fn(
             VkCommandBuffer,
             VkPipelineLayout,
@@ -1965,6 +2022,7 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                                 vkCmdPushConstants,
                                 vkCmdBindDescriptorSets,
                                 vkCmdDispatch,
+                                vkCmdPipelineBarrier,
                                 vkCreateFence,
                                 vkQueueSubmit,
                             ) && last_error.is_none()
@@ -2014,6 +2072,7 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                                 vkCmdPushConstants,
                                 vkCmdBindDescriptorSets,
                                 vkCmdDispatch,
+                                vkCmdPipelineBarrier,
                                 vkCreateFence,
                                 vkQueueSubmit,
                             ) && last_error.is_none()
@@ -2067,6 +2126,7 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                                 vkCmdPushConstants,
                                 vkCmdBindDescriptorSets,
                                 vkCmdDispatch,
+                                vkCmdPipelineBarrier,
                                 vkCreateFence,
                                 vkQueueSubmit,
                             ) && last_error.is_none()
@@ -2121,6 +2181,7 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                                 vkCmdPushConstants,
                                 vkCmdBindDescriptorSets,
                                 vkCmdDispatch,
+                                vkCmdPipelineBarrier,
                                 vkCreateFence,
                                 vkQueueSubmit,
                             ) && last_error.is_none()
@@ -2355,6 +2416,7 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                                 vkCmdPushConstants,
                                 vkCmdBindDescriptorSets,
                                 vkCmdDispatch,
+                                vkCmdPipelineBarrier,
                                 vkCreateFence,
                                 vkQueueSubmit,
                             ) && last_error.is_none()
@@ -2399,6 +2461,7 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                                 vkCmdPushConstants,
                                 vkCmdBindDescriptorSets,
                                 vkCmdDispatch,
+                                vkCmdPipelineBarrier,
                                 vkCreateFence,
                                 vkQueueSubmit,
                             )
@@ -2467,6 +2530,7 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                                 vkCmdPushConstants,
                                 vkCmdBindDescriptorSets,
                                 vkCmdDispatch,
+                                vkCmdPipelineBarrier,
                                 vkCreateFence,
                                 vkQueueSubmit,
                             ) && last_error.is_none()
@@ -2595,6 +2659,7 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                                                     vkCmdPushConstants,
                                                     vkCmdBindDescriptorSets,
                                                     vkCmdDispatch,
+                                vkCmdPipelineBarrier,
                                                     vkCreateFence,
                                                     vkQueueSubmit,
                                                 )
@@ -2660,6 +2725,7 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                                     vkCmdPushConstants,
                                     vkCmdBindDescriptorSets,
                                     vkCmdDispatch,
+                                vkCmdPipelineBarrier,
                                     vkCreateFence,
                                     vkQueueSubmit,
                                 )?;

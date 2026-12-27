@@ -1,7 +1,7 @@
 // Copyright (C) 2025 zk4x
 // SPDX-License-Identifier: LGPL-3.0-only WITH Classpath-exception-2.0
 
-use zyx::{DType, Dev, Scalar, Tensor, ZyxError, f16};
+use zyx::{DType, Dev, Scalar, Tape, Tensor, ZyxError, f16};
 
 #[allow(unused)]
 fn matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
@@ -1134,6 +1134,105 @@ fn conv_winograd() -> Result<(), ZyxError> {
 
     for (k, (got, exp)) in y.iter().zip(&want).enumerate() {
         assert!((got - exp).abs() < 1e-4, "conv_winograd[{k}]: winograd {got} vs reference {exp}");
+    }
+
+    Ok(())
+}
+
+/// Conv gradients through both the Winograd (3x3, stride 1) and direct paths,
+/// checked against the analytic gradient of `sum(conv(x, w))` in f64.
+///
+/// `loss = sum_{b,o,y,x} sum_{c,i,j} x[b, g*cin+c, y*sh+i*dh, x*sw+j*dw] * w[o,c,i,j]`
+/// so `dL/dw[o,c,i,j]` is the sum of `x` over every output position, and
+/// `dL/dx[b,g*cin+c,y,x]` is the sum of `w[o,c,i,j]` over every output
+/// position that reads that input element.
+#[test]
+fn conv_2d_gradients() -> Result<(), ZyxError> {
+    // The autotune search over these multi-op gradient kernels is slow and
+    // not what this test covers; NoSearch still builds and runs the seed.
+    let _no_search = Tensor::with_debug(zyx::DebugMask::new(256));
+    // (name, groups, stride, dilation, x shape, w shape)
+    // Winograd: 3x3, stride 1, dilation 1. Direct: stride 2, groups 2.
+    let configs: [(&str, usize, [usize; 2], [usize; 2], [usize; 4], [usize; 4]); 2] = [
+        ("winograd", 1, [1, 1], [1, 1], [1, 2, 6, 6], [2, 2, 3, 3]),
+        ("direct", 2, [2, 2], [1, 1], [1, 4, 6, 6], [4, 2, 3, 3]),
+    ];
+
+    for dtype in [DType::F16, DType::F32, DType::F64] {
+        if !Tensor::dtype_capability(dtype).any() {
+            continue;
+        }
+        let (rtol, atol) = match dtype {
+            DType::F16 => (1e-5, 8e-2),
+            DType::F32 => (1e-5, 1e-4),
+            DType::F64 => (1e-5, 1e-5),
+            _ => unreachable!(),
+        };
+
+        for (name, groups, stride, dilation, xs, ws) in configs {
+            let [bs, cin_total, h, w] = xs;
+            let [cout, cin, kh, kw] = ws;
+            let rcout = cout / groups;
+            let (sh, sw) = (stride[0], stride[1]);
+            let (dil_h, dil_w) = (dilation[0], dilation[1]);
+            let oy = (h - dil_h * (kh - 1) + sh - 1) / sh;
+            let ox = (w - dil_w * (kw - 1) + sw - 1) / sw;
+
+            // Multiples of 1/8 and 1/4 are exact in f16, so the f64 reference
+            // below starts from the same operand values every dtype receives.
+            let xv: Vec<f32> = (0..bs * cin_total * h * w).map(|i| ((i * 7 % 11) as f32 - 5.0) * 0.125).collect();
+            let wv: Vec<f32> = (0..cout * cin * kh * kw).map(|i| ((i * 5 % 9) as f32 - 4.0) * 0.25).collect();
+
+            let x = Tensor::from_vec(xv.clone(), [bs as i64, cin_total as i64, h as i64, w as i64])?.cast(dtype);
+            let weight = Tensor::from_vec(wv.clone(), [cout as i64, cin as i64, kh as i64, kw as i64])?.cast(dtype);
+            let tape = Tape::new([&x, &weight])?;
+            let out = x.conv(&weight, None, groups as u64, [sh as i64, sw as i64], [dil_h as i64, dil_w as i64], [0i64, 0])?;
+            assert_eq!(out.resolve_shape(), vec![bs as i64, cout as i64, oy as i64, ox as i64], "{name} {dtype:?} output shape");
+            let loss = out.sum_all();
+            let mut grads = tape.gradient(&loss, [&x, &weight]);
+            let dx = grads.remove(0);
+            let dw = grads.remove(0);
+            tape.realize([&dx, &dw])?;
+            let got_dx: Vec<f32> = dx.cast(DType::F32).to_vec::<f32>()?;
+            let got_dw: Vec<f32> = dw.cast(DType::F32).to_vec::<f32>()?;
+
+            let mut want_dx = vec![0f64; xv.len()];
+            let mut want_dw = vec![0f64; wv.len()];
+            for b in 0..bs {
+                for o in 0..cout {
+                    for yy in 0..oy {
+                        for xx in 0..ox {
+                            for c in 0..cin {
+                                let cid = (o / rcout) * cin + c;
+                                for i in 0..kh {
+                                    for j in 0..kw {
+                                        let iy = yy * sh + i * dil_h;
+                                        let ix = xx * sw + j * dil_w;
+                                        if iy < h && ix < w {
+                                            let xi = ((b * cin_total + cid) * h + iy) * w + ix;
+                                            let wi = ((o * cin + c) * kh + i) * kw + j;
+                                            want_dw[wi] += f64::from(xv[xi]);
+                                            want_dx[xi] += f64::from(wv[wi]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (label, got, want) in [("dx", &got_dx, &want_dx), ("dw", &got_dw, &want_dw)] {
+                assert_eq!(got.len(), want.len(), "{name} {dtype:?} {label} length");
+                for (k, (&g, &want)) in got.iter().zip(want).enumerate() {
+                    let err = (f64::from(g) - want).abs();
+                    assert!(
+                        err <= atol + rtol * want.abs(),
+                        "conv_2d {name} {dtype:?} d{label}[{k}]: got {g}, want {want}, err {err} (rtol={rtol}, atol={atol})"
+                    );
+                }
+            }
+        }
     }
 
     Ok(())

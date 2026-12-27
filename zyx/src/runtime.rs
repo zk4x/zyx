@@ -2480,7 +2480,9 @@ impl Runtime {
 
         let device_id = kernel.dev;
         let tuned_hash = kernel.get_hash();
-        if let Some((mut winner, timing)) = load_tuned_kernel(tuned_hash, device_id, kernel.dev_info.as_deref()) {
+        if !crate::debug_mask().no_search()
+            && let Some((mut winner, timing)) = load_tuned_kernel(tuned_hash, device_id, kernel.dev_info.as_deref())
+        {
             let attention_like = winner
                 .iter_unordered()
                 .any(|(_, op)| matches!(op, Op::GPU(g) if matches!(g.as_ref(), crate::kernel::GPUOp::ShuffleXor { .. })))
