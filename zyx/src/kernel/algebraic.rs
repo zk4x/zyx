@@ -23,6 +23,8 @@ use crate::{
 use super::fold_constants::record;
 use super::verify::{FormMode, Lin};
 
+type SplitByFactor = (Vec<(Dim, Vec<OpId>)>, Vec<usize>, Dim);
+
 impl Kernel {
     /// Apply algebraic simplification to the kernel.
     ///
@@ -99,8 +101,8 @@ impl Kernel {
                 if dtype.is_int() && xdtype.is_int() && dtype.bit_size() <= xdtype.bit_size() {
                     let mut terms = Vec::new();
                     let mut konst = 0i64;
-                    if flatten_add(self, x, &mut terms, &mut konst) && konst != 0 && !terms.is_empty() {
-                        if let Some(c) = scaled_constant(konst, 0, dtype) {
+                    if flatten_add(self, x, &mut terms, &mut konst) && konst != 0 && !terms.is_empty()
+                        && let Some(c) = scaled_constant(konst, 0, dtype) {
                             let mut sum = terms[0];
                             for &term in &terms[1..] {
                                 sum = self.insert_before(op_id, Op::Binary { x: sum, y: term, bop: BOp::Add });
@@ -109,7 +111,6 @@ impl Kernel {
                             let c = self.insert_before(op_id, Op::Const(c));
                             self.ops[op_id].op = Op::Binary { x: narrow, y: c, bop: BOp::Add };
                         }
-                    }
                 }
                 op_id = next;
                 continue;
@@ -491,11 +492,7 @@ impl Kernel {
                         }
                         rewrites += 1;
                         continue;
-                    } else if t_cond && f_cond {
-                        record(&mut remaps, op_id, cond);
-                        rewrites += 1;
-                        continue;
-                    } else if t_cond && f_bool == Some(false) {
+                    } else if t_cond && (f_cond || f_bool == Some(false)) {
                         record(&mut remaps, op_id, cond);
                         rewrites += 1;
                         continue;
@@ -1057,108 +1054,104 @@ impl Kernel {
                             rewrites += 1;
                         } else if bop == BOp::Or && bounds.get(&x) == Some(&(0, 0)) {
                             record(&mut remaps, op_id, y);
-                        } else if bop == BOp::Or && bounds.get(&y) == Some(&(0, 0)) {
+                        } else if (bop == BOp::Or && bounds.get(&y) == Some(&(0, 0))) || x == y {
                             record(&mut remaps, op_id, x);
-                        } else if x == y {
-                            record(&mut remaps, op_id, x);
-                        } else if {
-                            let comp = |a: OpId, b: OpId| matches!(self.at(a), Op::Unary { x, uop: UOp::Not } if *x == b);
-                            (bop == BOp::And && (comp(x, y) || comp(y, x))) || (bop == BOp::Or && (comp(x, y) || comp(y, x)))
-                        } {
-                            self.ops[op_id].op = Op::Const(Constant::Bool(bop == BOp::Or));
-                            rewrites += 1;
-                        } else if {
-                            let (sel, other) = match self.at(x) {
-                                Op::Select { .. } => (Some(x), y),
-                                _ => match self.at(y) {
-                                    Op::Select { .. } => (Some(y), x),
-                                    _ => (None, OpId::NULL),
-                                },
-                            };
-                            if let Some(sel) = sel
-                                && let Op::Select { cond, if_true, if_false } = *self.at(sel)
-                            {
-                                let rel = if cond == other {
-                                    Some(true)
-                                } else if matches!(self.at(other), Op::Unary { x, uop: UOp::Not } if *x == cond) {
-                                    Some(false)
-                                } else {
-                                    None
-                                };
-                                if let Some(c) = rel {
-                                    let arm = match (bop == BOp::And, c) {
-                                        (true, true) | (false, false) => if_true,
-                                        _ => if_false,
-                                    };
-                                    self.ops[op_id].op = Op::Binary { x: arm, y: other, bop };
-                                    rewrites += 1;
-                                    true
-                                } else {
-                                    false
-                                }
-                            } else {
-                                false
-                            }
-                        } {
                         } else {
-                            // Absorption: `x && (x && z)` and `x && (x || z)`
-                            // both remain `x` (and the dual for `||`).
-                            let dual = if bop == BOp::And { BOp::Or } else { BOp::And };
-                            let absorb = |k: &Self, other: OpId| -> Option<OpId> {
-                                let Op::Binary { x: a, y: b, bop: ob } = *k.at(other) else {
-                                    return None;
+                            let comp = |a: OpId, b: OpId| matches!(self.at(a), Op::Unary { x, uop: UOp::Not } if *x == b);
+                            if (bop == BOp::And && (comp(x, y) || comp(y, x)))
+                                || (bop == BOp::Or && (comp(x, y) || comp(y, x)))
+                            {
+                                self.ops[op_id].op = Op::Const(Constant::Bool(bop == BOp::Or));
+                                rewrites += 1;
+                            } else {
+                                let (sel, other) = match self.at(x) {
+                                    Op::Select { .. } => (Some(x), y),
+                                    _ => match self.at(y) {
+                                        Op::Select { .. } => (Some(y), x),
+                                        _ => (None, OpId::NULL),
+                                    },
                                 };
-                                if a != x && b != x && a != y && b != y {
-                                    return None;
+                                let mut folded = false;
+                                if let Some(sel) = sel
+                                    && let Op::Select { cond, if_true, if_false } = *self.at(sel)
+                                {
+                                    let rel = if cond == other {
+                                        Some(true)
+                                    } else if matches!(self.at(other), Op::Unary { x, uop: UOp::Not } if *x == cond) {
+                                        Some(false)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(c) = rel {
+                                        let arm = match (bop == BOp::And, c) {
+                                            (true, true) | (false, false) => if_true,
+                                            _ => if_false,
+                                        };
+                                        self.ops[op_id].op = Op::Binary { x: arm, y: other, bop };
+                                        rewrites += 1;
+                                        folded = true;
+                                    }
                                 }
-                                let same = if ob == bop {
-                                    Some(other)
-                                } else if ob == dual {
-                                    if a == x || b == x { Some(x) } else { Some(y) }
-                                } else {
-                                    None
-                                };
-                                same
-                            };
-                            // Resolution: `a && (!a || b) -> a && b` and the
-                            // dual `a || (!a && b) -> a || b`.
-                            let resolve = |k: &Self, cond: OpId, other: OpId| -> Option<OpId> {
-                                let Op::Binary { x: a, y: b, bop: ob } = *k.at(other) else {
-                                    return None;
-                                };
-                                if ob != dual {
-                                    return None;
+                                if !folded {
+                                    // Absorption: `x && (x && z)` and `x && (x || z)`
+                                    // both remain `x` (and the dual for `||`).
+                                    let dual = if bop == BOp::And { BOp::Or } else { BOp::And };
+                                    let absorb = |k: &Self, other: OpId| -> Option<OpId> {
+                                        let Op::Binary { x: a, y: b, bop: ob } = *k.at(other) else {
+                                            return None;
+                                        };
+                                        if a != x && b != x && a != y && b != y {
+                                            return None;
+                                        }
+                                        if ob == bop {
+                                            Some(other)
+                                        } else if ob == dual {
+                                            if a == x || b == x { Some(x) } else { Some(y) }
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    // Resolution: `a && (!a || b) -> a && b` and the
+                                    // dual `a || (!a && b) -> a || b`.
+                                    let resolve = |k: &Self, cond: OpId, other: OpId| -> Option<OpId> {
+                                        let Op::Binary { x: a, y: b, bop: ob } = *k.at(other) else {
+                                            return None;
+                                        };
+                                        if ob != dual {
+                                            return None;
+                                        }
+                                        if matches!(k.at(a), Op::Unary { x, uop: UOp::Not } if *x == cond) {
+                                            Some(b)
+                                        } else if matches!(k.at(b), Op::Unary { x, uop: UOp::Not } if *x == cond) {
+                                            Some(a)
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some(r) = resolve(self, x, y) {
+                                        self.ops[op_id].op = Op::Binary { x, y: r, bop };
+                                        rewrites += 1;
+                                    } else if let Some(r) = resolve(self, y, x) {
+                                        self.ops[op_id].op = Op::Binary { x: r, y, bop };
+                                        rewrites += 1;
+                                    } else if let Some(r) = absorb(self, x).or_else(|| absorb(self, y)) {
+                                        record(&mut remaps, op_id, r);
+                                    } else if bop == BOp::And {
+                                        if let Some(new_y) = propagate_assumed(self, y, x, true, op_id) {
+                                            self.ops[op_id].op = Op::Binary { x, y: new_y, bop };
+                                            rewrites += 1;
+                                        } else if let Some(new_x) = propagate_assumed(self, x, y, true, op_id) {
+                                            self.ops[op_id].op = Op::Binary { x: new_x, y, bop };
+                                            rewrites += 1;
+                                        }
+                                    } else if let Some(new_y) = propagate_assumed(self, y, x, false, op_id) {
+                                        self.ops[op_id].op = Op::Binary { x, y: new_y, bop };
+                                        rewrites += 1;
+                                    } else if let Some(new_x) = propagate_assumed(self, x, y, false, op_id) {
+                                        self.ops[op_id].op = Op::Binary { x: new_x, y, bop };
+                                        rewrites += 1;
+                                    }
                                 }
-                                if matches!(k.at(a), Op::Unary { x, uop: UOp::Not } if *x == cond) {
-                                    Some(b)
-                                } else if matches!(k.at(b), Op::Unary { x, uop: UOp::Not } if *x == cond) {
-                                    Some(a)
-                                } else {
-                                    None
-                                }
-                            };
-                            if let Some(r) = resolve(self, x, y) {
-                                self.ops[op_id].op = Op::Binary { x, y: r, bop };
-                                rewrites += 1;
-                            } else if let Some(r) = resolve(self, y, x) {
-                                self.ops[op_id].op = Op::Binary { x: r, y, bop };
-                                rewrites += 1;
-                            } else if let Some(r) = absorb(self, x).or_else(|| absorb(self, y)) {
-                                record(&mut remaps, op_id, r);
-                            } else if bop == BOp::And {
-                                if let Some(new_y) = propagate_assumed(self, y, x, true, op_id) {
-                                    self.ops[op_id].op = Op::Binary { x, y: new_y, bop };
-                                    rewrites += 1;
-                                } else if let Some(new_x) = propagate_assumed(self, x, y, true, op_id) {
-                                    self.ops[op_id].op = Op::Binary { x: new_x, y, bop };
-                                    rewrites += 1;
-                                }
-                            } else if let Some(new_y) = propagate_assumed(self, y, x, false, op_id) {
-                                self.ops[op_id].op = Op::Binary { x, y: new_y, bop };
-                                rewrites += 1;
-                            } else if let Some(new_x) = propagate_assumed(self, x, y, false, op_id) {
-                                self.ops[op_id].op = Op::Binary { x: new_x, y, bop };
-                                rewrites += 1;
                             }
                         }
                     }
@@ -1344,9 +1337,7 @@ impl Kernel {
                     let decided = bounds.get(&cond).copied();
                     if decided == Some((0, 0)) {
                         record(&mut remaps, op_id, if_false);
-                    } else if decided == Some((1, 1)) {
-                        record(&mut remaps, op_id, if_true);
-                    } else if if_true == if_false {
+                    } else if decided == Some((1, 1)) || if_true == if_false {
                         record(&mut remaps, op_id, if_true);
                     } else if let (Op::Const(Constant::Bool(tv)), Op::Const(Constant::Bool(fv))) =
                         (self.at(if_true), self.at(if_false))
@@ -2903,7 +2894,7 @@ impl Kernel {
         terms: &[(Dim, Vec<OpId>)],
         konst: Dim,
         f: &(Dim, Vec<OpId>),
-    ) -> Option<(Vec<(Dim, Vec<OpId>)>, Vec<usize>, Dim)> {
+    ) -> Option<SplitByFactor> {
         let mut quotients = Vec::new();
         let mut residue = Vec::new();
         for (i, term) in terms.iter().enumerate() {

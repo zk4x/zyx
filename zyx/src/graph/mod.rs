@@ -17,6 +17,7 @@ use crate::{
 
 mod attention;
 mod autograd;
+#[allow(clippy::module_inception)]
 mod graph;
 mod kernelizer;
 mod quantize;
@@ -763,8 +764,8 @@ impl Runtime {
                 }
                 Op::ToDevice { x, device, .. } => {
                     let dst_pool = device.pool();
-                    let time = pool_of.get(&x).copied().filter(|&src| src != dst_pool).map_or(0, |src| {
-                        let bytes = *class_bytes.get(&x).expect("add_memory_ops: ToDevice input has no byte size");
+                    let time = pool_of.get(x).copied().filter(|&src| src != dst_pool).map_or(0, |src| {
+                        let bytes = *class_bytes.get(x).expect("add_memory_ops: ToDevice input has no byte size");
                         crate::backend::copy_cost(src, dst_pool, bytes)
                     });
                     if let Op::ToDevice { time: node_time, .. } = &mut self.ops[nid].op {
@@ -779,8 +780,8 @@ impl Runtime {
                 _ => unreachable!("add_memory_ops runs on extracted nodes, which are only Kernel/ToDevice"),
             };
             let dev_pool = device_id.pool();
-            if let Op::Program { outputs, .. } = self.ops[nid].op {
-                if !outputs.is_null() {
+            if let Op::Program { outputs, .. } = self.ops[nid].op
+                && !outputs.is_null() {
                     let Op::Stack { ref ops } = self.ops[outputs].op else {
                         unreachable!()
                     };
@@ -788,7 +789,6 @@ impl Runtime {
                         pool_of.insert(oc, dev_pool);
                     }
                 }
-            }
             let inputs: Vec<OpId> = if inputs.is_null() {
                 Vec::new()
             } else {
@@ -1043,8 +1043,8 @@ impl Runtime {
             let mut pools: Vec<Pool> = Vec::new();
             let mut pool_ids: Map<Pool, usize> = Map::default();
             for &p in leaf_pools.values() {
-                if !pool_ids.contains_key(&p) {
-                    pool_ids.insert(p, pools.len());
+                if let std::collections::hash_map::Entry::Vacant(e) = pool_ids.entry(p) {
+                    e.insert(pools.len());
                     pools.push(p);
                 }
             }

@@ -465,7 +465,7 @@ impl Compiler {
                 // run of scalar loads at ascending byte offsets. A one-element
                 // value broadcasts.
                 let n = usize::try_from(shape[0]).expect("PTX: vector width");
-                let elem = usize::try_from(dtype.bit_size() / 8).expect("PTX: element bytes");
+                let elem = usize::from(dtype.bit_size() / 8);
                 for i in 0..n {
                     let off = i * elem;
                     let a = if off == 0 { addr.to_string() } else { format!("{addr}+{off}") };
@@ -596,7 +596,7 @@ impl Compiler {
                 // run of scalar stores at ascending byte offsets. A value with
                 // a single component broadcasts into every lane.
                 let n = usize::try_from(shape[0]).expect("PTX: vector width");
-                let elem = usize::try_from(dtype.bit_size() / 8).expect("PTX: element bytes");
+                let elem = usize::from(dtype.bit_size() / 8);
                 for i in 0..n {
                     let off = i * elem;
                     let a = if off == 0 { addr.to_string() } else { format!("{addr}+{off}") };
@@ -880,10 +880,10 @@ impl Kernel {
                             let at = slot_base(self, src_idx);
                             let base = comp.var_map[&buf];
                             let reg = comp.new_var(op_id, dtype, access_shape.clone(), rcs[&op_id]);
-                            let len = u16::try_from(Compiler::slot_len(&access_shape)).expect("slot count");
+                            let len = Compiler::slot_len(&access_shape);
                             for i in 0..len {
-                                let dst = reg + i as u16;
-                                let src = base + at + i as u16;
+                                let dst = reg + i;
+                                let src = base + at + i;
                                 // A register moves as the type it was *declared*
                                 // with (`reg_ptx`): `mov.b32` between `.f32`
                                 // registers is an argument mismatch ptxas
@@ -1908,7 +1908,7 @@ impl Kernel {
                         // The index counts elements of `src`, so the byte
                         // scale is that storage's element width.
                         let elem_bytes = dtypes.get(src).map_or(2, |(dtype, _)| dtype.bit_size() / 8);
-                        let shift = u32::try_from(elem_bytes.ilog2()).expect("element size is a power of two");
+                        let shift = elem_bytes.ilog2();
                         _ = writeln!(comp.body, "{}shl.b32 %r{off}, %r{off}, {shift};", comp.indent);
                         _ = writeln!(comp.body, "{}add.u32 %r{saddr}, %r{saddr}, %r{off};", comp.indent);
                         comp.release_reg(off);

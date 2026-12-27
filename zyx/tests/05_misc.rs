@@ -803,6 +803,7 @@ fn mix_2() {
 
 #[cfg(not(feature = "wgpu"))]
 #[test]
+#[allow(clippy::reversed_empty_ranges)]
 fn rand_get() -> Result<(), ZyxError> {
     Tensor::manual_seed(69420);
     let x = Tensor::rand([3, 12], DType::U8)?;

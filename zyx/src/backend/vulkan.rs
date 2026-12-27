@@ -651,7 +651,7 @@ pub(super) fn alloc_buffer(ctx: &VulkanMemCtx, bytes: usize) -> Result<VulkanBuf
     let mut mem = std::ptr::null_mut();
     let res = unsafe { (ctx.vkAllocateMemory)(ctx.device, &alloc, std::ptr::null(), &mut mem) };
     if res != VK_SUCCESS {
-        let _ = unsafe { (ctx.vkDestroyBuffer)(ctx.device, buf, std::ptr::null()) };
+        unsafe { (ctx.vkDestroyBuffer)(ctx.device, buf, std::ptr::null()) };
         return Err(BackendError { status: ErrorStatus::MemoryAllocation, context: format!("vkAllocateMemory: {res}").into() });
     }
     let res = unsafe { (ctx.vkBindBufferMemory)(ctx.device, buf, mem, 0) };

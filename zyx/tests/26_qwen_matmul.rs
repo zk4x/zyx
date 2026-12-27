@@ -289,13 +289,13 @@ fn qwen_ffn_gate() -> Result<(), ZyxError> {
     let values = k.clone();
     let (_winner, nanos) = BeamSearch::new().run(
         [k],
-        &[&q8_t, &sa_t, &w_code_t, &w_scale_t, &scratch],
+        &[q8_t, sa_t, &w_code_t, &w_scale_t, &scratch],
         &[],
         |_| {},
         |_| 0,
     )?;
     let compiled = values.compile()?;
-    let out = compiled.forward(&[&q8_t, &sa_t, &w_code_t, &w_scale_t], vec![[M, N]])?.pop().unwrap();
+    let out = compiled.forward(&[q8_t, sa_t, &w_code_t, &w_scale_t], vec![[M, N]])?.pop().unwrap();
     let got: Vec<f32> = out.try_into()?;
     let nanos = nanos as f64;
 

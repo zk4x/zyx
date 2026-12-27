@@ -18,6 +18,7 @@ fn main() -> Result<(), ZyxError> {
 
     for _ in 0..100 {
         let tape = Tape::new([&w])?;
+        tape.extend(optim.iter())?;
         let y = x.matmul(&w)?.sigmoid();
         let grads = tape.gradient(&y, [&w]);
         optim.update([&mut w], grads);

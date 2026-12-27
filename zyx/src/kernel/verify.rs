@@ -760,7 +760,7 @@ impl Kernel {
                     GPUOp::ShuffleXor { value, mask } => {
                         check(op_id, *value, &stack);
                         check(op_id, *mask, &stack);
-                        let dtype = dtypes[&value];
+                        let dtype = dtypes[value];
                         dtypes.insert(op_id, dtype);
                     }
                     GPUOp::SubgroupSync => {}
@@ -798,7 +798,7 @@ impl Kernel {
                     PTXOp::LdShared { buf, addr } => {
                         check(op_id, *buf, &stack);
                         check(op_id, *addr, &stack);
-                        dtypes.insert(op_id, dtypes[&buf]);
+                        dtypes.insert(op_id, dtypes[buf]);
                     }
                     PTXOp::StShared { buf, addr, src } => {
                         check(op_id, *buf, &stack);
@@ -1267,13 +1267,13 @@ impl Kernel {
             },
             Op::Param { .. } => match mode {
                 FormMode::Exact => Some(Lin::leaf(op)),
-                _ => self.param_bounds(op).and_then(|(lo, hi)| match mode {
-                    FormMode::Lower => Some(Lin::constant(lo)),
+                _ => self.param_bounds(op).map(|(lo, hi)| match mode {
+                    FormMode::Lower => Lin::constant(lo),
                     // An unbounded dimension is exactly itself: that is the
                     // tightest statement available, and the one the identity
                     // proofs need.
-                    _ if hi == Dim::MAX => Some(Lin::leaf(op)),
-                    _ => Some(Lin::constant(hi)),
+                    _ if hi == Dim::MAX => Lin::leaf(op),
+                    _ => Lin::constant(hi),
                 }),
             },
             _ => (mode == FormMode::Exact).then(|| Lin::leaf(op)),

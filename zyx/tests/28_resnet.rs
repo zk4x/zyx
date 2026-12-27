@@ -230,7 +230,7 @@ fn resnet50() -> Result<(), ZyxError> {
     let w = tensor(&values(1000 * 2048, seed), &[1000, 2048])?;
     seed += 1;
     let bias = tensor(&values(1000, seed), &[1000])?;
-    let logits = h.matmul(&w.t())? + bias;
+    let logits = h.matmul(w.t())? + bias;
 
     let frozen = tape.freeze([&x], [&logits])?;
     let logits = frozen.replay([&x.to(dev)?])?.remove(0);

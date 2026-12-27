@@ -943,8 +943,8 @@ fn qwen_prefill_mmq() -> Result<(), ZyxError> {
 
     // ---- the kernel: llama.cpp's mmq block in zyx IR ----
     let q8_words: Vec<u32> =
-        q8_host.chunks_exact(4).map(|c| u32::from_le_bytes([c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8])).collect();
-    let w_words_host: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        q8_host.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8])).collect();
+    let w_words_host: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
     let a8_words: Tensor = Tensor::from_vec(q8_words, [M, kk / 4])?.to(dev)?;
     let w_words: Tensor = Tensor::from_vec(w_words_host, [nn * kk / BLOCK, ROW / 2])?.to(dev)?;
     let out_t: Tensor = Tensor::from_vec(vec![0f32; usize::try_from(M * nn).unwrap()], [M, nn])?.to(dev)?;
@@ -953,10 +953,10 @@ fn qwen_prefill_mmq() -> Result<(), ZyxError> {
     gemm.verify();
     let values = gemm.clone();
     let scratch = Tensor::zeros([M, nn], DType::F32).to(dev)?;
-    let (_winner, nanos) = BeamSearch::new().run([gemm], &[&a8_words, &sa_t, &w_words, &scratch], &[], |_| {}, |_| 0)?;
+    let (_winner, nanos) = BeamSearch::new().run([gemm], &[&a8_words, sa_t, &w_words, &scratch], &[], |_| {}, |_| 0)?;
     let gemm_nanos = nanos as f64;
     let compiled = values.compile()?;
-    let out = compiled.forward(&[&a8_words, &sa_t, &w_words], vec![[M, nn]])?.pop().unwrap();
+    let out = compiled.forward(&[&a8_words, sa_t, &w_words], vec![[M, nn]])?.pop().unwrap();
 
     let got: Vec<f32> = out.try_into()?;
     let mut worst = (0f32, 0i64, 0i64);

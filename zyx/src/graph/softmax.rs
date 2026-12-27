@@ -78,19 +78,19 @@ fn peel_cast(kz: &Kernelizer<'_>, mut cid: OpId) -> OpId {
 /// the score class (the input to softmax).
 fn match_softmax(kz: &Kernelizer<'_>, cid: OpId) -> Option<OpId> {
     let c = peel_cast(kz, cid);
-    let m = kz.match_pat(kz.graph_id, c, &Pat::binary(BOp::Div, Pat::bind('e'), Pat::bind('n')))?;
+    let m = kz.match_pat(kz.graph_id, c, Pat::binary(BOp::Div, Pat::bind('e'), Pat::bind('n')))?;
     let (e, den) = (m.op('e'), m.op('n'));
     let diff = match_exp_diff(kz, e)?;
     let sub_pat = Pat::binary(BOp::Sub, Pat::bind('s'), Pat::bind('m'));
     let dm = kz.match_pat(kz.graph_id, peel_views(kz, diff), &sub_pat)?;
     let (score, max_term) = (dm.op('s'), dm.op('m'));
     let den_red = peel_views(kz, den);
-    let rm = kz.match_pat(kz.graph_id, den_red, &Pat::reduce(Pat::bind('r'), BOp::Add))?;
+    let rm = kz.match_pat(kz.graph_id, den_red, Pat::reduce(Pat::bind('r'), BOp::Add))?;
     if peel_cast(kz, rm.op('r')) != peel_cast(kz, e) {
         return None;
     }
     let max_red = peel_views(kz, max_term);
-    let mm = kz.match_pat(kz.graph_id, max_red, &Pat::reduce(Pat::bind('r'), BOp::Max))?;
+    let mm = kz.match_pat(kz.graph_id, max_red, Pat::reduce(Pat::bind('r'), BOp::Max))?;
     if peel_cast(kz, mm.op('r')) != peel_cast(kz, score) {
         return None;
     }

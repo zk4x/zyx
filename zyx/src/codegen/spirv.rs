@@ -1324,7 +1324,7 @@ impl Kernel {
                                 OpGroupNonUniformShuffle,
                                 result_type,
                                 rid,
-                                &[scope_id, spv_values[&value], spv_values[&lane]],
+                                &[scope_id, spv_values[value], spv_values[lane]],
                             );
                             spv_values.insert(op_id, rid);
                         }
@@ -1344,7 +1344,7 @@ impl Kernel {
                                 OpGroupNonUniformShuffleXor,
                                 result_type,
                                 rid,
-                                &[scope_id, spv_values[&value], spv_values[&mask]],
+                                &[scope_id, spv_values[value], spv_values[mask]],
                             );
                             spv_values.insert(op_id, rid);
                         }

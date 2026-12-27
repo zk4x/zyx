@@ -739,7 +739,9 @@ fn kernel_dev() -> Option<Dev> {
 
 /// The checkpoint's delta-rule operands as device tensors plus the host
 /// reference they must reproduce.
-fn delta_operands(dev: Dev) -> Result<(Vec<Tensor>, (Vec<f32>, Vec<f32>), Vec<f32>), ZyxError> {
+type DeltaOperands = (Vec<Tensor>, (Vec<f32>, Vec<f32>), Vec<f32>);
+
+fn delta_operands(dev: Dev) -> Result<DeltaOperands, ZyxError> {
     let q_vals = seq_vals(V_HEADS * SSM_STATE, 13);
     let k_vals = seq_vals(V_HEADS * SSM_STATE, 14);
     let v_vals = seq_vals(V_HEADS * SSM_STATE, 15);

@@ -500,7 +500,7 @@ fn rope_partial() -> Result<(), ZyxError> {
     let cos = Tensor::from_vec(cos_vals.clone(), [MAX_CONTEXT, HALF])?;
     let sin = Tensor::from_vec(sin_vals.clone(), [MAX_CONTEXT, HALF])?;
 
-    let x_vals: Vec<f32> = (0..N_HEAD * HEAD_DIM).map(|i| ((i as i64 % 9) - 4) as f32 * 0.25).collect();
+    let x_vals: Vec<f32> = (0..N_HEAD * HEAD_DIM).map(|i| ((i % 9) - 4) as f32 * 0.25).collect();
     let x = Tensor::from_vec(x_vals.clone(), [1, N_HEAD, HEAD_DIM])?;
 
     let tape = Tape::new([&cos, &sin])?;
@@ -555,11 +555,11 @@ fn gqa_attention() -> Result<(), ZyxError> {
     }
     const REP: i64 = N_HEAD / N_KV;
 
-    let q_vals: Vec<f32> = (0..N_HEAD * HEAD_DIM).map(|i| ((i as i64 % 7) - 3) as f32 * 0.25).collect();
-    let gate_vals: Vec<f32> = (0..Q_DIM).map(|i| ((i as i64 % 5) - 2) as f32 * 0.5).collect();
-    let x_vals: Vec<f32> = (0..HIDDEN).map(|i| ((i as i64 % 3) - 1) as f32 * 0.5).collect();
-    let ck_vals: Vec<f32> = (0..CACHE_LEN * N_KV * HEAD_DIM).map(|i| ((i as i64 % 5) - 2) as f32 * 0.5).collect();
-    let cv_vals: Vec<f32> = (0..CACHE_LEN * N_KV * HEAD_DIM).map(|i| ((i as i64 % 7) - 3) as f32 * 0.25).collect();
+    let q_vals: Vec<f32> = (0..N_HEAD * HEAD_DIM).map(|i| ((i % 7) - 3) as f32 * 0.25).collect();
+    let gate_vals: Vec<f32> = (0..Q_DIM).map(|i| ((i % 5) - 2) as f32 * 0.5).collect();
+    let x_vals: Vec<f32> = (0..HIDDEN).map(|i| ((i % 3) - 1) as f32 * 0.5).collect();
+    let ck_vals: Vec<f32> = (0..CACHE_LEN * N_KV * HEAD_DIM).map(|i| ((i % 5) - 2) as f32 * 0.5).collect();
+    let cv_vals: Vec<f32> = (0..CACHE_LEN * N_KV * HEAD_DIM).map(|i| ((i % 7) - 3) as f32 * 0.25).collect();
     let o_packed = pq2_weight(HIDDEN, Q_DIM, 12).0;
     let o_w = pq2_values(&o_packed, HIDDEN, Q_DIM);
 
@@ -660,8 +660,8 @@ fn kv_cache_write() -> Result<(), ZyxError> {
     if !Tensor::dtype_capability(DType::F16).any() {
         return Ok(());
     }
-    let k_vals: Vec<f32> = (0..N_KV * HEAD_DIM).map(|i| ((i as i64 % 9) - 4) as f32 * 0.25).collect();
-    let v_vals: Vec<f32> = (0..N_KV * HEAD_DIM).map(|i| ((i as i64 % 7) - 3) as f32 * 0.5).collect();
+    let k_vals: Vec<f32> = (0..N_KV * HEAD_DIM).map(|i| ((i % 9) - 4) as f32 * 0.25).collect();
+    let v_vals: Vec<f32> = (0..N_KV * HEAD_DIM).map(|i| ((i % 7) - 3) as f32 * 0.5).collect();
     let k = Tensor::from_vec(k_vals.clone(), [1, N_KV, HEAD_DIM])?;
     let v = Tensor::from_vec(v_vals.clone(), [1, N_KV, HEAD_DIM])?;
 
@@ -677,8 +677,8 @@ fn kv_cache_write() -> Result<(), ZyxError> {
     let cache_len = &pos + &real_t;
     let real = &cache_len - &pos;
 
-    cache_k.clone().narrow(0, pos.clone(), real.clone())?.assign(&k.narrow(0, 0i64, real.clone())?.cast(DType::F16))?;
-    cache_v.clone().narrow(0, pos.clone(), real.clone())?.assign(&v.narrow(0, 0i64, real.clone())?.cast(DType::F16))?;
+    cache_k.clone().narrow(0, pos.clone(), real.clone())?.assign(k.narrow(0, 0i64, real.clone())?.cast(DType::F16))?;
+    cache_v.clone().narrow(0, pos.clone(), real.clone())?.assign(v.narrow(0, 0i64, real.clone())?.cast(DType::F16))?;
 
     let kk = cache_k.narrow(0, 0i64, cache_len.clone())?.transpose(0, 1)?;
     let vv = cache_v.narrow(0, 0i64, cache_len)?.transpose(0, 1)?;
@@ -2054,11 +2054,11 @@ fn embedding_lookup() -> Result<(), ZyxError> {
     tape.realize([&x])?;
 
     let mut base_vals = vec![0f32; HIDDEN as usize];
-    for c in 0..HIDDEN as usize {
+    for (c, slot) in base_vals.iter_mut().enumerate() {
         let b = PICKED * BLOCKS_PER_ROW + c as i64 / 128;
         let j = c % 128;
         let q = (packed[(b * 34) as usize + 2 + j / 4] >> (2 * (j % 4))) & 3;
-        base_vals[c] = f32::from(q) - 1.0;
+        *slot = f32::from(q) - 1.0;
     }
     let rotated = rotate_ref(&base_vals, &hadamard(BLOCK));
     let want: Vec<f32> = rotated.iter().zip(signs_for(HIDDEN)).map(|(v, s)| v * s).collect();

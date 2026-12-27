@@ -127,7 +127,7 @@ impl Kernel {
                         if self.is_sym_multiple(len_id, factor_dim)
                             && len.is_none_or(|len| len / factor_dim >= 4)
                             && remaining_threads as Dim >= factor_dim
-                            && op_len.saturating_mul(u64::from(factor)) <= SEARCH_OPS
+                            && op_len.saturating_mul(factor) <= SEARCH_OPS
                         {
                             for &tree_branch in &tree_branch_candidates {
                                 factors.push((op_id, factor, tree_branch));
@@ -544,7 +544,7 @@ impl Kernel {
         #[cfg(feature = "time")]
         let _timer = crate::Timer::new("vec_dot_split");
         let shape = self.vec_dot_shape(loop_id).expect("vec_dot_split: kernel is not the int8 vec-dot form");
-        assert!(threads % 32 == 0, "vec_dot_split: a split is a whole number of warps, got {threads}");
+        assert!(threads.is_multiple_of(32), "vec_dot_split: a split is a whole number of warps, got {threads}");
         assert_eq!(shape.loop_id, loop_id);
 
         let warps = threads / 32;

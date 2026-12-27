@@ -165,10 +165,9 @@ fn match_scale(kz: &Kernelizer<'_>, cid: OpId, groups: OpId) -> Option<f32> {
     };
     let (eps, other) = if let Some(v) = scalar_const(kz, x) {
         (v, y)
-    } else if let Some(v) = scalar_const(kz, y) {
-        (v, x)
     } else {
-        return None;
+        let v = scalar_const(kz, y)?;
+        (v, x)
     };
     let other = peel_views(kz, other);
     let Op::Binary { x: num, y: den, bop: BOp::Div } = kz.ops[other].op else {

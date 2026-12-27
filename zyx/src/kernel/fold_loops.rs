@@ -371,8 +371,8 @@ impl Kernel {
         // Peel through Cast ops to find the mask-and-value product
         // (e.g., f32(select(mask, source, 0))).
         let acc_id = self.peel_casts(accumulated_value_id);
-        let (source_id, indices_id, offset) = match self.at(acc_id) {
-            &Op::Binary { x, y, bop: BOp::Mul } => {
+        let (source_id, indices_id, offset) = match *self.at(acc_id) {
+            Op::Binary { x, y, bop: BOp::Mul } => {
                 if let Some((indices_id, offset)) = self.get_indices(x, loop_id) {
                     (y, indices_id, offset)
                 } else if let Some((indices_id, offset)) = self.get_indices(y, loop_id) {
@@ -384,7 +384,7 @@ impl Kernel {
             // `select(cond, source, 0)` is `float(cond) * source`. Only the
             // zero false-arm qualifies: it is the indicator's "no value",
             // and the true-arm must carry the source (no constant).
-            &Op::Select { cond, if_true, if_false } => {
+            Op::Select { cond, if_true, if_false } => {
                 let zero = self.peel_casts(if_false);
                 if !matches!(self.at(zero), Op::Const(c) if c.is_zero()) {
                     return false;
@@ -593,7 +593,8 @@ impl Kernel {
         // defined before the loop, so they are constant across every
         // iteration; any other factor is the comparison the arange fold
         // recognizes.
-        let mut guarded: Option<(Dim, Dim, Dim, Dim, OpId, bool, Vec<OpId>)> = None;
+        type Guarded = (Dim, Dim, Dim, Dim, OpId, bool, Vec<OpId>);
+        let mut guarded: Option<Guarded> = None;
         if let Op::Select { cond, if_true, if_false } = *self.at(accumulated_value_id) {
             let cond = self.peel_casts(cond);
             if matches!(self.at(cond), Op::Binary { bop: BOp::And, .. }) {
@@ -868,8 +869,8 @@ impl Kernel {
         }
         // `flat = low + 2^k * high`; the multiple is a multiply or a shift.
         let scaled = |t: OpId| -> Option<OpId> {
-            match self.at(t) {
-                &Op::Binary { x, y, bop: BOp::Mul } => {
+            match *self.at(t) {
+                Op::Binary { x, y, bop: BOp::Mul } => {
                     let (c, other) = match (self.at(x), self.at(y)) {
                         (Op::Const(c), _) => (c.as_dim(), y),
                         (_, Op::Const(c)) => (c.as_dim(), x),
@@ -877,7 +878,7 @@ impl Kernel {
                     };
                     (c == Some(bits)).then_some(other)
                 }
-                &Op::Binary { x, y, bop: BOp::BitShiftLeft } => {
+                Op::Binary { x, y, bop: BOp::BitShiftLeft } => {
                     (self.resolve_const(y).and_then(|c| c.as_dim()) == Some(k)).then_some(x)
                 }
                 _ => None,

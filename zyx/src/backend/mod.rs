@@ -383,7 +383,7 @@ impl Plan {
         let mut kept = Vec::with_capacity(partitions.len());
         let mut iter = partitions.into_iter();
         let mut working = self.base_resolved.clone();
-        while let Some(partition) = iter.next() {
+        for partition in iter.by_ref() {
             let PlanPartition::Alias { cmds, deaths } = &partition else {
                 kept.push(partition);
                 break;
@@ -856,7 +856,7 @@ impl Buffer {
 /// destruction can reach the backend driver without per-backend free-list
 /// code in mod.rs.
 pub(super) enum MemCtx {
-    Cuda(cuda::CudaMemCtx),
+    Cuda(Box<cuda::CudaMemCtx>),
     OpenCl(opencl::OpenCLMemCtx),
     Vulkan(vulkan::VulkanMemCtx),
     #[cfg(feature = "wgpu")]
@@ -1408,7 +1408,9 @@ impl CopySpeed {
 /// `None` marks a pair whose copy path could not be measured (for example an
 /// unsupported cross-vendor route); extraction charges such a pair an
 /// effectively infinite cost so it never chooses a path that would fail.
-static COPY_SPEED: OnceLock<Mutex<Map<(Pool, Pool), Option<CopySpeed>>>> = OnceLock::new();
+type CopySpeedTable = Map<(Pool, Pool), Option<CopySpeed>>;
+
+static COPY_SPEED: OnceLock<Mutex<CopySpeedTable>> = OnceLock::new();
 
 /// Transfer cost in nanoseconds between two pools for a `bytes`-sized value.
 ///
@@ -1474,10 +1476,7 @@ fn measure_copy_speed(src_pool: Pool, dst_pool: Pool) -> Option<CopySpeed> {
         if copy_to_placement(&src, &dst, large).is_err() {
             return None;
         }
-        let small = match allocate_pair(bench_src, dst_pool, SMALL) {
-            Some(pair) => pair,
-            None => return None,
-        };
+        let small = allocate_pair(bench_src, dst_pool, SMALL)?;
         let mut min_small = u64::MAX;
         for _ in 0..5 {
             let start = Instant::now();

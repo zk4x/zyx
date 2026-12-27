@@ -151,7 +151,9 @@ pub struct TTConfig {
     pub device_ids: Option<Vec<i32>>,
 }
 
-fn backend() -> Result<(&'static Vec<Mutex<TTMemoryPool>>, &'static Vec<Mutex<TTDevice>>), BackendError> {
+type BackendTables = (&'static Vec<Mutex<TTMemoryPool>>, &'static Vec<Mutex<TTDevice>>);
+
+fn backend() -> Result<BackendTables, BackendError> {
     if let Some(g) = TT.get() {
         return Ok((&g.pools, &g.devices));
     }
@@ -658,7 +660,7 @@ impl TTPartition {
                             debug_assert_eq!(shard.offset, 0, "TT launch arg has a nonzero offset");
                             launch_args.push(LaunchArg::Buffer { chunk: shard.chunk, offset: 0, len: shard.len });
                         } else if let Some(constant) = vars.get(arg) {
-                            launch_args.push(LaunchArg::Variable(constant.clone()));
+                            launch_args.push(LaunchArg::Variable(*constant));
                         } else {
                             panic!("TT replay: launch arg {arg:?} is neither placed nor bound");
                         }

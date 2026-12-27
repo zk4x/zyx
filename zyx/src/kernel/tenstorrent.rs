@@ -320,9 +320,7 @@ impl Kernel {
             Op::Range { axis, .. } => axis,
             _ => unreachable!("pad_groups holds group ranges"),
         });
-        let mut need = if elementwise {
-            axes.saturating_sub(rank)
-        } else if self.iter_unordered().any(|(_, op)| matches!(op, Op::Loop { .. })) {
+        let mut need = if elementwise || self.iter_unordered().any(|(_, op)| matches!(op, Op::Loop { .. })) {
             axes.saturating_sub(rank)
         } else {
             (axes + 1).saturating_sub(rank)

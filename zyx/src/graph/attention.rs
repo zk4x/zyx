@@ -106,19 +106,19 @@ fn match_exp_diff(kz: &Kernelizer<'_>, e: OpId) -> Option<OpId> {
 
 fn match_softmax_score(kz: &Kernelizer<'_>, cid: OpId) -> Option<OpId> {
     let c = peel_id(kz, cid);
-    let m = kz.match_pat(kz.graph_id, c, &Pat::binary(BOp::Div, Pat::bind('e'), Pat::bind('n')))?;
+    let m = kz.match_pat(kz.graph_id, c, Pat::binary(BOp::Div, Pat::bind('e'), Pat::bind('n')))?;
     let (e, den) = (m.op('e'), m.op('n'));
     let diff = match_exp_diff(kz, e)?;
     let sub_pat = Pat::binary(BOp::Sub, Pat::bind('s'), Pat::bind('m'));
     let dm = kz.match_pat(kz.graph_id, peel_views(kz, diff), &sub_pat)?;
     let (score, max_term) = (dm.op('s'), dm.op('m'));
     let den_red = peel_views(kz, den);
-    let rm = kz.match_pat(kz.graph_id, den_red, &Pat::reduce(Pat::bind('r'), BOp::Add))?;
+    let rm = kz.match_pat(kz.graph_id, den_red, Pat::reduce(Pat::bind('r'), BOp::Add))?;
     if peel_id(kz, rm.op('r')) != peel_id(kz, e) {
         return None;
     }
     let max_red = peel_views(kz, max_term);
-    let mm = kz.match_pat(kz.graph_id, max_red, &Pat::reduce(Pat::bind('r'), BOp::Max))?;
+    let mm = kz.match_pat(kz.graph_id, max_red, Pat::reduce(Pat::bind('r'), BOp::Max))?;
     if peel_id(kz, mm.op('r')) != peel_id(kz, score) {
         return None;
     }
@@ -140,10 +140,10 @@ fn is_const_one(kz: &Kernelizer<'_>, d: OpId) -> bool {
 
 fn reshape_operand(kz: &Kernelizer<'_>, cid: OpId) -> Option<(OpId, Vec<OpId>)> {
     let mut c = peel_id(kz, cid);
-    if let Some(m) = kz.match_pat(kz.graph_id, c, &Pat::expand(Pat::bind('x'))) {
+    if let Some(m) = kz.match_pat(kz.graph_id, c, Pat::expand(Pat::bind('x'))) {
         c = peel_id(kz, m.op('x'));
     }
-    let m = kz.match_pat(kz.graph_id, c, &Pat::reshape(Pat::bind('x')))?;
+    let m = kz.match_pat(kz.graph_id, c, Pat::reshape(Pat::bind('x')))?;
     Some((m.op('x'), kz.class_shape(c)))
 }
 
@@ -162,9 +162,9 @@ fn shape_eq(kz: &Kernelizer<'_>, a: &[OpId], b: &[OpId]) -> bool {
 
 fn match_dot(kz: &Kernelizer<'_>, cid: OpId) -> Option<DotMatch> {
     let red = peel_id(kz, cid);
-    let rm = kz.match_pat(kz.graph_id, red, &Pat::reduce(Pat::bind('x'), BOp::Add))?;
+    let rm = kz.match_pat(kz.graph_id, red, Pat::reduce(Pat::bind('x'), BOp::Add))?;
     let mul_c = peel_id(kz, rm.op('x'));
-    let mm = kz.match_pat(kz.graph_id, mul_c, &Pat::binary(BOp::Mul, Pat::bind('a'), Pat::bind('b')))?;
+    let mm = kz.match_pat(kz.graph_id, mul_c, Pat::binary(BOp::Mul, Pat::bind('a'), Pat::bind('b')))?;
     let (base_a, sh_a) = reshape_operand(kz, mm.op('a'))?;
     let (base_b, sh_b) = reshape_operand(kz, mm.op('b'))?;
     let base_sh_a = kz.class_shape(base_a);
@@ -233,17 +233,16 @@ fn scalar_const(kz: &Kernelizer<'_>, mut cid: OpId) -> Option<f64> {
                 _ => None,
             });
         }
-        if let Some(m) = kz.match_pat(kz.graph_id, cid, &wrap) {
+        {
+            let m = kz.match_pat(kz.graph_id, cid, &wrap)?;
             cid = m.op('x');
-        } else {
-            return None;
         }
     }
 }
 
 fn match_scaled_dot(kz: &Kernelizer<'_>, cid: OpId) -> Option<(DotMatch, f32)> {
     let mul = peel_id(kz, cid);
-    let m = kz.match_pat(kz.graph_id, mul, &Pat::binary(BOp::Mul, Pat::bind('x'), Pat::bind('y')))?;
+    let m = kz.match_pat(kz.graph_id, mul, Pat::binary(BOp::Mul, Pat::bind('x'), Pat::bind('y')))?;
     for (const_c, dot_c) in [(m.op('x'), m.op('y')), (m.op('y'), m.op('x'))] {
         if let Some(scale) = scalar_const(kz, const_c) {
             let dot_c = peel_id(kz, dot_c);
@@ -387,9 +386,7 @@ fn collect_output(kz: &Kernelizer<'_>, out: OpId, dims: &mut Vec<OpId>) -> Optio
         }
         break;
     }
-    if kz.match_pat(kz.graph_id, cur, &reduce_add).is_none() {
-        return None;
-    }
+    kz.match_pat(kz.graph_id, cur, &reduce_add)?;
     down.reverse();
     Some((cur, down))
 }
@@ -413,7 +410,7 @@ fn match_attention(
     }
     let score_c = peel_id(kz, score);
     let (qk, scale, mask) =
-        if let Some(m) = kz.match_pat(kz.graph_id, score_c, &Pat::binary(BOp::Add, Pat::bind('x'), Pat::bind('y'))) {
+        if let Some(m) = kz.match_pat(kz.graph_id, score_c, Pat::binary(BOp::Add, Pat::bind('x'), Pat::bind('y'))) {
             let (x, y) = (m.op('x'), m.op('y'));
             if let Some((dot, scale)) = match_scaled_dot(kz, x) {
                 (dot, scale, Some(y))
@@ -499,11 +496,10 @@ fn unflatten_index(k: &mut Kernel, map: &Map<OpId, OpId>, flat: OpId, shape: &[O
     }
     let mut coords = Vec::with_capacity(n);
     let mut q = flat;
-    for a in 0..n {
+    for (a, &stride) in strides.iter().enumerate().take(n) {
         if a == n - 1 {
             coords.push(q);
         } else {
-            let stride = strides[a];
             let div = k.div(q, stride);
             let rem = k.mod_(q, stride);
             coords.push(div);
@@ -1036,9 +1032,7 @@ fn match_rmsnorm(kz: &Kernelizer<'_>, out: OpId, dims: &mut Vec<OpId>) -> Option
     } else {
         return None;
     };
-    let Some(eps) = scalar_const(kz, eps_expr) else {
-        return None;
-    };
+    let eps = scalar_const(kz, eps_expr)?;
     let eps = eps as f32;
     let Op::Reshape { x: mean_div, .. } = kz.ops[mean_reshaped].op else {
         return None;
@@ -1056,14 +1050,11 @@ fn match_rmsnorm(kz: &Kernelizer<'_>, out: OpId, dims: &mut Vec<OpId>) -> Option
     } else {
         return None;
     };
-    let Some(h_value) = scalar_const(kz, h_expr) else {
-        return None;
-    };
-    if let Some(last) = kz.resolve_symbolic_class(kz.graph_id, last_dim).and_then(|c| c.as_dim()) {
-        if (last as f64 - h_value).abs() > 0.5 {
+    let h_value = scalar_const(kz, h_expr)?;
+    if let Some(last) = kz.resolve_symbolic_class(kz.graph_id, last_dim).and_then(|c| c.as_dim())
+        && (last as f64 - h_value).abs() > 0.5 {
             return None;
         }
-    }
     let Op::Reduce { x: square, rop: BOp::Add, .. } = kz.ops[reduce].op else {
         return None;
     };

@@ -2966,9 +2966,7 @@ impl Tensor {
         let mut unflatten_shape = Vec::new();
         for i in 0..rank {
             if i as usize == uaxis as usize {
-                for _ in 0..n_stages {
-                    unflatten_shape.push(2i64);
-                }
+                unflatten_shape.resize(unflatten_shape.len() + n_stages as usize, 2i64);
             } else {
                 unflatten_shape.push(shape[i as usize]);
             }
@@ -3038,7 +3036,7 @@ impl Tensor {
         // Reshape mask: (None, None) + (1,)*(ndim-dim-1)
         let mut mask_shape = vec![orig_len, orig_len];
         let extra_dims = (rank as usize).saturating_sub(uaxis as usize + 1);
-        mask_shape.extend(std::iter::repeat(1).take(extra_dims));
+        mask_shape.extend(std::iter::repeat_n(1, extra_dims));
         let mask = mask.reshape(mask_shape)?;
 
         // Compute counts function: (mask & t.unsqueeze(dim).eq(t.unsqueeze(dim+1))).sum(dim+1)
@@ -3986,7 +3984,7 @@ impl Tensor {
         let scale = Tensor::from(1.0f32) / head_dim.cast(DType::F32).sqrt();
 
         // First matmul: q @ k.T with dtype control
-        let attn = self.cast(qk_dtype).dot_dtype_output(&k.t().cast(qk_dtype), acc_dtype, acc_dtype)? * scale;
+        let attn = self.cast(qk_dtype).dot_dtype_output(k.t().cast(qk_dtype), acc_dtype, acc_dtype)? * scale;
 
         let attn = if let Some(m) = mask { attn + m } else { attn };
 
@@ -3994,7 +3992,7 @@ impl Tensor {
         let probs = if dropout_p > 0.0 { probs.dropout(dropout_p) } else { probs };
 
         // Second matmul: probs @ v with dtype control
-        probs.cast(pv_dtype).dot_dtype_output(&v.cast(pv_dtype), acc_dtype, self.dtype())
+        probs.cast(pv_dtype).dot_dtype_output(v.cast(pv_dtype), acc_dtype, self.dtype())
     }
 
     /// Create new tensor from file on disk.
@@ -4117,7 +4115,7 @@ impl Tensor {
     ///
     /// Returns an error if the device copy cannot be performed.
     pub fn to(&self, device: crate::Dev) -> Result<Tensor, ZyxError> {
-        let id = RT.lock().to_device(self.id, device)?;
+        let id = RT.lock().move_to_device(self.id, device)?;
         Ok(Tensor { id })
     }
 

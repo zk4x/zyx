@@ -871,7 +871,7 @@ fn spawn_worker(
         }
 
         let mut chunks = ChunkPool::new(pool, Arc::clone(&free_bytes_atomic));
-        let mut mem_ctx = MemCtx::Cuda(CudaMemCtx { fns });
+        let mut mem_ctx = MemCtx::Cuda(Box::new(CudaMemCtx { fns }));
         let mut programs: Slab<DeviceProgramId, CUDAProgram> = Slab::new();
         // Captured partition executables by worker-side id. The
         // partition holds the live handle; a stale id recaptures, a
@@ -1161,8 +1161,8 @@ fn spawn_worker(
                         // dimensions unchanged, so the captured layout only
                         // needs fresh output allocations and the variable
                         // upload (plus any changed dynamic grid).
-                        if !dry_run && let Some(g) = cached.as_deref_mut() {
-                            if g.bound == bound && g.resolved_dims == dims {
+                        if !dry_run && let Some(g) = cached.as_deref_mut()
+                            && g.bound == bound && g.resolved_dims == dims {
                                 let mut fast_fresh: Vec<(OpId, ChunkId, usize)> = Vec::new();
                                 let mut layout_matches = true;
                                 for item in &g.layout {
@@ -1247,7 +1247,6 @@ fn spawn_worker(
                                     return Ok(ReplayResult { fresh: fast_fresh, graph });
                                 }
                             }
-                        }
                         // Resident (chunk, offset) by slot, then fresh allocations.
                         let mut slot_chunk: Map<OpId, (ChunkId, usize)> = Map::default();
                         slot_chunk.reserve(bound.len() + cmds.len() * 2);
@@ -2571,11 +2570,10 @@ fn print_sass(ptx: &[u8], cc: [c_int; 2]) {
             for line in log.lines().filter(|l| l.contains("Used") || l.contains("spill") || l.contains("error")) {
                 println!("{line}");
             }
-            if out.status.success() {
-                if let Ok(sass) = std::process::Command::new("cuobjdump").arg("-sass").arg(&cubin_path).output() {
+            if out.status.success()
+                && let Ok(sass) = std::process::Command::new("cuobjdump").arg("-sass").arg(&cubin_path).output() {
                     println!("{}", String::from_utf8_lossy(&sass.stdout));
                 }
-            }
         }
         Err(e) => println!("ZYX_SASS: ptxas did not run: {e}"),
     }

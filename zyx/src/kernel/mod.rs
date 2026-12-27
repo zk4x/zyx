@@ -608,7 +608,7 @@ impl Kernel {
                     // A shared access at a byte offset: the storage's dtype
                     // and the address's lane shape carry the width.
                     PTXOp::LdShared { buf, addr } => {
-                        let dtype = dtypes[&buf].0;
+                        let dtype = dtypes[buf].0;
                         let dims = dtypes.get(addr).map(|(_, dims)| dims.clone()).unwrap_or_default();
                         dtypes.insert(op_id, (dtype, dims));
                         *rcs.entry(*buf).or_insert(0) += 1;
@@ -1429,7 +1429,7 @@ impl Kernel {
     ///
     /// Returns the removed shards, for the caller to release.
     pub(crate) fn dedup_params<T: Copy, K: Eq>(&mut self, loads: &mut Vec<T>, load_keys: &[K]) -> Vec<T> {
-        if loads.len() == 0 {
+        if loads.is_empty() {
             return Vec::new();
         }
         struct Param<T> {

@@ -246,7 +246,7 @@ impl Kernel {
                 let dtype = if bop.returns_bool() {
                     DType::Bool
                 } else {
-                    values[&x][0].dtype
+                    values[x][0].dtype
                 };
                 let per_thread = (0..nthreads)
                     .map(|t| {

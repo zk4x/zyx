@@ -119,11 +119,10 @@ fn match_attention(kernel: &Kernel) -> Option<AttentionMatch> {
     // Find the unique axis-1 group range and its d_dim length op.
     let mut d_group = None;
     for (id, node) in kernel.ops.iter() {
-        if let Op::Range { axis: 1, kind: RangeKind::Group(len) } = node.op {
-            if d_group.replace((id, len)).is_some() {
+        if let Op::Range { axis: 1, kind: RangeKind::Group(len) } = node.op
+            && d_group.replace((id, len)).is_some() {
                 return None;
             }
-        }
     }
     let (d_range, d_dim) = d_group?;
 
@@ -181,16 +180,14 @@ fn match_attention(kernel: &Kernel) -> Option<AttentionMatch> {
         }
         let mut acc = None;
         for &id in &body {
-            if let Op::Store { dst, .. } = kernel.at(id) {
-                if let Op::Storage { scope: MemScope::Register, len, .. } = kernel.at(*dst) {
-                    if *len == 1 {
+            if let Op::Store { dst, .. } = kernel.at(id)
+                && let Op::Storage { scope: MemScope::Register, len, .. } = kernel.at(*dst)
+                    && *len == 1 {
                         if acc.is_some_and(|a| a != *dst) {
                             return None;
                         }
                         acc = Some(*dst);
                     }
-                }
-            }
         }
         let dot_acc = acc?;
         if !body.iter().any(|&id| matches!(kernel.at(id), Op::Load { src, .. } if *src == dot_acc)) {
@@ -268,11 +265,10 @@ fn carried_storages(kernel: &Kernel, outer: OpId, end_loop: OpId) -> Vec<OpId> {
                     carried.push(*src);
                 }
             }
-            Op::Store { dst, .. } | Op::Copy { dst, .. } if candidates.contains(dst) => {
-                if !killed.contains(dst) {
+            Op::Store { dst, .. } | Op::Copy { dst, .. } if candidates.contains(dst)
+                && !killed.contains(dst) => {
                     killed.push(*dst);
                 }
-            }
             _ => {}
         }
         id = kernel.next_op(id);
@@ -688,11 +684,10 @@ impl Kernel {
         let mut load_fixes = Vec::new();
         let mut id = self.head;
         while !id.is_null() {
-            if let Op::Load { src_idx, .. } = self.at(id) {
-                if !src_idx.is_null() && depends_on(self, *src_idx, d_range) {
+            if let Op::Load { src_idx, .. } = self.at(id)
+                && !src_idx.is_null() && depends_on(self, *src_idx, d_range) {
                     load_fixes.push((id, *src_idx));
                 }
-            }
             id = self.next_op(id);
         }
         for (load_id, idx) in load_fixes {

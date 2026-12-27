@@ -102,8 +102,14 @@ pub(super) fn copy(src: &Placement, dst: &Placement, bytes: Dim) -> Result<(), B
             // caller sized the allocation); the read fills at most that much.
             tpool.pool_to_host(src_shard.chunk, unsafe { std::slice::from_raw_parts_mut(dst_ptr, bytes as usize) })?;
         }
-        Pool::Vulkan(_) => {
-            todo!("host copy from {:?}", src_shard.pool)
+        Pool::Vulkan(id) => {
+            let vk = super::vulkan::pool(id)?;
+            let mut vpool = super::lock(Pool::Vulkan(id), vk);
+            vpool.pool_to_host_at(
+                src_shard.chunk,
+                src_shard.offset,
+                unsafe { std::slice::from_raw_parts_mut(dst_ptr, bytes as usize) },
+            )?;
         }
         #[cfg(feature = "wgpu")]
         Pool::WGPU(id) => {
@@ -176,6 +182,6 @@ impl HostMemoryPool {
         let Buffer::Host(buffer) = &mut self.chunks.chunks[id].buffer else {
             unreachable!("host pool contains a non-host buffer")
         };
-        buffer.data.as_mut_ptr() as *mut u8
+        buffer.data.as_mut_ptr()
     }
 }

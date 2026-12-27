@@ -74,8 +74,8 @@ impl Kernel {
                 }
                 Op::GPU(ref g) => match g.as_ref() {
                     GPUOp::LocalWorkSize(_) | GPUOp::Grid(_) | GPUOp::Params(_) => unreachable!(),
-                    GPUOp::Shuffle { value, lane } => loop_dep[&value].max(loop_dep[&lane]),
-                    GPUOp::ShuffleXor { value, mask } => loop_dep[&value].max(loop_dep[&mask]),
+                    GPUOp::Shuffle { value, lane } => loop_dep[value].max(loop_dep[lane]),
+                    GPUOp::ShuffleXor { value, mask } => loop_dep[value].max(loop_dep[mask]),
                     GPUOp::SubgroupSync => loop_depth,
                 },
                 // PTX-level instructions are real IR ops now; an assembled

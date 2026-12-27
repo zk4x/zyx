@@ -261,7 +261,7 @@ fn swiglu_kernel(dev: Dev, n: i64) -> Kernel {
     let g = k.group_range(0, n);
     let gv = k.load(gate, g);
     let uv = k.load(up, g);
-    let lg = k.const_val(1.442_695f32);
+    let lg = k.const_val(std::f32::consts::LOG2_E);
     let neg = k.neg(gv);
     let scaled = k.mul(neg, lg);
     let e = k.exp2(scaled);

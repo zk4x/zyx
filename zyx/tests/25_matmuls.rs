@@ -337,7 +337,7 @@ fn quantized_matmul_q4_0_dequant() -> Result<(), ZyxError> {
     // `dequantize_row_q4_0` in ggml-quants.c). Values are `(q - 8) * scale`.
     let wh = raw
         .chunks(bytes)
-        .map(|blk| {
+        .flat_map(|blk| {
             let scale = zyx::f16::from_le_bytes([blk[0], blk[1]]).to_f32();
             let mut vals = vec![0.0f32; elems];
             for (i, &byte) in blk[2..].iter().enumerate() {
@@ -346,7 +346,6 @@ fn quantized_matmul_q4_0_dequant() -> Result<(), ZyxError> {
             }
             vals
         })
-        .flatten()
         .collect::<Vec<f32>>();
 
     let mut want = vec![0.0f32; (M * N) as usize];
@@ -397,11 +396,10 @@ fn quantized_matmul_q8_0_dequant() -> Result<(), ZyxError> {
 
     let wh = raw
         .chunks(bytes)
-        .map(|blk| {
+        .flat_map(|blk| {
             let scale = zyx::f16::from_le_bytes([blk[0], blk[1]]).to_f32();
             blk[2..].iter().map(|&q| scale * f32::from(q as i8)).collect::<Vec<f32>>()
         })
-        .flatten()
         .collect::<Vec<f32>>();
 
     let mut want = vec![0.0f32; (M * N) as usize];

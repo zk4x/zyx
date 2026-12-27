@@ -40,6 +40,9 @@ include = [
 [badges]
 maintenance = { status = "actively-developed" }
 
+[lints.clippy]
+too_many_arguments = "allow"
+
 [dependencies]
 # Good, well written minimal dependencies
 # libloading is used to access cuda, opencl and hsa runtimes

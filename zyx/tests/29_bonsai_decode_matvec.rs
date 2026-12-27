@@ -118,7 +118,7 @@ fn pq2_raw(rows: i64, cols: i64, seed: u64) -> Vec<u8> {
 /// The super-block's value bytes as `u16` words: the f16 scale, then 16 code
 /// words (four 2-bit codes each), the view the projection loads.
 fn pq2_words(raw: &[u8]) -> Vec<u16> {
-    raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
+    raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect()
 }
 
 /// The f16 scale of super-block `b`, as the projection reads it.
@@ -359,7 +359,7 @@ fn q8_1_host(x: &[f32]) -> (Vec<i8>, Vec<u32>) {
     let groups = x.len() / QK as usize;
     let mut payload = vec![0i8; x.len()];
     let mut ds = vec![0u32; groups];
-    for g in 0..groups {
+    for (g, ds_g) in ds.iter_mut().enumerate() {
         let base = g * QK as usize;
         let mut amax = 0f32;
         let mut sum = 0f32;
@@ -375,7 +375,7 @@ fn q8_1_host(x: &[f32]) -> (Vec<i8>, Vec<u32>) {
         }
         let dbits = f16_rne(d).0;
         let sbits = f16_rne(sum).0;
-        ds[g] = u32::from(dbits) | (u32::from(sbits) << 16);
+        *ds_g = u32::from(dbits) | (u32::from(sbits) << 16);
     }
     (payload, ds)
 }
@@ -646,7 +646,7 @@ fn fast_decode_gate() -> Result<(), ZyxError> {
         q8_1_host(&x)
     };
     let a32: Vec<u32> =
-        payload.chunks_exact(4).map(|c| u32::from_le_bytes([c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8])).collect();
+        payload.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8])).collect();
 
     let a8: Tensor = Tensor::from_vec(a32, [K / 4])?.to(dev)?;
     let ds: Tensor = Tensor::from_vec(ds_host.clone(), [K / QK])?.to(dev)?;
@@ -816,7 +816,7 @@ fn fast_all_projections() -> Result<(), ZyxError> {
         let kk = usize::try_from(k).unwrap();
         let (payload, ds_host) = q8_1_host(&vec![0.25f32; kk]);
         let a32: Vec<u32> =
-            payload.chunks_exact(4).map(|c| u32::from_le_bytes([c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8])).collect();
+            payload.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8])).collect();
         let a8: Tensor = Tensor::from_vec(a32, [k / 4])?.to(dev)?;
         let ds: Tensor = Tensor::from_vec(ds_host, [k / QK])?.to(dev)?;
         let out: Tensor = Tensor::zeros([n], DType::F32).to(dev)?;
@@ -860,7 +860,7 @@ fn pass_generates_fast_matvec() -> Result<(), ZyxError> {
         q8_1_host(&x)
     };
     let a32: Vec<u32> =
-        payload.chunks_exact(4).map(|c| u32::from_le_bytes([c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8])).collect();
+        payload.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8])).collect();
     let a8: Tensor = Tensor::from_vec(a32, [K / 4])?.to(dev)?;
     let ds: Tensor = Tensor::from_vec(ds_host.clone(), [K / QK])?.to(dev)?;
     let w: Tensor = Tensor::from_vec(pq2_words(&raw), [N * K / WBLOCK * WWORDS])?.to(dev)?;

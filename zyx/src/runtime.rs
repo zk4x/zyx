@@ -1279,6 +1279,7 @@ impl Runtime {
         expanded
     }
 
+    #[allow(clippy::boxed_local)]
     pub fn new_host_tensor<T: Scalar>(&mut self, shape: TensorId, data: Box<[T]>) -> Result<TensorId, ZyxError> {
         if data.len() == 1 && shape.is_null() {
             return Ok(self.new_constant_tensor(Constant::new(data[0])));
@@ -1411,7 +1412,7 @@ impl Runtime {
         self.finish_op(gid, o)
     }
 
-    pub fn to_device(&mut self, x: TensorId, device: Dev) -> Result<TensorId, ZyxError> {
+    pub fn move_to_device(&mut self, x: TensorId, device: Dev) -> Result<TensorId, ZyxError> {
         if let TensorKind::Op { graph, .. } = &self.tensors[x]
             && self.graphs[*graph].kind == GraphKind::Eager
         {
@@ -1432,7 +1433,7 @@ impl Runtime {
         };
         let (data, dtype, shape) = (Arc::clone(data), *dtype, *shape);
         if device.is_tt_layout() && !self.device(x).is_tt_layout() {
-            let h = self.to_device(x, Dev::Host)?;
+            let h = self.move_to_device(x, Dev::Host)?;
             let shape_dims = self.resolve_shape(h);
             let h_dtype = self.dtype(h);
             let buf = self.leaf_buffer(h).expect("to_device: host-staged tensor has no buffer");
@@ -1688,15 +1689,12 @@ impl Runtime {
         }
         if let TensorKind::Leaf { data, .. } = &self.tensors[dst] {
             let data = Arc::clone(data);
-            match self.tensors[src] {
-                TensorKind::Op { graph, .. } => {
-                    self.assert_graph_alive(graph);
-                    if self.graphs[graph].kind == GraphKind::Tape {
-                        panic!("assign: src belongs to an active tape scope");
-                    }
-                    self.realize(&[src])?;
+            if let TensorKind::Op { graph, .. } = self.tensors[src] {
+                self.assert_graph_alive(graph);
+                if self.graphs[graph].kind == GraphKind::Tape {
+                    panic!("assign: src belongs to an active tape scope");
                 }
-                _ => {}
+                self.realize(&[src])?;
             }
             if let Some(src_buf) = self.leaf_buffer(src) {
                 let elems: Dim = dst_shape.iter().product();
@@ -2347,26 +2345,24 @@ impl Runtime {
         let mut aliases: Vec<(OpId, OpId, DType, Vec<OpId>)> = Vec::new();
         for &cid in &relevant_classes {
             for nid in kz.graph_class_nodes(gid, cid) {
-                if let Op::After { x, .. } = &kz.ops[nid].op {
-                    if output_set.contains(&kz.ops[nid].class_of) || graph_ops.contains(&kz.ops[nid].class_of) {
+                if let Op::After { x, .. } = &kz.ops[nid].op
+                    && (output_set.contains(&kz.ops[nid].class_of) || graph_ops.contains(&kz.ops[nid].class_of)) {
                         let base = kz.base_leaf(*x);
                         aliases.push((nid, base, kz.class_dtype(nid), kz.class_shape(nid)));
                     }
-                }
             }
         }
 
         let mut store_pool: Map<OpId, Pool> = Map::default();
         for &nid in &nodes {
-            if let Op::Program { outputs, ref info, .. } = kz.ops[nid].op {
-                if !outputs.is_null()
+            if let Op::Program { outputs, ref info, .. } = kz.ops[nid].op
+                && !outputs.is_null()
                     && let Op::Stack { ops } = &kz.ops[outputs].op
                 {
                     for &oc in ops {
                         store_pool.insert(oc, info.0.dev.pool());
                     }
                 }
-            }
         }
         let mut queue = CmdQueue::new();
         let mut leaf_copy: Map<OpId, OpId> = Map::default();
@@ -2427,7 +2423,7 @@ impl Runtime {
         let outputs_set: Set<OpId> = output_set.iter().copied().collect();
         let mut schedule_outputs = outputs_set.clone();
         for &(class, to, _, _) in &aliases {
-            if kz.graphs[gid].inputs.get(&to).is_some() && store_pool.get(&class).is_some_and(|p| leaf_pools.get(&to) != Some(p))
+            if kz.graphs[gid].inputs.contains_key(&to) && store_pool.get(&class).is_some_and(|p| leaf_pools.get(&to) != Some(p))
             {
                 schedule_outputs.insert(class);
             }

@@ -1523,11 +1523,10 @@ impl Kernel {
         {
             let mut stack: Vec<OpId> = Vec::new();
             for &p in ro_params.iter().chain(rw_params.iter()) {
-                if let Op::Param { shape, .. } = self.ops[p].op {
-                    if !shape.is_null() {
+                if let Op::Param { shape, .. } = self.ops[p].op
+                    && !shape.is_null() {
                         stack.push(shape);
                     }
-                }
             }
             while let Some(id) = stack.pop() {
                 if id.is_null() || !shape_deps.insert(id) {

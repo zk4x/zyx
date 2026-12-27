@@ -108,7 +108,8 @@ impl Kernel {
 
             // Find the accumulate updates directly in this loop: a store of
             // `acc + value` into a scalar register accumulator.
-            let mut candidates: Vec<(OpId, OpId, OpId, OpId, Option<(OpId, OpId)>)> = Vec::new();
+            type Candidate = (OpId, OpId, OpId, OpId, Option<(OpId, OpId)>);
+            let mut candidates: Vec<Candidate> = Vec::new();
             let mut body_depth = 0u32;
             let mut body_id = self.next_op(loop_id);
             while body_id != end_loop {

@@ -713,6 +713,8 @@ struct GroupedConfig {
     kg: u32,
 }
 
+type GridSpec = (OpId, OpId, OpId, u16, u16, u16, Dim, Dim, Dim, bool);
+
 /// One tensorization candidate: a matched region, a pre-tiled shape, or a tile
 /// grid this plan builds itself, at one warp layout, with the operands staged
 /// through shared memory or read straight from global memory.
@@ -730,7 +732,7 @@ struct Plan {
     /// the lane factors to split them by, the instruction tile those factors
     /// are multiples of, and whether the plan wants the transposed tile
     /// extents (its m lanes are the emitted form's n).
-    grid: Option<(OpId, OpId, OpId, u16, u16, u16, Dim, Dim, Dim, bool)>,
+    grid: Option<GridSpec>,
     layout: (u16, u16, u16),
     /// Stage the operands through shared memory (`ldmatrix`) instead of
     /// reading their fragments from global memory.
@@ -2103,10 +2105,7 @@ fn s8_fit(shape: &TileShape, staged: bool, swizzle: bool, layout: (u16, u16, u16
     let rows_b = nt * fn_;
     let payload = chunk / Dim::from(4);
     let stride = packed_row_stride(payload, swizzle);
-    if (rows_a * stride + rows_b * stride) * Dim::from(4) > Dim::from(info.local_mem_size) {
-        return false;
-    }
-    true
+    (rows_a * stride + rows_b * stride) * Dim::from(4) <= Dim::from(info.local_mem_size)
 }
 
 /// The row's stride in 32-bit words for the packed form. The swizzled layout
@@ -2167,10 +2166,7 @@ fn grouped_fit(shape: &TileShape, staged: bool, swizzle: bool, layout: (u16, u16
     let payload = chunk / Dim::from(4);
     let groups = chunk / Q8_1_GROUP;
     let stride = grouped_row_stride(payload, groups, swizzle);
-    if (rows_a * stride + rows_b * stride) * Dim::from(4) > Dim::from(info.local_mem_size) {
-        return false;
-    }
-    true
+    (rows_a * stride + rows_b * stride) * Dim::from(4) <= Dim::from(info.local_mem_size)
 }
 
 /// Narrow a grouped output range to its block grid: the range now counts
@@ -2650,7 +2646,7 @@ fn tile_to_wmma_s8_grouped_grid(
 
     let zero_i = kernel.insert_before(anchor, Op::Const(Constant::new(0i32)));
     let n_pairs = mt_w / 2;
-    let has_odd = mt_w % 2 != 0;
+    let has_odd = !mt_w.is_multiple_of(2);
     let n_sub = n_pairs + usize::from(has_odd);
     let n_bands = nt_w;
     for gi in 0..kg {
@@ -3333,7 +3329,7 @@ fn tile_to_wmma_s8_cell(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: b
                 let t4 = kernel.insert_before(end, Op::Const(Constant::idx(4i64)));
                 let tig4 = kernel.insert_before(end, Op::Binary { x: tig, y: t4, bop: BOp::Mul });
                 let mut words = [OpId::NULL; 2];
-                for f in 0..frags {
+                for (f, word) in words.iter_mut().enumerate().take(frags) {
                     let mut row = add_off(kernel, s16, warp_off_m);
                     let foff = kernel.insert_const_idx_before(end, Dim::from(f as i64) * fm);
                     row = kernel.insert_before(end, Op::Binary { x: row, y: foff, bop: BOp::Add });
@@ -3351,7 +3347,7 @@ fn tile_to_wmma_s8_cell(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: b
                     );
                     let k = kernel.insert_before(end, Op::Binary { x: kg, y: tig4, bop: BOp::Add });
                     let addr = kernel.insert_before(end, Op::Binary { x: row_addr, y: k, bop: BOp::Add });
-                    words[f] = s8_pack_word(kernel, end, t.a_src, t.a_chain.as_ref(), addr);
+                    *word = s8_pack_word(kernel, end, t.a_src, t.a_chain.as_ref(), addr);
                 }
                 (words[0], words[1])
             };
@@ -3386,13 +3382,7 @@ fn tile_to_wmma_s8_cell(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: b
                 };
                 let pars = if single { 1usize } else { 2usize };
                 for par in 0..pars {
-                    let aw = if single {
-                        aw0
-                    } else if par == 0 {
-                        aw0
-                    } else {
-                        aw1
-                    };
+                    let aw = if single || par == 0 { aw0 } else { aw1 };
                     let c = kernel
                         .insert_before(end, Op::Wmma { dims: v.dims, layout: v.layout, dtype: v.dtype, a: aw, b: b0, c: zero });
                     let ai = sub * 2 + par;
@@ -3527,7 +3517,7 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
     let Op::Loop { len: loop_len_id } = *kernel.at(t.loop_id) else {
         unreachable!("tiled tensorize: the K loop is not a loop")
     };
-    let shape = TileShape { mt: t.mt, nt: t.nt, kt: t.kt, fm, fn_: fn_, fk, a_k: t.a_k, b_k: t.b_k, slots: t.slots };
+    let shape = TileShape { mt: t.mt, nt: t.nt, kt: t.kt, fm, fn_, fk, a_k: t.a_k, b_k: t.b_k, slots: t.slots };
     let Some(fit) = tile_fit(&shape, staged, layout, &info, |wk| kernel.is_sym_multiple(loop_len_id, Dim::from(wk))) else {
         panic!(
             "tile_to_wmma: no form for tile {:?}x{:?}x{:?} (instruction {fm:?}x{fn_:?}x{fk:?}, K step {:?}x{:?}) at layout {layout:?} staged={staged}: the enumeration must not offer it",
@@ -3696,9 +3686,7 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
         };
         // The threads one fill covers: every thread of the block for the
         // block-wide tile, one warp otherwise.
-        let (fill_lane, fill_threads) = if combine {
-            (lane, threads)
-        } else if warp_var.is_null() {
+        let (fill_lane, fill_threads) = if combine || warp_var.is_null() {
             (lane, threads)
         } else {
             let w = kernel.insert_const_idx_before(t.loop_id, Dim::from(warp));
@@ -3733,7 +3721,7 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
             sync(kernel);
             // A warp-private tile holds one operand sub-tile, refilled per
             // sub-tile and read back in full before the refill.
-            for tm in 0..mt {
+            for (tm, a_frag) in a_frags.iter_mut().enumerate().take(mt) {
                 let a_base = base_expr(kernel, t.update, &a_fixed, t.a_offset, tm as Dim * fm * t.a_m);
                 let a_base = shift(kernel, t.update, a_base, [warp_off_a, a_band]);
                 let sb = a_slot;
@@ -3786,11 +3774,11 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
                             swizzle,
                             a_trans,
                         );
-                        a_frags[tm][tk] = slice(kernel, t.update, value, false, a_words);
-                        a_frags[tm][tk + 1] = slice(kernel, t.update, value, true, a_words);
+                        a_frag[tk] = slice(kernel, t.update, value, false, a_words);
+                        a_frag[tk + 1] = slice(kernel, t.update, value, true, a_words);
                         tk += 2;
                     } else {
-                        a_frags[tm][tk] = coop_ldmatrix(
+                        a_frag[tk] = coop_ldmatrix(
                             kernel,
                             t.update,
                             lane,
@@ -5579,7 +5567,8 @@ impl Kernel {
 
                 // Output stores: every store whose value reaches the accumulator,
                 // with its index map and value path.
-                let mut raw_epilogue: Vec<(OpId, OpId, OpId, Map<OpId, (Dim, Dim)>)> = Vec::new();
+                type RawEpilogue = (OpId, OpId, OpId, Map<OpId, (Dim, Dim)>);
+                let mut raw_epilogue: Vec<RawEpilogue> = Vec::new();
                 let mut epi_seen: Set<OpId> = Set::default();
                 let mut epi_loads: Set<OpId> = Set::default();
                 let mut epilogue_ok = true;
@@ -5868,7 +5857,7 @@ impl Kernel {
                 let Op::Loop { len: loop_len } = *self.at(t.loop_id) else {
                     unreachable!("tiled tensorize: the K loop is not a loop")
                 };
-                (TileShape { mt: t.mt, nt: t.nt, kt: t.kt, fm, fn_: fn_, fk, a_k: t.a_k, b_k: t.b_k, slots: t.slots }, loop_len)
+                (TileShape { mt: t.mt, nt: t.nt, kt: t.kt, fm, fn_, fk, a_k: t.a_k, b_k: t.b_k, slots: t.slots }, loop_len)
             });
             let chained = region
                 .map(|r| regions[r].a_chain.is_some() || regions[r].b_chain.is_some())
@@ -6017,8 +6006,7 @@ impl Kernel {
         // m8n8k16), so each plan is one validated point in that space.
         {
             const GMULT: &[u16] = &[32, 16, 8, 4, 2, 1];
-            for gi in 0..grouped.len() {
-                let g = &grouped[gi];
+            for (gi, g) in grouped.iter().enumerate() {
                 let variant = &g.variant;
                 let (fm64, fn64, fk64) = variant.dims.decompose_mnk();
                 let (fm_u, fn_u, fk_u) = (fm64 as u16, fn64 as u16, fk64 as u16);
@@ -6397,7 +6385,7 @@ impl Kernel {
                                             nt: Dim::from(nt),
                                             kt: Dim::from(kt),
                                             fm,
-                                            fn_: fn_,
+                                            fn_,
                                             fk,
                                             a_k,
                                             b_k,

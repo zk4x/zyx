@@ -315,13 +315,12 @@ fn parse_sum_store(
             return None;
         }
         (*x, *y)
-    } else if let Some(idx) = is_load_from(kernel, *y, *sum_acc) {
+    } else {
+        let idx = is_load_from(kernel, *y, *sum_acc)?;
         if !is_zero(kernel, idx) {
             return None;
         }
         (*y, *x)
-    } else {
-        return None;
     };
 
     // e = exp2((score - maxv) * log2e)
@@ -415,11 +414,10 @@ fn match_acc_loop(
         let Op::Store { .. } = kernel.at(id) else {
             continue;
         };
-        if let Some(site) = parse_sum_store(kernel, id, max.max_acc, max.score, &loop_map, order, max_span.end, acc_span.header) {
-            if sum_site.replace(site).is_some() {
+        if let Some(site) = parse_sum_store(kernel, id, max.max_acc, max.score, &loop_map, order, max_span.end, acc_span.header)
+            && sum_site.replace(site).is_some() {
                 return None;
             }
-        }
     }
     let mut acc = sum_site?;
 
@@ -520,11 +518,9 @@ fn match_acc_loop(
             }
             if let Some((out_acc, _, _)) = acc.out
                 && *dst == out_acc
-            {
-                if !is_const_zero(kernel, *src) {
+                && !is_const_zero(kernel, *src) {
                     return None;
                 }
-            }
         }
     }
     if !sum_init {

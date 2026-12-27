@@ -224,7 +224,8 @@ fn unary_math() -> Result<(), ZyxError> {
     let rsqrt: Vec<f32> = xs.rsqrt().to(Dev::C)?.try_into().unwrap();
     let recip: Vec<f32> = xs.reciprocal().to(Dev::C)?.try_into().unwrap();
     let div: Vec<f32> = (&xs / &ys).to(Dev::C)?.try_into().unwrap();
-    let cases: [(&str, &[f32], fn(f32, f32) -> f32); 4] = [
+    type Case<'a> = (&'a str, &'a [f32], fn(f32, f32) -> f32);
+    let cases: [Case; 4] = [
         ("sqrt", &sqrt, |a, _| a.sqrt()),
         ("rsqrt", &rsqrt, |a, _| 1.0 / a.sqrt()),
         ("recip", &recip, |a, _| a.recip()),

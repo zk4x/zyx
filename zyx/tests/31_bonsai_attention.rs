@@ -211,7 +211,7 @@ fn pv_decode() -> Result<(), ZyxError> {
     // expand's axes and the reshape's are the same symbolic dims.
     let v = v.narrow(0, 0i64, cache_len.clone())?;
     let vv = repeat_kv(&v.transpose(0, 1)?, &cache_len)?;
-    let out = p.cast(DType::F32).dot_dtype_output(&vv.cast(DType::F32), DType::F32, DType::F32)?;
+    let out = p.cast(DType::F32).dot_dtype_output(vv.cast(DType::F32), DType::F32, DType::F32)?;
     let vals: Vec<f32> = out.try_into()?;
     let want = pv_ref(&p_host, &v_host, 1, MAX_CONTEXT);
     assert_pv(&vals, &want, "pv_decode graph");
@@ -230,7 +230,7 @@ fn pv_prefill() -> Result<(), ZyxError> {
     let cache_len = Tensor::variable(SEQ);
     let v = v.narrow(0, 0i64, cache_len.clone())?;
     let vv = repeat_kv(&v.transpose(0, 1)?, &cache_len)?;
-    let out = p.cast(DType::F32).dot_dtype_output(&vv.cast(DType::F32), DType::F32, DType::F32)?;
+    let out = p.cast(DType::F32).dot_dtype_output(vv.cast(DType::F32), DType::F32, DType::F32)?;
     let vals: Vec<f32> = out.try_into()?;
     let want = pv_ref(&p_host, &v_host, SEQ, SEQ);
     assert_pv(&vals, &want, "pv_prefill graph");
@@ -297,8 +297,8 @@ fn kv_write_decode() -> Result<(), ZyxError> {
     let v = Tensor::from_vec(f16_vals(N_KV * HEAD_DIM, 7), [1, N_KV, HEAD_DIM])?.to(dev)?;
     let pos = Tensor::variable(POS);
     let real = Tensor::variable(1i64);
-    cache_k.clone().narrow(0, pos.clone(), real.clone())?.assign(&k.cast(DType::F16))?;
-    cache_v.clone().narrow(0, pos.clone(), real.clone())?.assign(&v.cast(DType::F16))?;
+    cache_k.clone().narrow(0, pos.clone(), real.clone())?.assign(k.cast(DType::F16))?;
+    cache_v.clone().narrow(0, pos.clone(), real.clone())?.assign(v.cast(DType::F16))?;
     let written: Vec<f32> = cache_k.cast(DType::F32).try_into()?;
     std::hint::black_box(written.len());
     rec.report("kv_write_decode");

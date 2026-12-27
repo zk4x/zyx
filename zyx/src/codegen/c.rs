@@ -24,7 +24,7 @@ impl Kernel {
         if self.ops.len().0 > 10000 {
             return Err(BackendError {
                 status: ErrorStatus::KernelCompilation,
-                context: format!("too large kernel with more than 10k ops").into(),
+                context: "too large kernel with more than 10k ops".to_string().into(),
             });
         }
         // Symbol name keys on the ORIGINAL kernel hash: compile hashes
