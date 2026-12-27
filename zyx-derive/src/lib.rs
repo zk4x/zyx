@@ -294,14 +294,14 @@ fn module_gguf_parts(input: &DeriveInput) -> proc_macro2::TokenStream {
     }
     let marker_items = if needs_marker {
         quote! {
-            trait __GgufFieldLoad: Sized {
+            trait __GgufFieldLoad<T>: Sized {
                 fn __from_gguf_field(
                     metadata: &::zyx::GGUFMetadata,
                     tensors: &::std::collections::HashMap<String, ::zyx::Tensor>,
                     prefix: &str,
                     dev: ::zyx::Dev,
                     cache: &mut ::std::collections::HashMap<String, ::zyx::Tensor>,
-                ) -> ::core::result::Result<Self, ::zyx::ZyxError> {
+                ) -> ::core::result::Result<T, ::zyx::ZyxError> {
                     let _ = (metadata, tensors, prefix, dev, cache);
                     Err(::zyx::ZyxError::parse_error(
                         "Module::from_gguf is not implemented for this field type".into(),
@@ -320,7 +320,7 @@ fn module_gguf_parts(input: &DeriveInput) -> proc_macro2::TokenStream {
                     <T as ::zyx::Module>::__from_gguf_parts(metadata, tensors, prefix, dev, cache)
                 }
             }
-            impl<T> __GgufFieldLoad for __GgufMarker<T> {}
+            impl<T> __GgufFieldLoad<T> for __GgufMarker<T> {}
         }
     } else {
         quote!()
