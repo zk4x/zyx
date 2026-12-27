@@ -2465,39 +2465,9 @@ pub fn register_tape(_m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 fn from_numpy<T: crate::Scalar + pyo3::buffer::Element>(obj: &Bound<'_, PyAny>) -> PyResult<Tensor> {
     let buffer = PyBuffer::<T>::get(obj)?;
-
     let shape: Vec<Dim> = buffer.shape().to_vec().into_iter().map(|s| Dim::try_from(s).unwrap()).collect();
-    let strides: Vec<Dim> = buffer.strides().to_vec().into_iter().map(|s| Dim::try_from(s as usize).unwrap()).collect();
-    let data = buffer.as_slice(obj.py()).unwrap();
-
-    let ndim = shape.len();
-    assert_eq!(strides.len(), ndim);
-    assert_eq!(shape.len(), ndim);
-
-    let total_len: Dim = shape.iter().product();
-    let mut result = Vec::with_capacity(total_len as usize);
-
-    let mut indices = vec![0usize; ndim];
-
-    for _ in 0..total_len as usize {
-        let mut offset_bytes: i64 = 0;
-        for i in 0..ndim {
-            let idx = indices[i];
-            let s = strides[i];
-            offset_bytes += (idx as i64) * (s as i64);
-        }
-        let element_size = std::mem::size_of::<T>() as i64;
-        let index = (offset_bytes / element_size) as usize;
-        result.push(data[index].get());
-        for d in (0..ndim).rev() {
-            indices[d] += 1;
-            if indices[d] < shape[d] as usize {
-                break;
-            }
-            indices[d] = 0;
-        }
-    }
-    Ok(Tensor::from(result).reshape(shape.iter().map(|&d| Tensor::from(d)).collect::<Vec<_>>()).unwrap())
+    let data = buffer.to_vec(obj.py())?;
+    Ok(Tensor::from(data).reshape(shape.iter().map(|&d| Tensor::from(d)).collect::<Vec<_>>()).unwrap())
 }
 
 /// N-D fallback for array-likes whose dtype has no buffer `Element` impl
