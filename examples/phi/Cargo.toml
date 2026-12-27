@@ -9,7 +9,6 @@ zyx = { path = "../../zyx" }
 zyx-nn = { path = "../../zyx-nn" }
 tokenizers = "*"
 serde = { version = "*", features = ["derive"] }
-half = "*"
 clap = { version = "*", features = ["derive"] }
 rand = "*"
 csv = "*"

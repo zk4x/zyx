@@ -64,6 +64,7 @@
   - [ ] kernel cache on disk (release/hardware corpus)
 
 - [ ] graph
+  - [ ] fix tape regression that causes the same graph to miss plan_cache
   - [x] autograd
     - [x] fix t6 test
     - [x] proper backprop via gradient_tape
