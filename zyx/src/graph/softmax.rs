@@ -137,10 +137,16 @@ fn match_fused_softmax(
     Some(SoftmaxMatch { output, input })
 }
 
-/// Replay symbolic shape classes into `kernel`, registering every graph dim
-/// leaf in `loads` in head-order Param order.
-fn replay_dims(kz: &Kernelizer<'_>, dims: &[OpId], kernel: &mut Kernel, loads: &mut Vec<OpId>) -> Option<Vec<OpId>> {
-    let order = kz.symbolic_postorder(dims).ok()?;
+fn build_softmax_kernel(kz: &Kernelizer<'_>, m: SoftmaxMatch) -> Option<JitKernelData> {
+    let dims = kz.class_shape(m.input);
+    if dims.is_empty() {
+        return None;
+    }
+    let in_dtype = kz.class_dtype(m.input);
+    let out_dtype = kz.class_dtype(m.output);
+    let mut kernel = Kernel::new(Dev::Auto);
+    let mut loads: Vec<OpId> = Vec::new();
+    let order = kz.symbolic_postorder(&dims).ok()?;
     let mut map: Map<OpId, OpId> = Map::default();
 
     // Params must all precede GlobalMut/non-param ops in a post-linearize
@@ -160,6 +166,21 @@ fn replay_dims(kz: &Kernelizer<'_>, dims: &[OpId], kernel: &mut Kernel, loads: &
         }
     }
 
+    // Data params after the dim Variable params, so Global/Variable params
+    // come before the GlobalMut output in head order.
+    let x_param =
+        kernel.push_back(Op::Param { dtype: in_dtype, kind: ParamKind::Global, shape: OpId::NULL, id: m.input.0 + 1, bounds: 0 });
+    loads.push(m.input);
+    let out_param = kernel.push_back(Op::Param {
+        dtype: out_dtype,
+        kind: ParamKind::GlobalMut,
+        shape: OpId::NULL,
+        id: m.output.0 + 1,
+        bounds: 0,
+    });
+
+    // Replay derived scalar expressions after all params so the kernel head
+    // satisfies the verifier's parameter-order invariant.
     for &c in &order {
         if map.contains_key(&c) {
             continue;
@@ -203,34 +224,7 @@ fn replay_dims(kz: &Kernelizer<'_>, dims: &[OpId], kernel: &mut Kernel, loads: &
         };
         map.insert(c, op_id);
     }
-
-    dims.iter().map(|d| map.get(d).copied()).collect()
-}
-
-fn build_softmax_kernel(kz: &Kernelizer<'_>, m: SoftmaxMatch) -> Option<JitKernelData> {
-    let dims = kz.class_shape(m.input);
-    if dims.is_empty() {
-        return None;
-    }
-    let in_dtype = kz.class_dtype(m.input);
-    let out_dtype = kz.class_dtype(m.output);
-    let mut kernel = Kernel::new(Dev::Auto);
-    let mut loads: Vec<OpId> = Vec::new();
-
-    let dim_ops = replay_dims(kz, &dims, &mut kernel, &mut loads)?;
-
-    // Data params after the dim Variable params, so Global/Variable params
-    // come before the GlobalMut output in head order.
-    let x_param =
-        kernel.push_back(Op::Param { dtype: in_dtype, kind: ParamKind::Global, shape: OpId::NULL, id: m.input.0 + 1, bounds: 0 });
-    loads.push(m.input);
-    let out_param = kernel.push_back(Op::Param {
-        dtype: out_dtype,
-        kind: ParamKind::GlobalMut,
-        shape: OpId::NULL,
-        id: m.output.0 + 1,
-        bounds: 0,
-    });
+    let dim_ops: Vec<OpId> = dims.iter().map(|d| map.get(d).copied()).collect::<Option<_>>()?;
 
     let n = *dim_ops.last()?;
     let rows = if dim_ops.len() == 1 {

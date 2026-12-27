@@ -498,9 +498,19 @@ impl Tensor {
     /// Decode raw quantized super-blocks (`[num_blocks, block_bytes]` U8, as
     /// `load_gguf` returns them) into a dense float tensor of `num_blocks *
     /// block_elements` values.
-    #[pyo3(name = "dequantize")]
-    pub fn dequantize_py(&self, qdtype: QDType, dtype: DType) -> Result<Tensor, ZyxError> {
-        self.dequantize(qdtype, dtype)
+    #[pyo3(name = "dequantize_dense")]
+    pub fn dequantize_dense_py(&self, qdtype: QDType, dtype: DType) -> Result<Tensor, ZyxError> {
+        self.dequantize_dense(qdtype, dtype)
+    }
+
+    #[pyo3(name = "dequantize_parts")]
+    pub fn dequantize_parts_py(&self, qdtype: QDType) -> Result<(Tensor, Tensor), ZyxError> {
+        self.dequantize_parts(qdtype)
+    }
+
+    #[pyo3(name = "dequantize_parts_offset")]
+    pub fn dequantize_parts_offset_py(&self, qdtype: QDType) -> Result<(Tensor, Tensor, Tensor), ZyxError> {
+        self.dequantize_parts_offset(qdtype)
     }
 
     #[staticmethod]

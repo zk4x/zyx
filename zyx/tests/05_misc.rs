@@ -856,6 +856,9 @@ fn eye1() {
 #[allow(unused)]
 #[test]
 fn bench_mm1() -> Result<(), ZyxError> {
+    if !Tensor::dtype_capability(DType::F16).any() {
+        return Ok(());
+    }
     const N: usize = 4096;
     let dtype = zyx::DType::F16;
     let x = Tensor::rand([N as u64, N as u64], dtype)?;
@@ -884,6 +887,9 @@ fn bench_mm1() -> Result<(), ZyxError> {
 #[allow(unused)]
 #[test]
 fn mm1_swizzle_pattern() -> Result<(), ZyxError> {
+    if !Tensor::dtype_capability(DType::F16).any() {
+        return Ok(());
+    }
     const N: usize = 4096;
     let dtype = zyx::DType::F16;
     let x = Tensor::rand([N as u64, N as u64], dtype)?;

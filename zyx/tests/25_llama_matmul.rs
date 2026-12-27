@@ -48,7 +48,12 @@ fn llama_gate_proj() -> Result<(), ZyxError> {
     // The optimizations read the device's warp size and budgets, so the
     // kernel is bound to a concrete device up front. Without a GPU there is
     // no warp size and no tensor core to measure: skip rather than fail.
-    let Some(dev) = Dev::all().into_iter().find(|d| !matches!(d, Dev::C | Dev::Host)) else {
+    let Some(dev) =
+        Dev::all().into_iter().find(|d| {
+            !matches!(d, Dev::C | Dev::Host)
+                && d.info().ok().is_some_and(|i| i.tensor_cores && i.supports_dtype(DType::F16).any())
+        })
+    else {
         return Ok(());
     };
 

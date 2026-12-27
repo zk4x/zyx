@@ -161,6 +161,47 @@ fn pq2_weight(rows: i64, cols: i64, seed: i64) -> (Vec<u8>, Tensor) {
 }
 
 /// Dequantized `w` as `[rows, cols]` from its packed blocks (1.0 scale).
+/// llama.cpp's q8_1 activation quantization in tensor arithmetic: one `I8`
+/// code and one `F32` scale per 32-element group of the contraction axis.
+fn quantize_q8_1(x: &Tensor, k: i64) -> Result<(Tensor, Tensor), ZyxError> {
+    let groups = x.reshape([-1i64, k / 32, 32])?;
+    let amax = groups.abs().max_keepdim([2])?;
+    let d = (&amax / 127f32).maximum(1e-30f32)?;
+    let code = (groups / d.clone()).round().cast(DType::I8).contiguous()?;
+    Ok((code, d))
+}
+
+/// The explicit grouped `I8 x I8 -> I32` projection: inner code dot per
+/// 32-wide group in `I32`, both scales applied in `F32`, groups summed in
+/// `F32`. PQ2_0's 128-weight block scale is expanded over its four groups.
+fn quantized_linear(w: &Tensor, x: &Tensor, rows: i64, cols: i64) -> Result<Tensor, ZyxError> {
+    let (x_code, x_scale) = quantize_q8_1(x, cols)?;
+    let (w_code, w_scale) = w.dequantize_parts(QDType::PQ2_0)?;
+    let groups = cols / 32;
+    let w_code = w_code.reshape([1i64, rows, groups, 32i64])?;
+    let w_scale = w_scale
+        .reshape([rows, cols / 128, 1i64])?
+        .expand([rows, cols / 128, 4])?
+        .reshape([1i64, rows, groups])?;
+    let x_code = x_code.reshape([-1i64, 1i64, groups, 32i64])?;
+    let x_scale = x_scale.reshape([-1i64, 1i64, groups])?;
+    let dot = (x_code.cast(DType::I32) * w_code.cast(DType::I32)).sum_dtype([3], DType::I32)?;
+    (dot.cast(DType::F32) * x_scale * w_scale).sum_dtype([2], DType::F32)
+}
+
+/// Host q8_1 activation values `code * d` per 32-element group.
+fn quantize_row_ref(x: &[f32]) -> Vec<f32> {
+    let mut out = vec![0f32; x.len()];
+    for (g, seg) in x.chunks(32).enumerate() {
+        let amax = seg.iter().fold(0f32, |a, &v| a.max(v.abs()));
+        let d = (amax / 127f32).max(1e-30f32);
+        for (j, &v) in seg.iter().enumerate() {
+            out[g * 32 + j] = (v / d).round() as i8 as f32 * d;
+        }
+    }
+    out
+}
+
 fn pq2_values(packed: &[u8], rows: i64, cols: i64) -> Vec<f32> {
     let mut out = vec![0f32; (rows * cols) as usize];
     for r in 0..rows {
@@ -505,6 +546,13 @@ fn rope_partial() -> Result<(), ZyxError> {
 /// sigmoid gate, the folded output projection and the residual.
 #[test]
 fn gqa_attention() -> Result<(), ZyxError> {
+    if !Tensor::dtype_capability(DType::F16).any()
+        || !Tensor::dtype_capability(DType::U8).any()
+        || !Tensor::dtype_capability(DType::U16).any()
+        || !Tensor::dtype_capability(DType::I8).any()
+    {
+        return Ok(());
+    }
     const REP: i64 = N_HEAD / N_KV;
 
     let q_vals: Vec<f32> = (0..N_HEAD * HEAD_DIM).map(|i| ((i as i64 % 7) - 3) as f32 * 0.25).collect();
@@ -549,11 +597,7 @@ fn gqa_attention() -> Result<(), ZyxError> {
     let probs = attn.softmax([-1])?;
     let out = probs.cast(DType::F16).dot_dtype_output(&vv, DType::F32, DType::F32)?.transpose(0, 1)?.reshape([1, Q_DIM])?;
     let out = out * gate.sigmoid();
-    let o = prism_forward(&out, &signs, &rot)?.cast(DType::F16).dot_dtype_output(
-        o_t.dequantize(QDType::PQ2_0, DType::F16)?.reshape([HIDDEN, Q_DIM])?.t(),
-        DType::F32,
-        DType::F32,
-    )?;
+    let o = quantized_linear(&o_t, &prism_forward(&out, &signs, &rot)?, HIDDEN, Q_DIM)?;
     let y = &x + &o;
     tape.realize([&probs, &y])?;
 
@@ -592,11 +636,12 @@ fn gqa_attention() -> Result<(), ZyxError> {
     }
     let signed: Vec<f32> = gated.iter().zip(signs_for(Q_DIM)).map(|(v, s)| v * s).collect();
     let rotated = rotate_ref(&signed, &hadamard(BLOCK));
+    let rotated = quantize_row_ref(&rotated);
     let mut want_out = vec![0.0f32; HIDDEN as usize];
     for r in 0..HIDDEN as usize {
         let mut acc = 0.0f32;
         for c in 0..Q_DIM as usize {
-            acc += round16(rotated[c]) * o_w[r * Q_DIM as usize + c];
+            acc += rotated[c] * o_w[r * Q_DIM as usize + c];
         }
         want_out[r] = x_vals[r] + acc;
     }
@@ -612,6 +657,9 @@ fn gqa_attention() -> Result<(), ZyxError> {
 /// one row of 4 KV heads x 256 written as F16, then read back over 4096 rows.
 #[test]
 fn kv_cache_write() -> Result<(), ZyxError> {
+    if !Tensor::dtype_capability(DType::F16).any() {
+        return Ok(());
+    }
     let k_vals: Vec<f32> = (0..N_KV * HEAD_DIM).map(|i| ((i as i64 % 9) - 4) as f32 * 0.25).collect();
     let v_vals: Vec<f32> = (0..N_KV * HEAD_DIM).map(|i| ((i as i64 % 7) - 3) as f32 * 0.5).collect();
     let k = Tensor::from_vec(k_vals.clone(), [1, N_KV, HEAD_DIM])?;
@@ -672,6 +720,13 @@ fn kv_cache_write() -> Result<(), ZyxError> {
 /// `narrow`+`assign` into `cache_v`.
 #[test]
 fn full_v_projection_cache_assign() -> Result<(), ZyxError> {
+    if !Tensor::dtype_capability(DType::F16).any()
+        || !Tensor::dtype_capability(DType::U8).any()
+        || !Tensor::dtype_capability(DType::U16).any()
+        || !Tensor::dtype_capability(DType::I8).any()
+    {
+        return Ok(());
+    }
     const CACHE: i64 = 8_192;
     const CACHE_POS: i64 = CACHE - 1;
     const KV_DIM: i64 = N_KV * HEAD_DIM;
@@ -1165,6 +1220,13 @@ fn full_v_projection_cache_assign() -> Result<(), ZyxError> {
 /// the model's `ZYX_DEBUG=5` print.
 #[test]
 fn full_ffn_gate_up_projection_swiglu() -> Result<(), ZyxError> {
+    if !Tensor::dtype_capability(DType::F16).any()
+        || !Tensor::dtype_capability(DType::U8).any()
+        || !Tensor::dtype_capability(DType::U16).any()
+        || !Tensor::dtype_capability(DType::I8).any()
+    {
+        return Ok(());
+    }
     const Q8_1_GROUP: i64 = 32;
     const GROUPS: i64 = HIDDEN / Q8_1_GROUP;
     const ROWS: i64 = HIDDEN / BLOCK;
@@ -2119,10 +2181,18 @@ fn delta_ref(q: &[f32], k: &[f32], v: &[f32], g: &[f32], b: &[f32], state: &[f32
 }
 
 /// `linear` (`model.rs:585-589`) on the decode row: the folded activation
-/// rotation, the PQ2_0 dequant, the transposed operand and the F16/F32 dot.
+/// rotation, the `q8_1` activation code/scale, the explicit PQ2_0 code/scale
+/// parts and the grouped `I8 x I8 -> I32` contract.
 /// Mirrors `ffn_gate`: `[1, 5120] x [17408, 5120]`.
 #[test]
 fn linear_projection() -> Result<(), ZyxError> {
+    if !Tensor::dtype_capability(DType::F16).any()
+        || !Tensor::dtype_capability(DType::U8).any()
+        || !Tensor::dtype_capability(DType::U16).any()
+        || !Tensor::dtype_capability(DType::I8).any()
+    {
+        return Ok(());
+    }
     let (packed, w) = pq2_weight(FFN, HIDDEN, 1);
     let x_vals = seq_vals(HIDDEN, 21);
     let x = Tensor::from_vec(x_vals.clone(), [1, HIDDEN])?;
@@ -2131,22 +2201,19 @@ fn linear_projection() -> Result<(), ZyxError> {
 
     let tape = Tape::new([&w, &rot, &signs])?;
     tape.add(&x)?;
-    let out = prism_forward(&x, &signs, &rot)?.cast(DType::F16).dot_dtype_output(
-        w.dequantize(QDType::PQ2_0, DType::F16)?.reshape([FFN, HIDDEN])?.t(),
-        DType::F32,
-        DType::F32,
-    )?;
+    let out = quantized_linear(&w, &prism_forward(&x, &signs, &rot)?, FFN, HIDDEN)?;
     tape.realize([&out])?;
 
     let signed: Vec<f32> = x_vals.iter().zip(signs_for(HIDDEN)).map(|(v, s)| v * s).collect();
     let rotated = rotate_ref(&signed, &hadamard(BLOCK));
+    let rotated = quantize_row_ref(&rotated);
     let gw = pq2_values(&packed, FFN, HIDDEN);
     let got: Vec<f32> = out.try_into()?;
     let mut want = vec![0f32; FFN as usize];
     for r in 0..FFN as usize {
         let mut acc = 0f32;
         for c in 0..HIDDEN as usize {
-            acc += round16(rotated[c]) * gw[r * HIDDEN as usize + c];
+            acc += rotated[c] * gw[r * HIDDEN as usize + c];
         }
         want[r] = acc;
     }
@@ -2155,9 +2222,17 @@ fn linear_projection() -> Result<(), ZyxError> {
 }
 
 /// `ffn_forward` (`model.rs:599`): pre-norm, the folded gate/up projections
-/// through SwiGLU, the folded down projection and the residual.
+/// through SwiGLU, the folded down projection and the residual, all in the
+/// explicit grouped `I8 x I8 -> I32` form.
 #[test]
 fn ffn_swiglu() -> Result<(), ZyxError> {
+    if !Tensor::dtype_capability(DType::F16).any()
+        || !Tensor::dtype_capability(DType::U8).any()
+        || !Tensor::dtype_capability(DType::U16).any()
+        || !Tensor::dtype_capability(DType::I8).any()
+    {
+        return Ok(());
+    }
     let (gate_p, gate_w) = pq2_weight(FFN, HIDDEN, 2);
     let (up_p, up_w) = pq2_weight(FFN, HIDDEN, 3);
     let (down_p, down_w) = pq2_weight(HIDDEN, FFN, 4);
@@ -2173,8 +2248,7 @@ fn ffn_swiglu() -> Result<(), ZyxError> {
     tape.add(&x)?;
 
     let linear = |x: &Tensor, w: &Tensor, rows: i64, cols: i64| -> Result<Tensor, ZyxError> {
-        let w = w.dequantize(QDType::PQ2_0, DType::F16)?.reshape([rows, cols])?.t();
-        x.cast(DType::F16).dot_dtype_output(w, DType::F32, DType::F32)
+        quantized_linear(w, x, rows, cols)
     };
     // `RMSNorm::forward`, then two folded projections of the same `h`.
     let eps = EPS as f32;
@@ -2187,12 +2261,13 @@ fn ffn_swiglu() -> Result<(), ZyxError> {
     tape.realize([&out])?;
     let got: Vec<f32> = out.try_into()?;
 
-    // Scalar reference, rounding where the graph casts to F16.
+    // Scalar reference, quantizing each projection's activation to q8_1.
     let ss: f32 = x_vals.iter().map(|v| v * v).sum();
     let inv = 1.0 / (ss / HIDDEN as f32 + eps).sqrt();
     let hv: Vec<f32> = x_vals.iter().zip(&norm).map(|(v, w)| v * inv * w).collect();
     let h_signed: Vec<f32> = hv.iter().zip(signs_for(HIDDEN)).map(|(v, s)| v * s).collect();
     let h_rot = rotate_ref(&h_signed, &hadamard(BLOCK));
+    let h_rot = quantize_row_ref(&h_rot);
     let gw = pq2_values(&gate_p, FFN, HIDDEN);
     let uw = pq2_values(&up_p, FFN, HIDDEN);
     let mut mid_ref = vec![0f32; FFN as usize];
@@ -2200,7 +2275,7 @@ fn ffn_swiglu() -> Result<(), ZyxError> {
         let mut gacc = 0f32;
         let mut uacc = 0f32;
         for c in 0..HIDDEN as usize {
-            let a = round16(h_rot[c]);
+            let a = h_rot[c];
             gacc += a * gw[r * HIDDEN as usize + c];
             uacc += a * uw[r * HIDDEN as usize + c];
         }
@@ -2208,12 +2283,13 @@ fn ffn_swiglu() -> Result<(), ZyxError> {
     }
     let m_signed: Vec<f32> = mid_ref.iter().zip(signs_for(FFN)).map(|(v, s)| v * s).collect();
     let m_rot = rotate_ref(&m_signed, &hadamard(BLOCK));
+    let m_rot = quantize_row_ref(&m_rot);
     let dw = pq2_values(&down_p, HIDDEN, FFN);
     let mut want = vec![0f32; HIDDEN as usize];
     for r in 0..HIDDEN as usize {
         let mut acc = 0f32;
         for c in 0..FFN as usize {
-            acc += round16(m_rot[c]) * dw[r * FFN as usize + c];
+            acc += m_rot[c] * dw[r * FFN as usize + c];
         }
         want[r] = x_vals[r] + acc;
     }
@@ -2230,6 +2306,13 @@ fn ffn_swiglu() -> Result<(), ZyxError> {
 /// (`token_embd.weight` is the one inverse weight).
 #[test]
 fn embedding_lookup() -> Result<(), ZyxError> {
+    if !Tensor::dtype_capability(DType::F16).any()
+        || !Tensor::dtype_capability(DType::U8).any()
+        || !Tensor::dtype_capability(DType::U16).any()
+        || !Tensor::dtype_capability(DType::I8).any()
+    {
+        return Ok(());
+    }
     const PICKED: i64 = 7;
     let blocks = VOCAB * BLOCKS_PER_ROW;
     let mut packed = vec![0u8; (blocks * 34) as usize];
@@ -2249,7 +2332,7 @@ fn embedding_lookup() -> Result<(), ZyxError> {
     let col = Tensor::arange(0i64, BLOCKS_PER_ROW, 1i64)?.reshape([1i64, BLOCKS_PER_ROW])?;
     let index = (row + col).reshape([BLOCKS_PER_ROW])?.cast(DType::I32);
     let picked = table.index_select(0, index)?;
-    let x = picked.dequantize(QDType::PQ2_0, DType::F32)?.reshape([1, HIDDEN])?;
+    let x = picked.dequantize_dense(QDType::PQ2_0, DType::F32)?.reshape([1, HIDDEN])?;
     let x = prism_inverse(&x, &signs, &rot)?;
     tape.realize([&x])?;
 

@@ -82,6 +82,9 @@ fn grad_reciprocal_2() -> Result<(), ZyxError> {
 
 #[test]
 fn grad_contiguous() -> Result<(), ZyxError> {
+    if !Tensor::dtype_capability(DType::F64).any() {
+        return Ok(());
+    }
     // Graph path: contiguous is a fusion break inside a tape scope, and the
     // gradient flows through it unchanged (d(y)/dx with y = contiguous(x) is 1).
     let x = Tensor::from([1.0, 2.0, 3.0]);

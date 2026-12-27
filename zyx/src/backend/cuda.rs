@@ -114,9 +114,10 @@ fn cuda_mma_variants() -> Vec<MMAVariant> {
         c: mn.clone(),
     };
     // Turing's int8 instruction: 8x8x16 with one 32-bit word per lane on each
-    // input (four int8 values, k ascending) and two s32 accumulators. Both
-    // idents are `U8` tiles: A's `M x K` view and B's `N x K` view each read
-    // four consecutive k bytes per lane, so the two maps are the same shape.
+    // input (four signed int8 values, k ascending) and two s32 accumulators.
+    // Both idents are `I8` tiles: A's `M x K` view and B's `N x K` view each
+    // read four consecutive k bytes per lane, so the two maps are the same
+    // shape.
     let i8_rows = FragField { axis: FragAxis::Row, shift: 2, width: 3, stride: 1 };
     let i8_bytes = FragField { axis: FragAxis::Col, shift: 0, width: 2, stride: 4 };
     let i8_acc = FragField { axis: FragAxis::Col, shift: 0, width: 2, stride: 2 };
@@ -129,8 +130,8 @@ fn cuda_mma_variants() -> Vec<MMAVariant> {
             dims: MMADims::m8n8k16,
             layout: MMALayout::row_col,
             dtype: MMADType::s8_s8_s32_s32,
-            a_dtype: DType::U8,
-            b_dtype: DType::U8,
+            a_dtype: DType::I8,
+            b_dtype: DType::I8,
             c_dtype: DType::I32,
             a: i8_ab.clone(),
             b: i8_ab,
@@ -1706,7 +1707,9 @@ fn spawn_worker(
                         assert!(dst_offset + bytes as usize <= dst_chunk.bytes, "CUDA upload past destination extent");
                         let dst_ptr = dst_chunk.buffer.cuda().ptr + dst_offset as u64;
                         if std::env::var("ZYX_DRY_RUN").is_err() {
-                            unsafe { (cuMemcpyHtoD)(dst_ptr, src.cast(), bytes as usize) }.check(ErrorStatus::MemoryCopyP2P)?;
+                            unsafe { (cuMemcpyHtoDAsync)(dst_ptr, src.cast(), bytes as usize, streams[0].stream) }
+                                .check(ErrorStatus::MemoryCopyP2P)?;
+                            unsafe { (cuStreamSynchronize)(streams[0].stream) }.check(ErrorStatus::MemoryCopyP2P)?;
                         }
                         Ok(())
                     })();

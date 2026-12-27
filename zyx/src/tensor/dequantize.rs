@@ -3,9 +3,12 @@
 
 //! Dequantization of GGUF super-blocks with plain tensor ops.
 //!
-//! [`Tensor::dequantize`] decodes the raw `[num_blocks, block_bytes]`
+//! [`Tensor::dequantize_dense`] decodes the raw `[num_blocks, block_bytes]`
 //! [`DType::U8`] tensors produced by [`Tensor::load_gguf`](crate::Tensor::load_gguf)
-//! into dense floats. Every one of the 20 [`QDType`] variants is implemented
+//! into dense floats; [`Tensor::dequantize_parts`] and
+//! [`Tensor::dequantize_parts_offset`] expose the explicit `I8` code plus
+//! per-group `F32` scale/offset for grouped `I8 x I8 -> I32` contracts.
+//! Every [`QDType`] variant is implemented
 //! here with ordinary tensor ops only (byte slicing, shifts, masks, table
 //! lookups), so the result lowers to any backend through the standard
 //! pipeline. The formulas mirror `dequantize_blocks` in `gguf-py`
@@ -16,8 +19,8 @@ use crate::{DType, QDType, Tensor, ZyxError};
 
 /// Nibble lookup values for [`QDType::IQ4_NL`] and [`QDType::IQ4_XS`]
 /// (`kvalues` in `gguf-py`).
-const KVALUES_IQ4NL: [f32; 16] = [
-    -127., -104., -83., -65., -49., -35., -22., -10., 1., 13., 25., 38., 53., 69., 89., 113.,
+const KVALUES_IQ4NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 ];
 
 /// Sign bytes for the IQ2/IQ3 family (`ksigns` in `gguf-py`).
@@ -376,7 +379,7 @@ fn hex_bytes(hex: &str) -> Result<Vec<u8>, ZyxError> {
 /// Decodes a packed grid table the same way `gguf-py` decodes `grid_hex`:
 /// each packed byte holds `elems_per_byte` fields of `bits_per_elem` bits
 /// (LSB first, stride `8 / elems_per_byte`), each field indexing `map`.
-fn decode_grid(hex: &str, bits_per_elem: u32, map: &[f32], rows: usize, cols: usize) -> Result<Vec<f32>, ZyxError> {
+fn decode_grid(hex: &str, bits_per_elem: u32, map: &[i8], rows: usize, cols: usize) -> Result<Vec<i8>, ZyxError> {
     let packed = hex_bytes(hex)?;
     let elems_per_byte = 8 / bits_per_elem as usize;
     let step = 8 / elems_per_byte as u32;
@@ -396,10 +399,10 @@ fn decode_grid(hex: &str, bits_per_elem: u32, map: &[f32], rows: usize, cols: us
     Ok(out)
 }
 
-/// Builds a `[rows, cols]` F32 lookup table from a packed hex grid.
-fn grid_tensor(hex: &str, bits_per_elem: u32, map: &[f32], rows: i64, cols: i64) -> Result<Tensor, ZyxError> {
+/// Builds a `[rows, cols]` I8 lookup table from a packed hex grid.
+fn grid_tensor(hex: &str, bits_per_elem: u32, map: &[i8], rows: i64, cols: i64) -> Result<Tensor, ZyxError> {
     let vals = decode_grid(hex, bits_per_elem, map, rows as usize, cols as usize)?;
-    let table: Vec<Vec<f32>> = vals.chunks_exact(cols as usize).map(<[f32]>::to_vec).collect();
+    let table: Vec<Vec<i8>> = vals.chunks_exact(cols as usize).map(<[i8]>::to_vec).collect();
     Ok(Tensor::from(table))
 }
 
@@ -470,11 +473,6 @@ fn u32le(blocks: &Tensor, start: i64) -> Result<Tensor, ZyxError> {
     Ok(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
 }
 
-/// Reinterprets U8 lanes as I8 and widens to F32.
-fn i8f(t: &Tensor) -> Result<Tensor, ZyxError> {
-    Ok(t.bitcast(DType::I8)?.cast(DType::F32))
-}
-
 /// Splits each byte of `qs` into low/high nibbles, each `[num_blocks, len]`.
 fn nibbles(qs: &Tensor) -> Result<(Tensor, Tensor), ZyxError> {
     Ok((qs & 15u8, (qs >> 4u8) & 15u8))
@@ -499,147 +497,264 @@ fn lut_row(table: &Tensor, idx: &Tensor, cols: i64) -> Result<Tensor, ZyxError> 
 /// byte-major and flattened over the two new axes: `[..., 8 * n]`, so bit
 /// `k` of byte `i` lands at position `8 * i + k`.
 fn sign_bits(byte: &Tensor) -> Result<Tensor, ZyxError> {
-    let bits = lanes(&byte.unsqueeze(-1)?, 1)?.flatten(1..)?.cast(DType::F32);
-    Ok(Tensor::from(1f32) - bits * 2f32)
+    let bits = lanes(&byte.unsqueeze(-1)?, 1)?.flatten(1..)?.cast(DType::I8);
+    Ok(Tensor::from(1i8) - bits * 2i8)
+}
+
+/// `(groups per block, elements per group)` for the explicit parts of `q`.
+fn part_layout(q: QDType) -> (i64, i64) {
+    use QDType::*;
+    match q {
+        Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Q8_1 | IQ4_NL => (1, 32),
+        Q2_K | Q3_K | Q6_K | IQ2_XS | IQ2_S => (16, 16),
+        Q4_K | Q5_K | IQ2_XXS | IQ3_XXS | IQ3_S | IQ1_S | IQ4_XS => (8, 32),
+        IQ1_M => (32, 8),
+        Q8_K | TQ1_0 | TQ2_0 => (1, 256),
+        PQ2_0 | PTQ1_0 => (1, 128),
+    }
+}
+
+fn is_affine(q: QDType) -> bool {
+    use QDType::*;
+    matches!(q, Q4_1 | Q5_1 | Q2_K | Q4_K | Q5_K | IQ1_S | IQ1_M)
 }
 
 impl Tensor {
+    fn dequantize_blocks_check(&self, q: QDType, what: &str) -> Result<(), ZyxError> {
+        if self.dtype() != DType::U8 {
+            return Err(ZyxError::dtype_error(
+                format!("{what}: expected U8 blocks for {q}, got {}", self.dtype()).into(),
+            ));
+        }
+        let shape = self.resolve_shape();
+        if shape.len() != 2 || shape[1] != q.block_bytes() {
+            return Err(ZyxError::shape_error(
+                format!("{what}: expected [num_blocks, {}] for {q}, got {shape:?}", q.block_bytes()).into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Decodes GGUF super-blocks to their explicit `I8` code and per-group
+    /// `F32` scale for the pure `code * scale` formats.
+    ///
+    /// Returns `(code, scale)` with shapes
+    /// `[num_blocks, q.elems_per_block()]` (`I8`) and
+    /// `[num_blocks, groups]` (`F32`). Affine formats (see
+    /// [`Self::dequantize_parts_offset`]) return a dtype error.
+    ///
+    /// # Errors
+    /// Returns a dtype error if `self` is not U8, `q` is affine, or the block
+    /// shape does not match `q`.
+    pub fn dequantize_parts(&self, q: QDType) -> Result<(Tensor, Tensor), ZyxError> {
+        self.dequantize_blocks_check(q, "dequantize_parts")?;
+        if is_affine(q) {
+            return Err(ZyxError::dtype_error(
+                format!("dequantize_parts: {q} is affine; use dequantize_parts_offset").into(),
+            ));
+        }
+        let (code, scale) = match q {
+            QDType::Q4_0 => parts_q4_0(self)?,
+            QDType::Q5_0 => parts_q5_0(self)?,
+            QDType::Q8_0 => parts_q8_0(self)?,
+            QDType::Q8_1 => parts_q8_1(self)?,
+            QDType::Q3_K => parts_q3_k(self)?,
+            QDType::Q6_K => parts_q6_k(self)?,
+            QDType::Q8_K => parts_q8_k(self)?,
+            QDType::IQ2_XXS => parts_iq2_xxs(self)?,
+            QDType::IQ2_XS => parts_iq2_xs(self)?,
+            QDType::IQ2_S => parts_iq2_s(self)?,
+            QDType::IQ3_XXS => parts_iq3_xxs(self)?,
+            QDType::IQ3_S => parts_iq3_s(self)?,
+            QDType::IQ4_NL => parts_iq4_nl(self)?,
+            QDType::IQ4_XS => parts_iq4_xs(self)?,
+            QDType::TQ1_0 => parts_tq1_0(self)?,
+            QDType::TQ2_0 => parts_tq2_0(self)?,
+            QDType::PQ2_0 => parts_pq2_0(self)?,
+            QDType::PTQ1_0 => parts_ptq1_0(self)?,
+            QDType::Q4_1 | QDType::Q5_1 | QDType::Q2_K | QDType::Q4_K | QDType::Q5_K | QDType::IQ1_S | QDType::IQ1_M => {
+                unreachable!("affine formats are rejected above")
+            }
+        };
+        let (groups, _) = part_layout(q);
+        Ok((code.reshape([-1i64, q.elems_per_block()])?, scale.reshape([-1i64, groups])?))
+    }
+
+    /// Decodes GGUF super-blocks to explicit `I8` code, per-group `F32` scale,
+    /// and per-group `F32` additive `offset` for the affine formats:
+    /// `value = f32(code) * scale + offset`.
+    ///
+    /// Returns three tensors with shapes
+    /// `[num_blocks, q.elems_per_block()]`, `[num_blocks, groups]`, and
+    /// `[num_blocks, groups]`. Non-affine formats return a dtype error.
+    ///
+    /// # Errors
+    /// Returns a dtype error if `self` is not U8, `q` is not affine, or the
+    /// block shape does not match `q`.
+    pub fn dequantize_parts_offset(&self, q: QDType) -> Result<(Tensor, Tensor, Tensor), ZyxError> {
+        self.dequantize_blocks_check(q, "dequantize_parts_offset")?;
+        if !is_affine(q) {
+            return Err(ZyxError::dtype_error(
+                format!("dequantize_parts_offset: {q} has no offset; use dequantize_parts").into(),
+            ));
+        }
+        let (code, scale, offset) = match q {
+            QDType::Q4_1 => parts_q4_1(self)?,
+            QDType::Q5_1 => parts_q5_1(self)?,
+            QDType::Q2_K => parts_q2_k(self)?,
+            QDType::Q4_K => parts_q4_k(self)?,
+            QDType::Q5_K => parts_q5_k(self)?,
+            QDType::IQ1_S => parts_iq1_s(self)?,
+            QDType::IQ1_M => parts_iq1_m(self)?,
+            QDType::Q4_0
+            | QDType::Q5_0
+            | QDType::Q8_0
+            | QDType::Q8_1
+            | QDType::Q3_K
+            | QDType::Q6_K
+            | QDType::Q8_K
+            | QDType::IQ2_XXS
+            | QDType::IQ2_XS
+            | QDType::IQ2_S
+            | QDType::IQ3_XXS
+            | QDType::IQ3_S
+            | QDType::IQ4_NL
+            | QDType::IQ4_XS
+            | QDType::TQ1_0
+            | QDType::TQ2_0
+            | QDType::PQ2_0
+            | QDType::PTQ1_0 => unreachable!("non-affine formats are rejected above"),
+        };
+        let (groups, _) = part_layout(q);
+        Ok((
+            code.reshape([-1i64, q.elems_per_block()])?,
+            scale.reshape([-1i64, groups])?,
+            offset.reshape([-1i64, groups])?,
+        ))
+    }
+
     /// Dequantizes GGUF super-blocks to a flat dense float tensor with plain
     /// tensor ops. `self` must be the raw `[num_blocks, block_bytes]` U8
     /// tensor from [`Tensor::load_gguf`]; output is `[num_blocks * elems_per_block]`
-    /// in `dtype` (typically F32). All 24 [`QDType`] variants are supported.
+    /// in `dtype` (typically F32). All 25 [`QDType`] variants are supported.
     ///
     /// # Example
     ///
     /// ```rust no_run
     /// use zyx::{DType, QDType, Tensor};
-    /// let blocks = Tensor::from(vec![1u8; 36]).reshape([2i64, 18i64])?;
-    /// let x = blocks.dequantize(QDType::Q4_0, DType::F32)?;
+    /// let blocks = Tensor::from(vec![1u8; 18]).reshape([1i64, 18i64])?;
+    /// let x = blocks.dequantize_dense(QDType::Q4_0, DType::F32)?;
     /// # Ok::<(), zyx::ZyxError>(())
     /// ```
     ///
     /// # Errors
     /// Returns a dtype error if `self` is not U8 or `dtype` is not a float,
     /// or a shape error if `self` is not rank 2 with last dim `q.block_bytes()`.
-    pub fn dequantize(&self, q: QDType, dtype: DType) -> Result<Tensor, ZyxError> {
-        if self.dtype() != DType::U8 {
-            return Err(ZyxError::dtype_error(format!("dequantize: expected U8 blocks for {q}, got {}", self.dtype()).into()));
-        }
+    pub fn dequantize_dense(&self, q: QDType, dtype: DType) -> Result<Tensor, ZyxError> {
+        self.dequantize_blocks_check(q, "dequantize_dense")?;
         if !matches!(dtype, DType::F32 | DType::F16 | DType::BF16) {
-            return Err(ZyxError::dtype_error(format!("dequantize: output dtype must be a float, got {dtype}").into()));
-        }
-        let shape = self.resolve_shape();
-        if shape.len() != 2 || shape[1] != q.block_bytes() {
-            return Err(ZyxError::shape_error(
-                format!("dequantize: expected [num_blocks, {}] for {q}, got {shape:?}", q.block_bytes()).into(),
+            return Err(ZyxError::dtype_error(
+                format!("dequantize_dense: output dtype must be a float, got {dtype}").into(),
             ));
         }
-        let out = match q {
-            QDType::Q4_0 => deq_q4_0(self)?,
-            QDType::Q4_1 => deq_q4_1(self)?,
-            QDType::Q5_0 => deq_q5_0(self)?,
-            QDType::Q5_1 => deq_q5_1(self)?,
-            QDType::Q8_0 => deq_q8_0(self)?,
-            QDType::Q8_1 => deq_q8_1(self)?,
-            QDType::Q2_K => deq_q2_k(self)?,
-            QDType::Q3_K => deq_q3_k(self)?,
-            QDType::Q4_K => deq_q4_k(self)?,
-            QDType::Q5_K => deq_q5_k(self)?,
-            QDType::Q6_K => deq_q6_k(self)?,
-            QDType::Q8_K => deq_q8_k(self)?,
-            QDType::IQ2_XXS => deq_iq2_xxs(self)?,
-            QDType::IQ2_XS => deq_iq2_xs(self)?,
-            QDType::IQ2_S => deq_iq2_s(self)?,
-            QDType::IQ3_XXS => deq_iq3_xxs(self)?,
-            QDType::IQ3_S => deq_iq3_s(self)?,
-            QDType::IQ1_S => deq_iq1_s(self)?,
-            QDType::IQ1_M => deq_iq1_m(self)?,
-            QDType::IQ4_NL => deq_iq4_nl(self)?,
-            QDType::IQ4_XS => deq_iq4_xs(self)?,
-            QDType::TQ1_0 => deq_tq1_0(self)?,
-            QDType::TQ2_0 => deq_tq2_0(self)?,
-            QDType::PQ2_0 => deq_pq2_0(self)?,
-            QDType::PTQ1_0 => deq_ptq1_0(self)?,
+        let (groups, width) = part_layout(q);
+        let (code, scale, offset) = if is_affine(q) {
+            let (code, scale, offset) = self.dequantize_parts_offset(q)?;
+            (code, scale, Some(offset))
+        } else {
+            let (code, scale) = self.dequantize_parts(q)?;
+            (code, scale, None)
         };
-        let n = out.numel();
-        out.cast(dtype).reshape([n])
+        let code = code.reshape([-1i64, groups, width])?.cast(DType::I32).cast(DType::F32);
+        let scale = scale.reshape([-1i64, groups, 1])?;
+        let mut out = code * scale;
+        if let Some(offset) = offset {
+            out = out + offset.reshape([-1i64, groups, 1])?;
+        }
+        let out = out.cast(dtype).reshape([-1i64])?;
+        Ok(out)
     }
 }
 
+fn center_i8(v: &Tensor, center: i32) -> Result<Tensor, ZyxError> {
+    Ok((v.cast(DType::I32) - center).cast(DType::I8))
+}
+
 /// `block_q4_0`: F16 scale, 16 bytes of nibbles, values `q - 8`.
-fn deq_q4_0(blocks: &Tensor) -> Result<Tensor, ZyxError> {
+fn parts_q4_0(blocks: &Tensor) -> Result<(Tensor, Tensor), ZyxError> {
     let d = f16le(blocks, 0)?;
-    let vals = lanes(&col(blocks, 2, 16)?, 4)?.cast(DType::F32) - 8f32;
-    Ok(vals * d)
+    let code = center_i8(&lanes(&col(blocks, 2, 16)?, 4)?, 8)?;
+    Ok((code, d))
 }
 
 /// `block_q4_1`: F16 scale and minimum, nibbles are unsigned.
-fn deq_q4_1(blocks: &Tensor) -> Result<Tensor, ZyxError> {
+fn parts_q4_1(blocks: &Tensor) -> Result<(Tensor, Tensor, Tensor), ZyxError> {
     let d = f16le(blocks, 0)?;
     let m = f16le(blocks, 2)?;
-    let vals = lanes(&col(blocks, 4, 16)?, 4)?.cast(DType::F32);
-    Ok(vals * d + m)
+    let code = lanes(&col(blocks, 4, 16)?, 4)?.cast(DType::I8);
+    Ok((code, d, m))
 }
 
 /// `block_q5_0`: F16 scale, 4 high-bit bytes, 16 nibble bytes, `q - 16`.
-fn deq_q5_0(blocks: &Tensor) -> Result<Tensor, ZyxError> {
+fn parts_q5_0(blocks: &Tensor) -> Result<(Tensor, Tensor), ZyxError> {
     let d = f16le(blocks, 0)?;
     let qh = u32le(blocks, 2)?;
     let ql = lanes(&col(blocks, 6, 16)?, 4)?;
     let bits = ((qh >> Tensor::arange(0u32, 32u32, 1u32)?) & 1u32).cast(DType::U8);
-    let q = (ql | (bits << 4u8)).cast(DType::F32) - 16f32;
-    Ok(q * d)
+    let q = ql | (bits << 4u8);
+    Ok((center_i8(&q, 16)?, d))
 }
 
 /// `block_q5_1`: F16 scale and minimum, 5-bit values are unsigned.
-fn deq_q5_1(blocks: &Tensor) -> Result<Tensor, ZyxError> {
+fn parts_q5_1(blocks: &Tensor) -> Result<(Tensor, Tensor, Tensor), ZyxError> {
     let d = f16le(blocks, 0)?;
     let m = f16le(blocks, 2)?;
     let qh = u32le(blocks, 4)?;
     let ql = lanes(&col(blocks, 8, 16)?, 4)?;
     let bits = ((qh >> Tensor::arange(0u32, 32u32, 1u32)?) & 1u32).cast(DType::U8);
-    let q = (ql | (bits << 4u8)).cast(DType::F32);
-    Ok(q * d + m)
+    let code = (ql | (bits << 4u8)).cast(DType::I8);
+    Ok((code, d, m))
 }
 
 /// `block_q8_0`: F16 scale, 32 signed bytes.
-fn deq_q8_0(blocks: &Tensor) -> Result<Tensor, ZyxError> {
+fn parts_q8_0(blocks: &Tensor) -> Result<(Tensor, Tensor), ZyxError> {
     let d = f16le(blocks, 0)?;
-    Ok(i8f(&col(blocks, 2, 32)?)? * d)
+    Ok((col(blocks, 2, 32)?.bitcast(DType::I8)?, d))
 }
 
 /// `block_q8_1`: F16 scale, F16 row sum (dot-product only), 32 signed bytes.
-fn deq_q8_1(blocks: &Tensor) -> Result<Tensor, ZyxError> {
+fn parts_q8_1(blocks: &Tensor) -> Result<(Tensor, Tensor), ZyxError> {
     let d = f16le(blocks, 0)?;
-    Ok(i8f(&col(blocks, 4, 32)?)? * d)
+    Ok((col(blocks, 4, 32)?.bitcast(DType::I8)?, d))
 }
 
 /// `block_q2_K`: 16 scale bytes (low/high nibble per group), 64 value bytes
 /// at 2 bits, F16 super-scale and super-minimum.
-fn deq_q2_k(blocks: &Tensor) -> Result<Tensor, ZyxError> {
+fn parts_q2_k(blocks: &Tensor) -> Result<(Tensor, Tensor, Tensor), ZyxError> {
     let sc = col(blocks, 0, 16)?;
     let d = f16le(blocks, 80)?;
     let dmin = f16le(blocks, 82)?;
-    let dl = (d * (sc.clone() & 15u8).cast(DType::F32)).unsqueeze(2)?;
-    let ml = (dmin * (sc >> 4u8).cast(DType::F32)).unsqueeze(2)?;
+    let scale = d * (sc.clone() & 15u8).cast(DType::F32);
+    let min = dmin * (sc >> 4u8).cast(DType::F32);
     let q = lanes(&col(blocks, 16, 64)?.reshape([-1i64, 2, 32])?, 2)?.reshape([-1i64, 16, 16])?;
-    Ok((q.cast(DType::F32) * dl - ml).reshape([-1i64, 256])?)
+    Ok((q.cast(DType::I8), scale, Tensor::from(-1f32) * min))
 }
 
 /// `block_q3_K`: 32 sign-bit bytes, 64 value bytes at 2 bits, 12 scale
 /// bytes (low nibbles plus 2 extra bits each), F16 super-scale.
-fn deq_q3_k(blocks: &Tensor) -> Result<Tensor, ZyxError> {
+fn parts_q3_k(blocks: &Tensor) -> Result<(Tensor, Tensor), ZyxError> {
     let d = f16le(blocks, 108)?;
     let sc = lanes(&col(blocks, 96, 8)?, 4)? | (lanes(&col(blocks, 104, 4)?, 2)? << 4u8);
-    let dl = (d * (sc.bitcast(DType::I8)?.cast(DType::F32) - 32f32)).unsqueeze(2)?;
+    let scale = d * (sc.bitcast(DType::I8)?.cast(DType::F32) - 32f32);
     let q = lanes(&col(blocks, 32, 64)?.reshape([-1i64, 2, 32])?, 2)?.reshape([-1i64, 256])?;
-    let sign = ((lanes(&col(blocks, 0, 32)?, 1)? ^ 1u8) << 2u8).cast(DType::F32);
-    Ok(((q.cast(DType::F32) - sign).reshape([-1i64, 16, 16])? * dl).reshape([-1i64, 256])?)
+    let sign = (lanes(&col(blocks, 0, 32)?, 1)? ^ 1u8) << 2u8;
+    let code = (q.cast(DType::I32) - sign.cast(DType::I32)).cast(DType::I8);
+    Ok((code, scale))
 }
 
 /// `block_q4_K`: F16 super-scale/minimum, 12 scale bytes (6-bit scales
 /// plus 2 extra bits each), 128 nibble bytes.
-fn deq_q4_k(blocks: &Tensor) -> Result<Tensor, ZyxError> {
+fn parts_q4_k(blocks: &Tensor) -> Result<(Tensor, Tensor, Tensor), ZyxError> {
     let d = f16le(blocks, 0)?;
     let dmin = f16le(blocks, 2)?;
     let sc = col(blocks, 4, 4)?;
@@ -647,15 +762,15 @@ fn deq_q4_k(blocks: &Tensor) -> Result<Tensor, ZyxError> {
     let md = col(blocks, 12, 4)?;
     let sc8 = Tensor::cat([&(sc.clone() & 63u8), &((md.clone() & 15u8) | ((sc >> 2u8) & 48u8))], 1)?;
     let mn8 = Tensor::cat([&(mn.clone() & 63u8), &((md >> 4u8) | ((mn >> 2u8) & 48u8))], 1)?;
-    let d8 = (d * sc8.cast(DType::F32)).unsqueeze(2)?;
-    let dm8 = (dmin * mn8.cast(DType::F32)).unsqueeze(2)?;
+    let scale = d * sc8.cast(DType::F32);
+    let offset = Tensor::from(-1f32) * (dmin * mn8.cast(DType::F32));
     let qs = col(blocks, 16, 128)?.reshape([-1i64, 4, 32])?;
     let q = Tensor::cat([&(qs.clone() & 15u8).unsqueeze(2)?, &(qs >> 4u8).unsqueeze(2)?], 2)?.reshape([-1i64, 8, 32])?;
-    Ok((q.cast(DType::F32) * d8 - dm8).reshape([-1i64, 256])?)
+    Ok((q.cast(DType::I8), scale, offset))
 }
 
 /// `block_q5_K`: same scales as Q4_K, 32 high-bit bytes plus 128 nibbles.
-fn deq_q5_k(blocks: &Tensor) -> Result<Tensor, ZyxError> {
+fn parts_q5_k(blocks: &Tensor) -> Result<(Tensor, Tensor, Tensor), ZyxError> {
     let d = f16le(blocks, 0)?;
     let dmin = f16le(blocks, 2)?;
     let sc = col(blocks, 4, 4)?;
@@ -663,123 +778,124 @@ fn deq_q5_k(blocks: &Tensor) -> Result<Tensor, ZyxError> {
     let md = col(blocks, 12, 4)?;
     let sc8 = Tensor::cat([&(sc.clone() & 63u8), &((md.clone() & 15u8) | ((sc >> 2u8) & 48u8))], 1)?;
     let mn8 = Tensor::cat([&(mn.clone() & 63u8), &((md >> 4u8) | ((mn >> 2u8) & 48u8))], 1)?;
-    let d8 = (d * sc8.cast(DType::F32)).unsqueeze(2)?;
-    let dm8 = (dmin * mn8.cast(DType::F32)).unsqueeze(2)?;
+    let scale = d * sc8.cast(DType::F32);
+    let offset = Tensor::from(-1f32) * (dmin * mn8.cast(DType::F32));
     let qh = lanes(&col(blocks, 16, 32)?, 1)?.reshape([-1i64, 8, 32])?;
     let qs = col(blocks, 48, 128)?.reshape([-1i64, 4, 32])?;
     let ql = Tensor::cat([&(qs.clone() & 15u8).unsqueeze(2)?, &(qs >> 4u8).unsqueeze(2)?], 2)?.reshape([-1i64, 8, 32])?;
-    let q = (ql | (qh << 4u8)).cast(DType::F32);
-    Ok((q * d8 - dm8).reshape([-1i64, 256])?)
+    let q = ql | (qh << 4u8);
+    Ok((q.cast(DType::I8), scale, offset))
 }
 
 /// `block_q6_K`: 128 low nibbles, 64 high-bit bytes (2 bits per value),
 /// 16 signed scales, F16 super-scale. Values are `q - 32`.
-fn deq_q6_k(blocks: &Tensor) -> Result<Tensor, ZyxError> {
+fn parts_q6_k(blocks: &Tensor) -> Result<(Tensor, Tensor), ZyxError> {
     let d = f16le(blocks, 208)?;
     let ql = lanes(&col(blocks, 0, 128)?.reshape([-1i64, 2, 64])?, 4)?;
     let qh = lanes(&col(blocks, 128, 64)?.reshape([-1i64, 2, 32])?, 2)?;
     let q = (ql | (qh << 4u8)).reshape([-1i64, 16, 16])?;
-    let sc = (d * col(blocks, 192, 16)?.bitcast(DType::I8)?.cast(DType::F32)).unsqueeze(2)?;
-    Ok(((q.cast(DType::F32) - 32f32) * sc).reshape([-1i64, 256])?)
+    let scale = d * col(blocks, 192, 16)?.bitcast(DType::I8)?.cast(DType::F32);
+    Ok((center_i8(&q, 32)?, scale))
 }
 
 /// `block_q8_K`: F32 scale, 256 signed bytes
 /// (trailing 34 bytes are dot-product sums, unused here).
-fn deq_q8_k(blocks: &Tensor) -> Result<Tensor, ZyxError> {
+fn parts_q8_k(blocks: &Tensor) -> Result<(Tensor, Tensor), ZyxError> {
     let d = f32le(blocks, 0)?;
-    Ok(i8f(&col(blocks, 2, 256)?)? * d)
+    Ok((col(blocks, 2, 256)?.bitcast(DType::I8)?, d))
 }
 
 /// `block_iq2_xxs`: F16 scale, 8 (low, high) u32 pairs; each pair holds
 /// one grid index byte per value byte plus a 4-bit scale in the high
 /// word and four 7-bit sign indices.
-fn deq_iq2_xxs(blocks: &Tensor) -> Result<Tensor, ZyxError> {
+fn parts_iq2_xxs(blocks: &Tensor) -> Result<(Tensor, Tensor), ZyxError> {
     let d = f16le(blocks, 0)?;
-    let grid = grid_tensor(IQ2_XXS_HEX, 2, &[8., 25., 43.], 256, 8)?;
+    let grid = grid_tensor(IQ2_XXS_HEX, 2, &[8, 25, 43], 256, 8)?;
     let ksigns = Tensor::from(hex_bytes(KSIGNS_HEX)?);
     let hi = Tensor::cat(&(0..8).map(|p| u32le(blocks, 6 + 8 * p)).collect::<Result<Vec<_>, ZyxError>>()?, 1)?;
-    let db = d.unsqueeze(2)? * (Tensor::from(0.5f32) + ((hi.clone() >> 28u32) & 15u32).cast(DType::F32)).unsqueeze(2)? * 0.25f32;
+    let scale = d.unsqueeze(2)? * (Tensor::from(0.5f32) + ((hi.clone() >> 28u32) & 15u32).cast(DType::F32)).unsqueeze(2)? * 0.25f32;
     let s_idx = ((hi.unsqueeze(2)? >> Tensor::from([0u32, 7, 14, 21])) & 127u32).cast(DType::U8);
     let idx = col(blocks, 2, 64)?.reshape([-1i64, 8, 8])?.narrow(2, 0i64, 4i64)?.flatten(1..)?;
-    let vals =
-        lut_row(&grid, &idx, 8)?.reshape([-1i64, 256])? * sign_bits(&lut_row(&ksigns, &s_idx, 1)?)?.reshape([-1i64, 256])?;
-    Ok((vals.reshape([-1i64, 8, 32])? * db).reshape([-1i64, 256])?)
+    let code = lut_row(&grid, &idx, 8)?.reshape([-1i64, 256])?
+        * sign_bits(&lut_row(&ksigns, &s_idx, 1)?)?.reshape([-1i64, 256])?;
+    Ok((code, scale))
 }
 
 /// `block_iq2_xs`: F16 scale, 32 u16 values (9-bit grid index plus
 /// 7-bit sign index), 8 scale nibbles.
-fn deq_iq2_xs(blocks: &Tensor) -> Result<Tensor, ZyxError> {
+fn parts_iq2_xs(blocks: &Tensor) -> Result<(Tensor, Tensor), ZyxError> {
     let d = f16le(blocks, 0)?;
-    let grid = grid_tensor(IQ2_XS_HEX, 2, &[8., 25., 43.], 512, 8)?;
+    let grid = grid_tensor(IQ2_XS_HEX, 2, &[8, 25, 43], 512, 8)?;
     let ksigns = Tensor::from(hex_bytes(KSIGNS_HEX)?);
     let (slo, shi) = nibbles(&col(blocks, 66, 8)?)?;
-    let db = d.unsqueeze(2)? * (Tensor::from(0.5f32) + interleave(&slo, &shi)?.cast(DType::F32)).unsqueeze(2)? * 0.25f32;
+    let scale = d.unsqueeze(2)? * (Tensor::from(0.5f32) + interleave(&slo, &shi)?.cast(DType::F32)).unsqueeze(2)? * 0.25f32;
     let qs = Tensor::cat(&(0..32).map(|i| u16le(blocks, 2 + 2 * i)).collect::<Result<Vec<_>, ZyxError>>()?, 1)?;
-    let vals = lut_row(&grid, &(qs.clone() & 511u16), 8)?.reshape([-1i64, 256])?
+    let code = lut_row(&grid, &(qs.clone() & 511u16), 8)?.reshape([-1i64, 256])?
         * sign_bits(&lut_row(&ksigns, &((qs >> 9u16) & 127u16).cast(DType::U8), 1)?)?.reshape([-1i64, 256])?;
-    Ok((vals.reshape([-1i64, 16, 16])? * db).reshape([-1i64, 256])?)
+    Ok((code, scale))
 }
 
 /// `block_iq2_s`: F16 scale, 32 value bytes, 32 sign bytes, 8 high-bit
 /// bytes (2 bits per value), 8 scale bytes (two nibbles each).
-fn deq_iq2_s(blocks: &Tensor) -> Result<Tensor, ZyxError> {
+fn parts_iq2_s(blocks: &Tensor) -> Result<(Tensor, Tensor), ZyxError> {
     let d = f16le(blocks, 0)?;
-    let grid = grid_tensor(IQ2_S_HEX, 2, &[8., 25., 43.], 1024, 8)?;
+    let grid = grid_tensor(IQ2_S_HEX, 2, &[8, 25, 43], 1024, 8)?;
     let (slo, shi) = nibbles(&col(blocks, 74, 8)?)?;
-    let db = d.unsqueeze(2)? * (Tensor::from(0.5f32) + interleave(&slo, &shi)?.cast(DType::F32)).unsqueeze(2)? * 0.25f32;
+    let scale = d.unsqueeze(2)? * (Tensor::from(0.5f32) + interleave(&slo, &shi)?.cast(DType::F32)).unsqueeze(2)? * 0.25f32;
     let qh = lanes(&col(blocks, 66, 8)?.unsqueeze(2)?, 2)?.flatten(1..)?.cast(DType::U16);
     let q = col(blocks, 2, 32)?.cast(DType::U16) | (qh << 8u16);
-    let vals = lut_row(&grid, &q, 8)?.reshape([-1i64, 256])? * sign_bits(&col(blocks, 34, 32)?)?.reshape([-1i64, 256])?;
-    Ok((vals.reshape([-1i64, 16, 16])? * db).reshape([-1i64, 256])?)
+    let code = lut_row(&grid, &q, 8)?.reshape([-1i64, 256])? * sign_bits(&col(blocks, 34, 32)?)?.reshape([-1i64, 256])?;
+    Ok((code, scale))
 }
 
 /// `block_iq3_xxs`: F16 scale, 64 grid bytes, 8 u32 words each holding
 /// a 4-bit scale and four 7-bit sign indices.
-fn deq_iq3_xxs(blocks: &Tensor) -> Result<Tensor, ZyxError> {
+fn parts_iq3_xxs(blocks: &Tensor) -> Result<(Tensor, Tensor), ZyxError> {
     let d = f16le(blocks, 0)?;
-    let grid = grid_tensor(IQ3_XXS_HEX, 3, &[4., 12., 20., 28., 36., 44., 52., 62.], 256, 4)?;
+    let grid = grid_tensor(IQ3_XXS_HEX, 3, &[4, 12, 20, 28, 36, 44, 52, 62], 256, 4)?;
     let ksigns = Tensor::from(hex_bytes(KSIGNS_HEX)?);
     let w = Tensor::cat(&(0..8).map(|g| u32le(blocks, 66 + 4 * g)).collect::<Result<Vec<_>, ZyxError>>()?, 1)?;
-    let db = d.unsqueeze(2)? * (Tensor::from(0.5f32) + ((w.clone() >> 28u32) & 15u32).cast(DType::F32)).unsqueeze(2)? * 0.5f32;
+    let scale = d.unsqueeze(2)? * (Tensor::from(0.5f32) + ((w.clone() >> 28u32) & 15u32).cast(DType::F32)).unsqueeze(2)? * 0.5f32;
     let s_idx = ((w.unsqueeze(2)? >> Tensor::from([0u32, 7, 14, 21])) & 127u32).cast(DType::U8);
-    let vals = lut_row(&grid, &col(blocks, 2, 64)?, 4)?.reshape([-1i64, 256])?
+    let code = lut_row(&grid, &col(blocks, 2, 64)?, 4)?.reshape([-1i64, 256])?
         * sign_bits(&lut_row(&ksigns, &s_idx, 1)?)?.reshape([-1i64, 256])?;
-    Ok((vals.reshape([-1i64, 8, 32])? * db).reshape([-1i64, 256])?)
+    Ok((code, scale))
 }
 
 /// `block_iq3_s`: F16 scale, 64 grid bytes, 8 high bits (one per grid
 /// byte), 32 sign bytes, 4 scale bytes (two nibbles each).
-fn deq_iq3_s(blocks: &Tensor) -> Result<Tensor, ZyxError> {
+fn parts_iq3_s(blocks: &Tensor) -> Result<(Tensor, Tensor), ZyxError> {
     let d = f16le(blocks, 0)?;
-    let grid = grid_tensor(IQ3_S_HEX, 3, &[1., 3., 5., 7., 9., 11., 13., 15.], 512, 4)?;
+    let grid = grid_tensor(IQ3_S_HEX, 3, &[1, 3, 5, 7, 9, 11, 13, 15], 512, 4)?;
     let (slo, shi) = nibbles(&col(blocks, 106, 4)?)?;
-    let db = d.unsqueeze(2)? * (Tensor::from(1f32) + interleave(&slo, &shi)?.cast(DType::F32) * 2f32).unsqueeze(2)?;
+    let scale = d.unsqueeze(2)? * (Tensor::from(1f32) + interleave(&slo, &shi)?.cast(DType::F32) * 2f32).unsqueeze(2)?;
     let high = (col(blocks, 66, 8)?.unsqueeze(2)? >> Tensor::arange(0u8, 8u8, 1u8)?) & 1u8;
     let q = col(blocks, 2, 64)?.cast(DType::U16) | (high.cast(DType::U16) << 8u16).flatten(1..)?;
-    let vals = lut_row(&grid, &q, 4)?.reshape([-1i64, 256])? * sign_bits(&col(blocks, 74, 32)?)?.reshape([-1i64, 256])?;
-    Ok((vals.reshape([-1i64, 8, 32])? * db).reshape([-1i64, 256])?)
+    let code = lut_row(&grid, &q, 4)?.reshape([-1i64, 256])? * sign_bits(&col(blocks, 74, 32)?)?.reshape([-1i64, 256])?;
+    Ok((code, scale))
 }
 
 /// `block_iq1_s`: F16 scale, 32 grid bytes, 8 u16 words each holding
 /// four 3-bit high parts, a 3-bit scale and a sign bit.
-fn deq_iq1_s(blocks: &Tensor) -> Result<Tensor, ZyxError> {
+fn parts_iq1_s(blocks: &Tensor) -> Result<(Tensor, Tensor, Tensor), ZyxError> {
     let d = f16le(blocks, 0)?;
-    let grid = grid_tensor(IQ1_S_HEX, 2, &[-1., 0., 1.], 2048, 8)?;
+    let grid = grid_tensor(IQ1_S_HEX, 2, &[-1, 0, 1], 2048, 8)?;
     let u = Tensor::cat(&(0..8).map(|g| u16le(blocks, 34 + 2 * g)).collect::<Result<Vec<_>, ZyxError>>()?, 1)?;
     let ls = ((u.clone() >> 12u16) & 7u16).cast(DType::F32);
-    let dl = d.unsqueeze(2)? * (Tensor::from(2f32) * ls + Tensor::from(1f32)).unsqueeze(2)?;
+    let scale = d.unsqueeze(2)? * (Tensor::from(2f32) * ls + Tensor::from(1f32)).unsqueeze(2)?;
     let bit = ((u.clone() >> 15u16) & 1u16).cast(DType::F32);
     let delta = ((Tensor::from(1f32) - bit * 2f32) * 0.125f32).unsqueeze(2)?;
     let high = ((u.unsqueeze(2)? >> Tensor::from([0u16, 3, 6, 9])) & 7u16).flatten(1..)?;
     let q = col(blocks, 2, 32)?.cast(DType::U16) | (high << 8u16);
-    let vals = (lut_row(&grid, &q, 8)?.reshape([-1i64, 8, 32])? + delta) * dl;
-    Ok(vals.reshape([-1i64, 256])?)
+    let code = lut_row(&grid, &q, 8)?.reshape([-1i64, 8, 32])?.reshape([-1i64, 256])?;
+    let offset = delta * scale.clone();
+    Ok((code, scale, offset))
 }
 
 /// `block_iq1_m`: 32 grid bytes, 16 high-bit bytes, 4 u16 scale words
 /// packing the F16 super-scale in their top nibbles plus 16 3-bit
 /// scales; sign bit 3 (even) or 7 (odd) of each high byte.
-fn deq_iq1_m(blocks: &Tensor) -> Result<Tensor, ZyxError> {
+fn parts_iq1_m(blocks: &Tensor) -> Result<(Tensor, Tensor, Tensor), ZyxError> {
     let qs = col(blocks, 0, 32)?;
     let qh = col(blocks, 32, 16)?;
     let s0 = u16le(blocks, 48)?;
@@ -794,45 +910,48 @@ fn deq_iq1_m(blocks: &Tensor) -> Result<Tensor, ZyxError> {
         .cast(DType::F32);
     let sw = Tensor::cat([&s0, &s1, &s2, &s3], 1)?;
     let ls = ((sw.unsqueeze(2)? >> Tensor::from([0u16, 3, 6, 9])) & 7u16).flatten(1..)?.cast(DType::F32);
-    let dl = d.unsqueeze(2)? * (Tensor::from(2f32) * ls + Tensor::from(1f32)).unsqueeze(2)?;
+    let scale16 = d.unsqueeze(2)? * (Tensor::from(2f32) * ls + Tensor::from(1f32)).unsqueeze(2)?;
+    let scale = scale16.reshape([-1i64, 16])?.unsqueeze(2)?.expand([-1i64, 16, 2])?.reshape([-1i64, 32])?;
     let (lo, hi) = nibbles(&qh)?;
     let qh_n = interleave(&lo, &hi)?;
     let q = qs.cast(DType::U16) | ((qh_n.clone() & 7u8).cast(DType::U16) << 8u16);
-    let grid = grid_tensor(IQ1_S_HEX, 2, &[-1., 0., 1.], 2048, 8)?;
+    let grid = grid_tensor(IQ1_S_HEX, 2, &[-1, 0, 1], 2048, 8)?;
     let bf = ((qh_n >> 3u8) & 1u8).cast(DType::F32);
     let delta = ((Tensor::from(1f32) - bf * 2f32) * 0.125f32).unsqueeze(2)?;
-    let vals = (lut_row(&grid, &q, 8)? + delta).reshape([-1i64, 16, 16])? * dl;
-    Ok(vals.reshape([-1i64, 256])?)
+    let code = lut_row(&grid, &q, 8)?;
+    let offset = delta * scale.clone().unsqueeze(2)?;
+    Ok((code, scale, offset))
 }
 
 /// `block_iq4_nl`: F16 scale, 16 bytes of nibble indices into the
 /// 16-entry codebook.
-fn deq_iq4_nl(blocks: &Tensor) -> Result<Tensor, ZyxError> {
+fn parts_iq4_nl(blocks: &Tensor) -> Result<(Tensor, Tensor), ZyxError> {
     let d = f16le(blocks, 0)?;
     let idx = lanes(&col(blocks, 2, 16)?, 4)?;
     let kv = Tensor::from(KVALUES_IQ4NL);
-    Ok(lut(&kv, &idx)? * d)
+    Ok((lut(&kv, &idx)?, d))
 }
 
 /// `block_iq4_xs`: F16 scale, 2 high-scale bytes, 4 low-scale nibble
 /// bytes, 128 nibble codebook indices; per-group scale is
 /// `d * (low | high << 4) - 32`.
-fn deq_iq4_xs(blocks: &Tensor) -> Result<Tensor, ZyxError> {
+fn parts_iq4_xs(blocks: &Tensor) -> Result<(Tensor, Tensor), ZyxError> {
     let d = f16le(blocks, 0)?;
     let sh = u16le(blocks, 2)?;
     let (lo, hi) = nibbles(&col(blocks, 4, 4)?)?;
     let sl8 = interleave(&lo, &hi)?;
     let sh8 = ((sh >> Tensor::arange(0u16, 16u16, 2u16)?) & 3u16).cast(DType::U8);
-    let dl = (d * ((sl8 | (sh8 << 4u8)).bitcast(DType::I8)?.cast(DType::F32) - 32f32)).unsqueeze(2)?;
+    let scale = d * ((sl8 | (sh8 << 4u8)).bitcast(DType::I8)?.cast(DType::F32) - 32f32);
     let qs = col(blocks, 8, 128)?.reshape([-1i64, 8, 16])?;
     let idx = Tensor::cat([&(qs.clone() & 15u8), &(qs >> 4u8)], 2)?;
     let kv = Tensor::from(KVALUES_IQ4NL);
-    Ok((lut(&kv, &idx)? * dl).reshape([-1i64, 256])?)
+    let code = lut(&kv, &idx)?;
+    Ok((code, scale))
 }
 
 /// `block_tq1_0`: F16 scale, 48 trit bytes (5 base-3 trits each) and 4
 /// high-trit bytes (4 trits each). Values `(trit - 1) * d`.
-fn deq_tq1_0(blocks: &Tensor) -> Result<Tensor, ZyxError> {
+fn parts_tq1_0(blocks: &Tensor) -> Result<(Tensor, Tensor), ZyxError> {
     let d = f16le(blocks, 52)?;
     let qs = col(blocks, 0, 48)?;
     let qh = col(blocks, 48, 4)?;
@@ -846,15 +965,15 @@ fn deq_tq1_0(blocks: &Tensor) -> Result<Tensor, ZyxError> {
     for pow in [1u16, 3, 9, 27] {
         parts.push(trit_plane(&qh, pow)?);
     }
-    let vals = Tensor::cat(parts.iter(), 1)?;
-    Ok(vals * d)
+    let code = Tensor::cat(parts.iter(), 1)?;
+    Ok((code, d))
 }
 
 /// `block_tq2_0`: F16 scale, 64 bytes of 2-bit codes, values `(q - 1) * d`.
-fn deq_tq2_0(blocks: &Tensor) -> Result<Tensor, ZyxError> {
+fn parts_tq2_0(blocks: &Tensor) -> Result<(Tensor, Tensor), ZyxError> {
     let d = f16le(blocks, 0)?;
     let vals = lanes(&col(blocks, 2, 64)?.reshape([-1i64, 2, 32])?, 2)?;
-    Ok((vals.reshape([-1i64, 256])?.cast(DType::F32) - 1f32) * d)
+    Ok((center_i8(&vals.reshape([-1i64, 256])?, 1)?, d))
 }
 
 /// `block_pq2_0`: F16 scale, 32 bytes of 2-bit codes, values `(q - 1) * d`.
@@ -864,7 +983,7 @@ fn deq_tq2_0(blocks: &Tensor) -> Result<Tensor, ZyxError> {
 /// field at bit `2 * (element % 4)` of the byte holding it: a shift by an
 /// amount the element index carries, not a concatenation of pre-shifted
 /// copies. That is the extraction llama.cpp's dequantizer runs per element.
-fn deq_pq2_0(blocks: &Tensor) -> Result<Tensor, ZyxError> {
+fn parts_pq2_0(blocks: &Tensor) -> Result<(Tensor, Tensor), ZyxError> {
     let d = f16le(blocks, 0)?;
     let qs = col(blocks, 2, 32)?;
     // The four field shifts over the byte axis: element `4 * b + f` reads byte
@@ -873,13 +992,13 @@ fn deq_pq2_0(blocks: &Tensor) -> Result<Tensor, ZyxError> {
     let shift = Tensor::arange(0i64, 4i64, 1i64)?.cast(DType::U8) * 2u8;
     let shift = shift.reshape([1i64, 1i64, 4i64])?;
     let field = (qs.reshape([-1i64, 32, 1])? >> shift) & 3u8;
-    let vals = field.reshape([-1i64, 128])?.cast(DType::F32) - 1f32;
-    Ok(vals * d)
+    let code = (field.reshape([-1i64, 128])?.cast(DType::I32) - 1).cast(DType::I8);
+    Ok((code, d))
 }
 
 /// `block_ptq1_0`: Prism ternary at group 128 — F16 scale, 24 trit bytes and
 /// 2 high-trit bytes, the same base-3 packing as [`QDType::TQ1_0`].
-fn deq_ptq1_0(blocks: &Tensor) -> Result<Tensor, ZyxError> {
+fn parts_ptq1_0(blocks: &Tensor) -> Result<(Tensor, Tensor), ZyxError> {
     let d = f16le(blocks, 26)?;
     let qs = col(blocks, 0, 24)?;
     let qh = col(blocks, 24, 2)?;
@@ -893,13 +1012,13 @@ fn deq_ptq1_0(blocks: &Tensor) -> Result<Tensor, ZyxError> {
     for pow in [1u16, 3, 9, 27] {
         parts.push(trit_plane(&qh, pow)?);
     }
-    let vals = Tensor::cat(parts.iter(), 1)?;
-    Ok(vals * d)
+    let code = Tensor::cat(parts.iter(), 1)?;
+    Ok((code, d))
 }
 
 /// One base-3 trit plane of packed `bytes`: `byte * 3^n mod 256`, then
 /// `(x * 3) >> 8` is the n-th trit, mapped from `{0, 1, 2}` to `{-1, 0, 1}`.
 fn trit_plane(bytes: &Tensor, pow3: u16) -> Result<Tensor, ZyxError> {
     let wrapped = (bytes.cast(DType::U16) * pow3) & 0xFFu16;
-    Ok(((wrapped * 3u16) >> 8u16).cast(DType::F32) - 1f32)
+    Ok(((wrapped * 3u16) >> 8u16).cast(DType::I8) - 1)
 }

@@ -130,7 +130,7 @@ impl QWeight {
 
     fn dequant(&self, dtype: DType) -> Result<Tensor, ZyxError> {
         self.blocks
-            .dequantize(self.qdtype, dtype)?
+            .dequantize_dense(self.qdtype, dtype)?
             .reshape(self.shape.clone())
     }
 
@@ -555,7 +555,7 @@ impl Ple {
 
     fn forward(&mut self, x: &Tensor, row_blocks: &Tensor) -> Result<Tensor, ZyxError> {
         let emb = row_blocks
-            .dequantize(QDType::IQ4_NL, DType::F32)?
+            .dequantize_dense(QDType::IQ4_NL, DType::F32)?
             .reshape([1, PLE_DIM])?;
         let key = self.key.linear(&emb)?;
         let value = self.value.linear(&emb)?;
@@ -1581,7 +1581,7 @@ impl Qwen4 {
         let index = (row + col).cast(DType::I32);
         let picked = self.emb.blocks.index_select(0, index)?;
         let x = picked
-            .dequantize(self.emb.qdtype, DType::F32)?
+            .dequantize_dense(self.emb.qdtype, DType::F32)?
             .reshape([1, HIDDEN])?;
         x.unsqueeze(1)?
             .expand([1, STREAMS, HIDDEN])?

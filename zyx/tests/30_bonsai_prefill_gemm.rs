@@ -196,7 +196,17 @@ fn naive_gemm(dev: Dev, kd: i64, nd: i64) -> Kernel {
 #[test]
 #[ignore = "one launch is 9.9 s at the FFN shapes; run with --ignored"]
 fn qwen_prefill_gemm_ms() -> Result<(), ZyxError> {
-    let Some(dev) = Dev::all().into_iter().find(|d| !matches!(d, Dev::C | Dev::Host)) else {
+    let Some(dev) =
+        Dev::all().into_iter().find(|d| {
+            !matches!(d, Dev::C | Dev::Host)
+                && d.info().ok().is_some_and(|i| {
+                    i.supports_dtype(DType::F16).any()
+                        && i.supports_dtype(DType::U8).any()
+                        && i.supports_dtype(DType::U16).any()
+                        && i.supports_dtype(DType::I8).any()
+                })
+        })
+    else {
         return Ok(());
     };
     for (name, kk, nn) in PROJS {
@@ -237,7 +247,18 @@ fn operands(dev: Dev, kk: i64, nn: i64) -> Result<(Tensor, Tensor, Tensor, Tenso
 /// 8x8 output tile and 16-wide K step of the 128x128x128 block).
 #[test]
 fn qwen_prefill_tensorize_shape() -> Result<(), ZyxError> {
-    let Some(dev) = Dev::all().into_iter().find(|d| !matches!(d, Dev::C | Dev::Host)) else {
+    let Some(dev) =
+        Dev::all().into_iter().find(|d| {
+            !matches!(d, Dev::C | Dev::Host)
+                && d.info().ok().is_some_and(|i| {
+                    i.tensor_cores
+                        && i.supports_dtype(DType::F16).any()
+                        && i.supports_dtype(DType::U8).any()
+                        && i.supports_dtype(DType::U16).any()
+                        && i.supports_dtype(DType::I8).any()
+                })
+        })
+    else {
         return Ok(());
     };
     for (name, kk, nn) in PROJS {
@@ -282,7 +303,17 @@ fn qwen_prefill_tensorize_shape() -> Result<(), ZyxError> {
 #[test]
 #[ignore = "a full graph-form pass over the ten shapes autotunes for minutes; see the docs"]
 fn qwen_prefill_graph_ms() -> Result<(), ZyxError> {
-    let Some(dev) = Dev::all().into_iter().find(|d| !matches!(d, Dev::C | Dev::Host)) else {
+    let Some(dev) =
+        Dev::all().into_iter().find(|d| {
+            !matches!(d, Dev::C | Dev::Host)
+                && d.info().ok().is_some_and(|i| {
+                    i.supports_dtype(DType::F16).any()
+                        && i.supports_dtype(DType::U8).any()
+                        && i.supports_dtype(DType::U16).any()
+                        && i.supports_dtype(DType::I8).any()
+                })
+        })
+    else {
         return Ok(());
     };
     for (name, kk, nn) in PROJS {
@@ -290,7 +321,7 @@ fn qwen_prefill_graph_ms() -> Result<(), ZyxError> {
         let w = Tensor::rand([nn * kk / BLOCK, ROW], DType::U8)?.to(dev)?;
         let run = || -> Result<Tensor, ZyxError> {
             let tape = Tape::new([&x, &w])?;
-            let w = w.dequantize(QDType::PQ2_0, DType::F16)?.reshape([nn, kk])?;
+            let w = w.dequantize_dense(QDType::PQ2_0, DType::F16)?.reshape([nn, kk])?;
             let out = x.dot_dtype_output(w.t(), DType::F32, DType::F32)?;
             tape.realize([&out])?;
             Ok(out)
@@ -311,7 +342,17 @@ fn qwen_prefill_graph_ms() -> Result<(), ZyxError> {
 /// printed as the passes see it (the `ZYX_DEBUG=256` NoSearch seed form).
 #[test]
 fn qwen_prefill_naive_ir() -> Result<(), ZyxError> {
-    let Some(dev) = Dev::all().into_iter().find(|d| !matches!(d, Dev::C | Dev::Host)) else {
+    let Some(dev) =
+        Dev::all().into_iter().find(|d| {
+            !matches!(d, Dev::C | Dev::Host)
+                && d.info().ok().is_some_and(|i| {
+                    i.supports_dtype(DType::F16).any()
+                        && i.supports_dtype(DType::U8).any()
+                        && i.supports_dtype(DType::U16).any()
+                        && i.supports_dtype(DType::I8).any()
+                })
+        })
+    else {
         return Ok(());
     };
     let (name, kk, nn) = WORST;
@@ -331,7 +372,17 @@ fn qwen_prefill_naive_ir() -> Result<(), ZyxError> {
 #[test]
 #[ignore = "one manual config; see the docs"]
 fn qwen_prefill_cfg_probe() -> Result<(), ZyxError> {
-    let Some(dev) = Dev::all().into_iter().find(|d| !matches!(d, Dev::C | Dev::Host)) else {
+    let Some(dev) =
+        Dev::all().into_iter().find(|d| {
+            !matches!(d, Dev::C | Dev::Host)
+                && d.info().ok().is_some_and(|i| {
+                    i.supports_dtype(DType::F16).any()
+                        && i.supports_dtype(DType::U8).any()
+                        && i.supports_dtype(DType::U16).any()
+                        && i.supports_dtype(DType::I8).any()
+                })
+        })
+    else {
         return Ok(());
     };
     let (_, kk, nn) = WORST;
@@ -358,7 +409,17 @@ fn qwen_prefill_cfg_probe() -> Result<(), ZyxError> {
 #[test]
 #[ignore = "pairs with qwen_prefill_graph_ms; see its docs"]
 fn qwen_prefill_probe() -> Result<(), ZyxError> {
-    let Some(dev) = Dev::all().into_iter().find(|d| !matches!(d, Dev::C | Dev::Host)) else {
+    let Some(dev) =
+        Dev::all().into_iter().find(|d| {
+            !matches!(d, Dev::C | Dev::Host)
+                && d.info().ok().is_some_and(|i| {
+                    i.supports_dtype(DType::F16).any()
+                        && i.supports_dtype(DType::U8).any()
+                        && i.supports_dtype(DType::U16).any()
+                        && i.supports_dtype(DType::I8).any()
+                })
+        })
+    else {
         return Ok(());
     };
     let (_, kk, nn) = PROJS[7];
@@ -366,7 +427,7 @@ fn qwen_prefill_probe() -> Result<(), ZyxError> {
     eprintln!("[probe] dequantize alone");
     {
         let tape = Tape::new([&w])?;
-        let d = w.dequantize(QDType::PQ2_0, DType::F16)?;
+        let d = w.dequantize_dense(QDType::PQ2_0, DType::F16)?;
         tape.realize([&d])?;
         let _: Vec<f32> = d.cast(DType::F32).try_into()?;
     }
@@ -777,7 +838,18 @@ fn gemm_s8_kernel(dev: Dev, kd: i64, nd: i64) -> Kernel {
 /// `mmq` folds the two scales into the accumulator.
 #[test]
 fn qwen_prefill_mmq() -> Result<(), ZyxError> {
-    let Some(dev) = Dev::all().into_iter().find(|d| !matches!(d, Dev::C | Dev::Host)) else {
+    let Some(dev) =
+        Dev::all().into_iter().find(|d| {
+            !matches!(d, Dev::C | Dev::Host)
+                && d.info().ok().is_some_and(|i| {
+                    i.tensor_cores
+                        && i.supports_dtype(DType::F16).any()
+                        && i.supports_dtype(DType::U8).any()
+                        && i.supports_dtype(DType::U16).any()
+                        && i.supports_dtype(DType::I8).any()
+                })
+        })
+    else {
         return Ok(());
     };
     let (name, kk, nn) = WORST;

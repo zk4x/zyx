@@ -176,7 +176,19 @@ impl Kernelizer<'_> {
         let order = self.topo_sort_classes::<true>(self.graph_id, inputs, outputs, allowed);
 
         let mut rcs: Map<OpId, u32> = Map::default();
-        for &cid in &order {
+        // User-requested outputs are consumers too — extraction needs a producer path for them.
+        for &cid in outputs {
+            *rcs.entry(cid).or_default() += 1;
+        }
+        // Count consumers in reverse topological order: a node only contributes
+        // edges when the node itself is actually consumed (rc > 0). Pure shape
+        // scaffolding (a Stack/Mul used only as a descriptor of dead metadata)
+        // has rc == 0, is skipped in the main loop, and must not leave its own
+        // scalar operands with dangling counts.
+        for &cid in order.iter().rev() {
+            if rcs.get(&cid).copied().unwrap_or(0) == 0 {
+                continue;
+            }
             // Boundary inputs are loaded, not fused — their structural nodes
             // (e.g., the matmul form of a kernel output) must not count
             // children that live outside this region.
@@ -253,10 +265,6 @@ impl Kernelizer<'_> {
                     *rcs.entry(child).or_default() += 1;
                 }
             }
-        }
-        // User-requested outputs are consumers too — extraction needs a producer path for them.
-        for &cid in outputs {
-            *rcs.entry(cid).or_default() += 1;
         }
 
         let mut visited: Map<OpId, (JitKernelId, OpId)> = Map::default();

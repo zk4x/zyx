@@ -410,7 +410,7 @@ impl QWeight {
     /// Propagates the dequantizer's dtype/shape errors.
     pub fn dequantize(&self, dtype: DType) -> Result<Tensor, ZyxError> {
         self.blocks
-            .dequantize(QDType::PQ2_0, dtype)?
+            .dequantize_dense(QDType::PQ2_0, dtype)?
             .reshape([self.rows, self.cols])
     }
 }
@@ -420,8 +420,10 @@ impl QWeight {
 // The forward is ordinary tensor arithmetic on a [`Tape`], exactly like the
 // llama example: the trace is frozen per sequence length and replayed on
 // every later step. Weight tensors stay in their gguf PQ2_0 super-block form;
-// [`QWeight::dequantize`] is part of the traced graph, so the egraph decides
-// whether to fuse the dequant into the projection or materialize it.
+// [`QWeight::dequantize`] decodes the embedding to dense floats while the
+// projections use [`Tensor::dequantize_parts`]'s explicit `I8` code and `F32`
+// scale in the grouped `I8 x I8 -> I32` form, fused into the projection by the
+// egraph.
 //
 // Every dtype choice follows llama.cpp: activations, norms, conv, delta-net
 // state, logits and the rotation are F32; the full-attention K/V cache is
@@ -777,7 +779,7 @@ impl Bonsai {
             .cast(DType::I32);
         let picked = emb.blocks.index_select(0, index)?;
         let mut x = picked
-            .dequantize(QDType::PQ2_0, DType::F32)?
+            .dequantize_dense(QDType::PQ2_0, DType::F32)?
             .reshape([padded, cfg.hidden])?;
         if prism.is_inverse("token_embd.weight") {
             x = prism.inverse(&x, cfg.hidden)?;
@@ -1121,26 +1123,37 @@ fn quantize_q8_1(x: &Tensor, k: i64) -> Result<(Tensor, Tensor), ZyxError> {
     let groups = x.reshape([-1i64, k / Q8_1_GROUP, Q8_1_GROUP])?;
     let amax = groups.abs().max_keepdim([2])?;
     let d = (&amax / 127f32).maximum(1e-30f32)?;
-    let code = (groups / d.clone()).round().cast(DType::I8);
+    let code = (groups / d.clone()).round().cast(DType::I8).contiguous()?;
     Ok((code, d))
 }
 
-/// A quantized projection, llama.cpp's `mul_mat` contract: the activation is
-/// quantized to its int8 code and per-group scale by the pre-pass above, the
-/// weight is dequantized inline from its PQ2_0 super-blocks to f16, and the
-/// product accumulates in f32. The weight is never materialized as a dense
-/// float tensor and the activation operand is an int8 code, which is the form
-/// the tensor core runs (`m16n8k16` int8 with the group scale on the f32
-/// accumulator).
+/// A quantized projection as the explicit grouped `I8 x I8 -> I32` form:
+/// the activation's int8 code and per-32 scale from the pre-pass above, the
+/// weight's PQ2_0 code and scale from `dequantize_parts`, the inner code dot
+/// over each 32-wide group accumulated in `I32`, then the two scales applied
+/// in `F32` and the groups summed in `F32`. The block scale covers 128 weights,
+/// so it is expanded across the four 32-wide groups of each super-block.
 fn linear(prism: &Prism, x: &Tensor, w: &QWeight) -> Result<Tensor, ZyxError> {
     let x = if w.folded {
         prism.forward(x, w.cols)?
     } else {
         x.clone()
     };
-    let (code, d) = quantize_q8_1(&x, w.cols)?;
-    let x = (code * d).reshape([-1i64, w.cols])?;
-    x.dot_dtype_output(w.dequantize(DType::F32)?.t(), DType::F32, DType::F32)
+    let (x_code, x_scale) = quantize_q8_1(&x, w.cols)?;
+    let (w_code, w_scale) = w.blocks.dequantize_parts(QDType::PQ2_0)?;
+    let groups = w.cols / Q8_1_GROUP;
+    let block_groups = PQ2_BLOCK / Q8_1_GROUP;
+    let blocks_per_row = w.cols / PQ2_BLOCK;
+    let w_code = w_code.reshape([1i64, w.rows, groups, Q8_1_GROUP])?;
+    let w_scale = w_scale
+        .reshape([w.rows, blocks_per_row, 1i64])?
+        .expand([w.rows, blocks_per_row, block_groups])?
+        .reshape([1i64, w.rows, groups])?;
+    let x_code = x_code.reshape([-1i64, 1i64, groups, Q8_1_GROUP])?;
+    let x_scale = x_scale.reshape([-1i64, 1i64, groups])?;
+    let dot = (x_code.cast(DType::I32) * w_code.cast(DType::I32)).sum_dtype([3], DType::I32)?;
+    let scaled = dot.cast(DType::F32) * x_scale * w_scale;
+    scaled.sum_dtype([2], DType::F32)
 }
 
 /// A dense BF16/F32 projection (the small `ssm_beta`/`ssm_alpha` weights):

@@ -16,7 +16,9 @@ use zyx::{DType, QDType, Tensor, ZyxError, kernel::Dev};
 /// none. Tests that need one return early; the file still compiles and runs
 /// everywhere.
 fn tensor_core_dev() -> Option<Dev> {
-    Dev::all().into_iter().find(|d| !matches!(d, Dev::C | Dev::Host))
+    Dev::all()
+        .into_iter()
+        .find(|d| !matches!(d, Dev::C | Dev::Host) && d.info().ok().is_some_and(|i| i.supports_dtype(DType::F16).any()))
 }
 
 /// f16 operands, the way the pipeline rounds them: the reference multiplies
@@ -304,6 +306,10 @@ fn matmul_epilogue_bias_relu_gelu() -> Result<(), ZyxError> {
 #[test]
 fn quantized_matmul_q4_0_dequant() -> Result<(), ZyxError> {
     let Some(dev) = tensor_core_dev() else { return Ok(()) };
+    let info = dev.info().unwrap();
+    if !info.supports_dtype(DType::U8).any() || !info.supports_dtype(DType::U16).any() {
+        return Ok(());
+    }
     const M: i64 = 64;
     const N: i64 = 64;
     const K: i64 = 64;
@@ -323,7 +329,7 @@ fn quantized_matmul_q4_0_dequant() -> Result<(), ZyxError> {
     let xh = f16_round(&lcg((M * N) as usize, 18));
     let a = host_f16(&xh, [M, N])?.to(dev)?;
     let raw_t = Tensor::from_vec(raw.clone(), [num_blocks as i64, bytes as i64])?.to(dev)?;
-    let w = raw_t.dequantize(q, DType::F16)?.reshape([N, K])?.t();
+    let w = raw_t.dequantize_dense(q, DType::F16)?.reshape([N, K])?.t();
     let out: Vec<f32> = a.dot_dtype_output(w, DType::F32, DType::F32)?.try_into()?;
 
     // ggml `block_q4_0` is field-major: the low nibble of byte j is element j
@@ -361,6 +367,13 @@ fn quantized_matmul_q4_0_dequant() -> Result<(), ZyxError> {
 #[test]
 fn quantized_matmul_q8_0_dequant() -> Result<(), ZyxError> {
     let Some(dev) = tensor_core_dev() else { return Ok(()) };
+    let info = dev.info().unwrap();
+    if !info.supports_dtype(DType::U8).any()
+        || !info.supports_dtype(DType::U16).any()
+        || !info.supports_dtype(DType::I8).any()
+    {
+        return Ok(());
+    }
     const M: i64 = 64;
     const N: i64 = 64;
     const K: i64 = 64;
@@ -379,7 +392,7 @@ fn quantized_matmul_q8_0_dequant() -> Result<(), ZyxError> {
     let xh = f16_round(&lcg((M * N) as usize, 20));
     let a = host_f16(&xh, [M, N])?.to(dev)?;
     let raw_t = Tensor::from_vec(raw.clone(), [num_blocks as i64, bytes as i64])?.to(dev)?;
-    let w = raw_t.dequantize(q, DType::F16)?.reshape([N, K])?.t();
+    let w = raw_t.dequantize_dense(q, DType::F16)?.reshape([N, K])?.t();
     let out: Vec<f32> = a.dot_dtype_output(w, DType::F32, DType::F32)?.try_into()?;
 
     let wh = raw

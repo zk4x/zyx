@@ -250,6 +250,8 @@ impl CmdQueue {
                 PlanPartition::OpenCL(p) => &p.cmds,
                 PlanPartition::Vulkan(p) => &p.cmds,
                 PlanPartition::TT(p) => &p.cmds,
+                #[cfg(feature = "wgpu")]
+                PlanPartition::WGPU(p) => &p.cmds,
                 PlanPartition::Alias { cmds, .. } => cmds,
                 PlanPartition::Copy { ops, .. } => {
                     for op in ops {
@@ -324,7 +326,9 @@ impl CmdQueue {
                 partitions.push(PlanPartition::TT(tenstorrent::TTDevice::schedule(std::mem::take(run), outputs, live_out, id)))
             }
             #[cfg(feature = "wgpu")]
-            Dev::WGPU(_) => todo!("schedule launch run for wgpu"),
+            Dev::WGPU(id) => {
+                partitions.push(PlanPartition::WGPU(wgpu::WGPUDevice::schedule(std::mem::take(run), outputs, live_out, id)))
+            }
             Dev::Host => {
                 unreachable!("schedule launch run for Host: it never compiles")
             }
@@ -440,6 +444,8 @@ impl Plan {
                 PlanPartition::OpenCL(p) => push(&mut out, &p.cmds, Some(&p.queues)),
                 PlanPartition::Vulkan(p) => push(&mut out, &p.cmds, None),
                 PlanPartition::TT(p) => push(&mut out, &p.cmds, None),
+                #[cfg(feature = "wgpu")]
+                PlanPartition::WGPU(p) => push(&mut out, &p.cmds, None),
                 PlanPartition::Copy { .. } | PlanPartition::Alias { .. } => {}
             }
         }
@@ -544,6 +550,8 @@ impl Plan {
                     PlanPartition::OpenCL(p) => &p.cmds,
                     PlanPartition::Vulkan(p) => &p.cmds,
                     PlanPartition::TT(p) => &p.cmds,
+                    #[cfg(feature = "wgpu")]
+                    PlanPartition::WGPU(p) => &p.cmds,
                     PlanPartition::Alias { cmds, .. } => cmds,
                     PlanPartition::Copy { .. } => continue,
                 };
@@ -629,6 +637,15 @@ impl Plan {
                     let device = tenstorrent::device(tt_part.dev)?;
                     let mut dev = dlock(Dev::TT(tt_part.dev), device);
                     tt_part.replay(&mut dev, &mut resolved, &vars, &dims)?;
+                }
+                #[cfg(feature = "wgpu")]
+                PlanPartition::WGPU(wgpu_part) => {
+                    let device = wgpu::device(wgpu_part.dev)?;
+                    let dead = {
+                        let mut dev = dlock(Dev::WGPU(wgpu_part.dev), device);
+                        wgpu_part.replay(&mut dev, &mut resolved, &vars, &dims)?
+                    };
+                    drop(dead);
                 }
                 PlanPartition::Copy { dst, ops } => {
                     for op in ops {
@@ -761,6 +778,10 @@ pub(crate) enum PlanPartition {
     /// the synchronous shim IPC is the ordering), executed directly by a
     /// Tenstorrent device (one blocking run per launch).
     TT(tenstorrent::TTPartition),
+    /// Ordered WGPU commands with death lists and allocation plans, executed
+    /// directly by a WGPU device through its in-order micro-batch window.
+    #[cfg(feature = "wgpu")]
+    WGPU(wgpu::WGPUPartition),
     /// Cross-pool copies, executed by the destination device.
     Copy { dst: Dev, ops: Vec<CopyOp> },
     /// Deviceless alias binds with death lists (a run with no launches).
@@ -1220,7 +1241,10 @@ impl Dev {
             Dev::TT(_) => todo!("Dev::synchronize for Tenstorrent"),
             Dev::Vulkan(_) => todo!("Dev::synchronize for Vulkan"),
             #[cfg(feature = "wgpu")]
-            Dev::WGPU(_) => todo!("Dev::synchronize for WGPU"),
+            Dev::WGPU(id) => {
+                let mut device = dlock(self, wgpu::device(id)?);
+                Ok(device.synchronize()?)
+            }
         }
     }
 

@@ -1486,62 +1486,58 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
             println!("[vulkan] {name}: VK_KHR_shader_bfloat16 extension: {ext_supports_bf16}");
         }
 
-        let bf16_device_features;
-        let has_shader_bf16;
-        // VkPhysicalDeviceFeatures index of shaderInt64 (index math is i64).
-        const SHADER_INT64_IDX: usize = 38;
+        // VkPhysicalDeviceFeatures indices of shaderInt64 / shaderInt16.
+        const SHADER_INT64_IDX: usize = 40;
+        const SHADER_INT16_IDX: usize = 41;
         let mut has_shader_int64 = false;
-        let has_shader_float16 = if vkGetPhysicalDeviceFeatures2 as usize != 0 {
-            let mut float16_features = VkPhysicalDeviceShaderFloat16Int8Features {
+        let mut has_shader_int16 = false;
+        let mut has_shader_float16 = false;
+        let mut has_shader_int8 = false;
+        let mut has_shader_bf16 = false;
+        let mut float16_device_features = VkPhysicalDeviceShaderFloat16Int8Features {
+            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
+            pNext: std::ptr::null_mut(),
+            shaderFloat16: 0,
+            shaderInt8: 0,
+        };
+        let mut bf16_device_features = VkPhysicalDeviceShaderBfloat16FeaturesKHR {
+            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR,
+            pNext: std::ptr::null_mut(),
+            shaderBFloat16Type: 0,
+            shaderBFloat16DotProduct: 0,
+            shaderBFloat16CooperativeMatrix: 0,
+        };
+        if vkGetPhysicalDeviceFeatures2 as usize != 0 {
+            let mut float16_query = VkPhysicalDeviceShaderFloat16Int8Features {
                 sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
                 pNext: std::ptr::null_mut(),
                 shaderFloat16: 0,
                 shaderInt8: 0,
             };
-            let mut bf16_features = VkPhysicalDeviceShaderBfloat16FeaturesKHR {
+            let mut bf16_query = VkPhysicalDeviceShaderBfloat16FeaturesKHR {
                 sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR,
-                pNext: &mut float16_features as *mut VkPhysicalDeviceShaderFloat16Int8Features as *mut std::ffi::c_void,
+                pNext: &mut float16_query as *mut VkPhysicalDeviceShaderFloat16Int8Features as *mut std::ffi::c_void,
                 shaderBFloat16Type: 0,
                 shaderBFloat16DotProduct: 0,
                 shaderBFloat16CooperativeMatrix: 0,
             };
             let mut features2 = VkPhysicalDeviceFeatures2 {
                 sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-                pNext: &mut bf16_features as *mut VkPhysicalDeviceShaderBfloat16FeaturesKHR as *mut std::ffi::c_void,
+                pNext: &mut bf16_query as *mut VkPhysicalDeviceShaderBfloat16FeaturesKHR as *mut std::ffi::c_void,
                 features: [0u32; 55],
             };
             unsafe { vkGetPhysicalDeviceFeatures2(gpu, &mut features2) };
             has_shader_int64 = features2.features[SHADER_INT64_IDX] != 0;
-            has_shader_bf16 = ext_supports_bf16 && bf16_features.shaderBFloat16Type != 0;
-            bf16_device_features = if has_shader_bf16 {
-                VkPhysicalDeviceShaderBfloat16FeaturesKHR {
-                    sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR,
-                    pNext: std::ptr::null_mut(),
-                    shaderBFloat16Type: 1,
-                    shaderBFloat16DotProduct: 0,
-                    shaderBFloat16CooperativeMatrix: 0,
-                }
-            } else {
-                VkPhysicalDeviceShaderBfloat16FeaturesKHR {
-                    sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR,
-                    pNext: std::ptr::null_mut(),
-                    shaderBFloat16Type: 0,
-                    shaderBFloat16DotProduct: 0,
-                    shaderBFloat16CooperativeMatrix: 0,
-                }
-            };
-            float16_features.shaderFloat16 != 0
-        } else {
-            has_shader_bf16 = false;
-            bf16_device_features = VkPhysicalDeviceShaderBfloat16FeaturesKHR {
-                sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR,
-                pNext: std::ptr::null_mut(),
-                shaderBFloat16Type: 0,
-                shaderBFloat16DotProduct: 0,
-                shaderBFloat16CooperativeMatrix: 0,
-            };
-            false
-        };
+            has_shader_int16 = features2.features[SHADER_INT16_IDX] != 0;
+            has_shader_float16 = float16_query.shaderFloat16 != 0;
+            has_shader_int8 = float16_query.shaderInt8 != 0;
+            has_shader_bf16 = ext_supports_bf16 && bf16_query.shaderBFloat16Type != 0;
+            float16_device_features.shaderFloat16 = u32::from(has_shader_float16);
+            float16_device_features.shaderInt8 = u32::from(has_shader_int8);
+            bf16_device_features.shaderBFloat16Type = u32::from(has_shader_bf16);
+        }
+        bf16_device_features.pNext =
+            &mut float16_device_features as *mut VkPhysicalDeviceShaderFloat16Int8Features as *mut std::ffi::c_void;
 
         let max_wg_count = props.max_compute_work_group_count;
         let max_wg_invocations = props.max_compute_work_group_invocations;
@@ -1567,17 +1563,24 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
         let ext_ptrs: Vec<*const i8> = ext_names.iter().map(|s| s.as_ptr() as *const i8).collect();
 
         let dci_pnext: *mut std::ffi::c_void = if has_shader_bf16 {
-            &bf16_device_features as *const VkPhysicalDeviceShaderBfloat16FeaturesKHR as *mut std::ffi::c_void
+            &mut bf16_device_features as *mut VkPhysicalDeviceShaderBfloat16FeaturesKHR as *mut std::ffi::c_void
+        } else if has_shader_float16 || has_shader_int8 {
+            &mut float16_device_features as *mut VkPhysicalDeviceShaderFloat16Int8Features as *mut std::ffi::c_void
         } else {
             std::ptr::null_mut()
         };
         if debug_dev {
-            println!("[vulkan] {name}: shaderInt64: {has_shader_int64}");
+            println!(
+                "[vulkan] {name}: shaderInt64: {has_shader_int64}, shaderInt16: {has_shader_int16}, shaderFloat16: {has_shader_float16}, shaderInt8: {has_shader_int8}"
+            );
         }
 
         let mut enabled_features = [0u32; 55];
         if has_shader_int64 {
             enabled_features[SHADER_INT64_IDX] = 1;
+        }
+        if has_shader_int16 {
+            enabled_features[SHADER_INT16_IDX] = 1;
         }
         let dci = VkDeviceCreateInfo {
             sType: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
@@ -1826,6 +1829,14 @@ pub(super) fn ensure_pool_table(config: &VulkanConfig, debug_dev: bool) -> Resul
                 };
                 if !has_shader_float16 {
                     all[DType::F16 as usize] = DTypeCapability::none();
+                }
+                if !has_shader_int8 {
+                    all[DType::I8 as usize] = DTypeCapability::none();
+                    all[DType::U8 as usize] = DTypeCapability::none();
+                }
+                if !has_shader_int16 {
+                    all[DType::I16 as usize] = DTypeCapability::none();
+                    all[DType::U16 as usize] = DTypeCapability::none();
                 }
                 // SPIR-V has no 8-bit float type: fp8 casts are unusable.
                 all[DType::F8E4M3 as usize] = DTypeCapability::none();

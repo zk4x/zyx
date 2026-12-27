@@ -241,7 +241,17 @@ fn naive_matvec(dev: Dev, n: i64, k: i64) -> Kernel {
 
 #[test]
 fn naive_decode_gate() -> Result<(), ZyxError> {
-    let Some(dev) = Dev::all().into_iter().find(|d| !matches!(d, Dev::C | Dev::Host)) else {
+    let Some(dev) =
+        Dev::all().into_iter().find(|d| {
+            !matches!(d, Dev::C | Dev::Host)
+                && d.info().ok().is_some_and(|i| {
+                    i.supports_dtype(DType::F16).any()
+                        && i.supports_dtype(DType::U8).any()
+                        && i.supports_dtype(DType::U16).any()
+                        && i.supports_dtype(DType::I8).any()
+                })
+        })
+    else {
         return Ok(());
     };
     const N: i64 = FFN;
@@ -372,7 +382,17 @@ fn q8_1_host(x: &[f32]) -> (Vec<i8>, Vec<u32>) {
 
 #[test]
 fn q8_1_quantize_matches_llama() -> Result<(), ZyxError> {
-    let Some(dev) = Dev::all().into_iter().find(|d| !matches!(d, Dev::C | Dev::Host)) else {
+    let Some(dev) =
+        Dev::all().into_iter().find(|d| {
+            !matches!(d, Dev::C | Dev::Host)
+                && d.info().ok().is_some_and(|i| {
+                    i.supports_dtype(DType::F16).any()
+                        && i.supports_dtype(DType::U8).any()
+                        && i.supports_dtype(DType::U16).any()
+                        && i.supports_dtype(DType::I8).any()
+                })
+        })
+    else {
         return Ok(());
     };
     const K: i64 = HIDDEN;
@@ -604,7 +624,17 @@ fn vec_dot_ref(raw: &[u8], payload: &[i8], ds: &[u32], row: i64, k: i64) -> f32 
 
 #[test]
 fn fast_decode_gate() -> Result<(), ZyxError> {
-    let Some(dev) = Dev::all().into_iter().find(|d| !matches!(d, Dev::C | Dev::Host)) else {
+    let Some(dev) =
+        Dev::all().into_iter().find(|d| {
+            !matches!(d, Dev::C | Dev::Host)
+                && d.info().ok().is_some_and(|i| {
+                    i.supports_dtype(DType::F16).any()
+                        && i.supports_dtype(DType::U8).any()
+                        && i.supports_dtype(DType::U16).any()
+                        && i.supports_dtype(DType::I8).any()
+                })
+        })
+    else {
         return Ok(());
     };
     const N: i64 = FFN;
@@ -760,7 +790,17 @@ fn naive_int8_matvec(dev: Dev, n: i64, k: i64) -> Kernel {
 /// the q8_1 operands built on the host: the fast kernel per shape.
 #[test]
 fn fast_all_projections() -> Result<(), ZyxError> {
-    let Some(dev) = Dev::all().into_iter().find(|d| !matches!(d, Dev::C | Dev::Host)) else {
+    let Some(dev) =
+        Dev::all().into_iter().find(|d| {
+            !matches!(d, Dev::C | Dev::Host)
+                && d.info().ok().is_some_and(|i| {
+                    i.supports_dtype(DType::F16).any()
+                        && i.supports_dtype(DType::U8).any()
+                        && i.supports_dtype(DType::U16).any()
+                        && i.supports_dtype(DType::I8).any()
+                })
+        })
+    else {
         return Ok(());
     };
     for (name, n, k) in [
@@ -798,7 +838,17 @@ fn fast_all_projections() -> Result<(), ZyxError> {
 fn pass_generates_fast_matvec() -> Result<(), ZyxError> {
     use zyx::kernel::PTXOp;
 
-    let Some(dev) = Dev::all().into_iter().find(|d| !matches!(d, Dev::C | Dev::Host)) else {
+    let Some(dev) =
+        Dev::all().into_iter().find(|d| {
+            !matches!(d, Dev::C | Dev::Host)
+                && d.info().ok().is_some_and(|i| {
+                    i.supports_dtype(DType::F16).any()
+                        && i.supports_dtype(DType::U8).any()
+                        && i.supports_dtype(DType::U16).any()
+                        && i.supports_dtype(DType::I8).any()
+                })
+        })
+    else {
         return Ok(());
     };
     const N: i64 = FFN;

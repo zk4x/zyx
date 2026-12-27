@@ -22,6 +22,9 @@ fn scale_min(j: usize, s: &[u8; 12]) -> (u8, u8) {
 
 #[test]
 fn q4k_nibble_split() -> Result<(), ZyxError> {
+    if !Tensor::dtype_capability(DType::U8).any() || !Tensor::dtype_capability(DType::U16).any() {
+        return Ok(());
+    }
     // Byte l of group g: low nibble = weight 64g+l, high = weight 64g+32+l.
     let qs: Vec<u8> = (0..128).map(|i| (i * 13 + 7) as u8).collect();
     let q = Tensor::from_vec(qs.clone(), [4, 32])?;
@@ -38,6 +41,9 @@ fn q4k_nibble_split() -> Result<(), ZyxError> {
 
 #[test]
 fn q4k_scale_unpack() -> Result<(), ZyxError> {
+    if !Tensor::dtype_capability(DType::U8).any() || !Tensor::dtype_capability(DType::U16).any() {
+        return Ok(());
+    }
     let s: [u8; 12] = [31, 38, 45, 52, 59, 66, 73, 80, 87, 94, 101, 108];
     let t = Tensor::from_vec(s.to_vec(), [12i64])?;
     let lanes = t.split([1i64, 1i64, 1i64, 1i64, 1i64, 1i64, 1i64, 1i64, 1i64, 1i64, 1i64, 1i64], 0)?;
@@ -57,6 +63,9 @@ fn q4k_scale_unpack() -> Result<(), ZyxError> {
 
 #[test]
 fn q4k_plane_pack() -> Result<(), ZyxError> {
+    if !Tensor::dtype_capability(DType::U8).any() || !Tensor::dtype_capability(DType::U16).any() {
+        return Ok(());
+    }
     // 4 planes of 256 nibbles -> 256 u16 and back, exact.
     let p: Vec<u16> = (0..1024).map(|i| (i * 5 + 3) as u16 % 16).collect();
     let t = Tensor::from_vec(p.clone(), [4, 256])?.cast(DType::U16);
@@ -259,19 +268,27 @@ fn q4k_repack_whole() -> Result<(), ZyxError> {
 
 #[test]
 fn dequantize_q3k_minimal() -> Result<(), ZyxError> {
-    if !Tensor::dtype_capability(DType::F16).any() {
+    if !Tensor::dtype_capability(DType::F16).any()
+        || !Tensor::dtype_capability(DType::U8).any()
+        || !Tensor::dtype_capability(DType::U16).any()
+        || !Tensor::dtype_capability(DType::I8).any()
+    {
         return Ok(());
     }
     // Minimal structural reproducer: single zeroed Q3_K block.
     let t = Tensor::from_vec(vec![0u8; 110], [1i64, 110i64])?;
-    let got = t.dequantize(QDType::Q3_K, DType::F32)?.to_vec::<f32>()?;
+    let got = t.dequantize_dense(QDType::Q3_K, DType::F32)?.to_vec::<f32>()?;
     assert_eq!(got.len(), 256);
     Ok(())
 }
 
 #[test]
 fn dequantize_4bit() -> Result<(), ZyxError> {
-    if !Tensor::dtype_capability(DType::F16).any() {
+    if !Tensor::dtype_capability(DType::F16).any()
+        || !Tensor::dtype_capability(DType::U8).any()
+        || !Tensor::dtype_capability(DType::U16).any()
+        || !Tensor::dtype_capability(DType::I8).any()
+    {
         return Ok(());
     }
     // Reference vectors from gguf-py (one fixed-seed block per type,
@@ -380,7 +397,7 @@ fn dequantize_4bit() -> Result<(), ZyxError> {
     ];
     for &(q, bytes, spots) in cases {
         let t = Tensor::from_vec(bytes.to_vec(), [1i64, bytes.len() as i64])?;
-        let got = t.dequantize(q, DType::F32)?.to_vec::<f32>()?;
+        let got = t.dequantize_dense(q, DType::F32)?.to_vec::<f32>()?;
         assert_eq!(got.len(), q.elems_per_block() as usize, "{q}: length");
         for &(i, e) in spots {
             let g = got[i];
@@ -397,7 +414,11 @@ fn dequantize_4bit() -> Result<(), ZyxError> {
 
 #[test]
 fn dequantize_5bit() -> Result<(), ZyxError> {
-    if !Tensor::dtype_capability(DType::F16).any() {
+    if !Tensor::dtype_capability(DType::F16).any()
+        || !Tensor::dtype_capability(DType::U8).any()
+        || !Tensor::dtype_capability(DType::U16).any()
+        || !Tensor::dtype_capability(DType::I8).any()
+    {
         return Ok(());
     }
     let cases: &[Case] = &[
@@ -465,7 +486,7 @@ fn dequantize_5bit() -> Result<(), ZyxError> {
     ];
     for &(q, bytes, spots) in cases {
         let t = Tensor::from_vec(bytes.to_vec(), [1i64, bytes.len() as i64])?;
-        let got = t.dequantize(q, DType::F32)?.to_vec::<f32>()?;
+        let got = t.dequantize_dense(q, DType::F32)?.to_vec::<f32>()?;
         assert_eq!(got.len(), q.elems_per_block() as usize, "{q}: length");
         for &(i, e) in spots {
             let g = got[i];
@@ -482,7 +503,11 @@ fn dequantize_5bit() -> Result<(), ZyxError> {
 
 #[test]
 fn dequantize_8bit() -> Result<(), ZyxError> {
-    if !Tensor::dtype_capability(DType::F16).any() {
+    if !Tensor::dtype_capability(DType::F16).any()
+        || !Tensor::dtype_capability(DType::U8).any()
+        || !Tensor::dtype_capability(DType::U16).any()
+        || !Tensor::dtype_capability(DType::I8).any()
+    {
         return Ok(());
     }
     // Q8_1 and Q8_K have no gguf-py class; vectors come from the 2-line
@@ -559,7 +584,7 @@ fn dequantize_8bit() -> Result<(), ZyxError> {
     ];
     for &(q, bytes, spots) in cases {
         let t = Tensor::from_vec(bytes.to_vec(), [1i64, bytes.len() as i64])?;
-        let got = t.dequantize(q, DType::F32)?.to_vec::<f32>()?;
+        let got = t.dequantize_dense(q, DType::F32)?.to_vec::<f32>()?;
         assert_eq!(got.len(), q.elems_per_block() as usize, "{q}: length");
         for &(i, e) in spots {
             let g = got[i];
@@ -576,7 +601,11 @@ fn dequantize_8bit() -> Result<(), ZyxError> {
 
 #[test]
 fn dequantize_2bit() -> Result<(), ZyxError> {
-    if !Tensor::dtype_capability(DType::F16).any() {
+    if !Tensor::dtype_capability(DType::F16).any()
+        || !Tensor::dtype_capability(DType::U8).any()
+        || !Tensor::dtype_capability(DType::U16).any()
+        || !Tensor::dtype_capability(DType::I8).any()
+    {
         return Ok(());
     }
     let cases: &[Case] = &[
@@ -666,7 +695,7 @@ fn dequantize_2bit() -> Result<(), ZyxError> {
     ];
     for &(q, bytes, spots) in cases {
         let t = Tensor::from_vec(bytes.to_vec(), [1i64, bytes.len() as i64])?;
-        let got = t.dequantize(q, DType::F32)?.to_vec::<f32>()?;
+        let got = t.dequantize_dense(q, DType::F32)?.to_vec::<f32>()?;
         assert_eq!(got.len(), q.elems_per_block() as usize, "{q}: length");
         for &(i, e) in spots {
             let g = got[i];
@@ -683,7 +712,11 @@ fn dequantize_2bit() -> Result<(), ZyxError> {
 
 #[test]
 fn dequantize_3bit() -> Result<(), ZyxError> {
-    if !Tensor::dtype_capability(DType::F16).any() {
+    if !Tensor::dtype_capability(DType::F16).any()
+        || !Tensor::dtype_capability(DType::U8).any()
+        || !Tensor::dtype_capability(DType::U16).any()
+        || !Tensor::dtype_capability(DType::I8).any()
+    {
         return Ok(());
     }
     let cases: &[Case] = &[
@@ -755,7 +788,7 @@ fn dequantize_3bit() -> Result<(), ZyxError> {
     ];
     for &(q, bytes, spots) in cases {
         let t = Tensor::from_vec(bytes.to_vec(), [1i64, bytes.len() as i64])?;
-        let got = t.dequantize(q, DType::F32)?.to_vec::<f32>()?;
+        let got = t.dequantize_dense(q, DType::F32)?.to_vec::<f32>()?;
         assert_eq!(got.len(), q.elems_per_block() as usize, "{q}: length");
         for &(i, e) in spots {
             let g = got[i];
@@ -772,7 +805,11 @@ fn dequantize_3bit() -> Result<(), ZyxError> {
 
 #[test]
 fn dequantize_1bit() -> Result<(), ZyxError> {
-    if !Tensor::dtype_capability(DType::F16).any() {
+    if !Tensor::dtype_capability(DType::F16).any()
+        || !Tensor::dtype_capability(DType::U8).any()
+        || !Tensor::dtype_capability(DType::U16).any()
+        || !Tensor::dtype_capability(DType::I8).any()
+    {
         return Ok(());
     }
     let cases: &[Case] = &[
@@ -819,7 +856,7 @@ fn dequantize_1bit() -> Result<(), ZyxError> {
     ];
     for &(q, bytes, spots) in cases {
         let t = Tensor::from_vec(bytes.to_vec(), [1i64, bytes.len() as i64])?;
-        let got = t.dequantize(q, DType::F32)?.to_vec::<f32>()?;
+        let got = t.dequantize_dense(q, DType::F32)?.to_vec::<f32>()?;
         assert_eq!(got.len(), q.elems_per_block() as usize, "{q}: length");
         for &(i, e) in spots {
             let g = got[i];
@@ -836,7 +873,11 @@ fn dequantize_1bit() -> Result<(), ZyxError> {
 
 #[test]
 fn dequantize_6bit() -> Result<(), ZyxError> {
-    if !Tensor::dtype_capability(DType::F16).any() {
+    if !Tensor::dtype_capability(DType::F16).any()
+        || !Tensor::dtype_capability(DType::U8).any()
+        || !Tensor::dtype_capability(DType::U16).any()
+        || !Tensor::dtype_capability(DType::I8).any()
+    {
         return Ok(());
     }
     let cases: &[Case] = &[(
@@ -867,7 +908,7 @@ fn dequantize_6bit() -> Result<(), ZyxError> {
     )];
     for &(q, bytes, spots) in cases {
         let t = Tensor::from_vec(bytes.to_vec(), [1i64, bytes.len() as i64])?;
-        let got = t.dequantize(q, DType::F32)?.to_vec::<f32>()?;
+        let got = t.dequantize_dense(q, DType::F32)?.to_vec::<f32>()?;
         assert_eq!(got.len(), q.elems_per_block() as usize, "{q}: length");
         for &(i, e) in spots {
             let g = got[i];
@@ -982,7 +1023,7 @@ fn dequantize_ternary_and_2bit() -> Result<(), ZyxError> {
     for (q, bytes, want) in cases {
         let nb = bytes.len() as i64 / q.block_bytes();
         let t = Tensor::from(bytes).reshape([nb, q.block_bytes()])?;
-        let got = t.dequantize(q, DType::F32)?.to_vec::<f32>()?;
+        let got = t.dequantize_dense(q, DType::F32)?.to_vec::<f32>()?;
         assert_eq!(got.len(), want.len(), "{q}: length");
         assert_eq!(got.len(), (nb * q.elems_per_block()) as usize, "{q}: block length");
         for (i, (g, e)) in got.iter().zip(want.iter()).enumerate() {

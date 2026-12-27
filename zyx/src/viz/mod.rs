@@ -22,6 +22,7 @@ use crate::{
     backend::{Cmd, Dev, DeviceInfo, ProgramId},
     graph::Graph,
     kernel::{Kernel, Op, OpId, PTXOp, SpirvOp},
+    runtime::Runtime,
 };
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -119,7 +120,7 @@ impl Viz {
     }
 
     /// Add one tab for the queue compiled from `graph`.
-    pub(crate) fn snapshot(&self, graph: &Graph, cmds: &[Cmd]) {
+    pub(crate) fn snapshot(&self, rt: &Runtime, graph: &Graph, cmds: &[Cmd]) {
         let data = self.data();
         let mut d = data.lock().unwrap();
         let name = format!("graph {}", d.graphs.len());
@@ -133,7 +134,7 @@ impl Viz {
         let class_node = |cid: OpId, nodes: &mut Vec<PlanNode>, class_nodes: &mut Map<OpId, usize>| -> usize {
             *class_nodes.entry(cid).or_insert_with(|| {
                 let id = usize::from(cid);
-                nodes.push(PlanNode { id, label: class_label(graph, cid), kernel: -1 });
+                nodes.push(PlanNode { id, label: class_label(rt, cid), kernel: -1 });
                 id
             })
         };
@@ -182,18 +183,18 @@ impl Viz {
 }
 
 /// Label for a class node: id, dtype and resolved shape dims.
-fn class_label(graph: &Graph, cid: OpId) -> String {
-    let dtype = graph.dtype(cid);
-    let shape: Vec<String> = graph.shape(cid).iter().map(|&d| dim_label(graph, d)).collect();
+fn class_label(rt: &Runtime, cid: OpId) -> String {
+    let dtype = rt.class_dtype(cid);
+    let shape: Vec<String> = rt.class_shape(cid).iter().map(|&d| dim_label(rt, d)).collect();
     format!("c{}\n{:?} {}", cid.0, dtype, shape.join("x"))
 }
 
 /// Resolve a dim class to its constant value, or "?" if dynamic.
-fn dim_label(graph: &Graph, dim: OpId) -> String {
-    let Some(nid) = graph.class_nodes(dim).next() else {
+fn dim_label(rt: &Runtime, dim: OpId) -> String {
+    let Some(nid) = rt.class_nodes(dim).next() else {
         return "?".to_string();
     };
-    match &graph.ops[nid].op {
+    match &rt.ops[nid].op {
         Op::Const(value) => match value.as_dim() {
             Some(v) => v.to_string(),
             None => "?".to_string(),
@@ -267,7 +268,15 @@ pub(crate) fn generate_source(cap: &KernelCapture, target: Target) -> String {
                             PTXOp::Bytes(bytes) => return String::from_utf8_lossy(bytes).into_owned(),
                             // Non-portable instruction in the kernel IR, not a
                             // rendered payload: nothing to show as source.
-                            PTXOp::LdMatrix { .. } => {}
+                            PTXOp::VLdMatrix { .. }
+                            | PTXOp::LdMatrix { .. }
+                            | PTXOp::Prmt { .. }
+                            | PTXOp::Dp4a { .. }
+                            | PTXOp::CvtaShared { .. }
+                            | PTXOp::SharedBase { .. }
+                            | PTXOp::LdShared { .. }
+                            | PTXOp::StShared { .. }
+                            | PTXOp::CvtRni { .. } => {}
                         },
                         _ => {}
                     }

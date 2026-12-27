@@ -25,7 +25,7 @@ use crate::{
     backend::{GwsDim, gws_from_kernel},
     dtype::Constant,
     error::{BackendError, ErrorStatus},
-    kernel::{BOp, GPUOp, Kernel, MemScope, Op, OpId, ParamKind, RangeKind, SourceBlock, UOp},
+    kernel::{BOp, GPUOp, Kernel, MemScope, Op, OpId, PTXOp, ParamKind, RangeKind, SourceBlock, UOp},
     scalar::f16,
     shape::Dim,
 };
@@ -48,13 +48,12 @@ fn wgsl_scalar(dt: DType) -> Result<&'static str, BackendError> {
     })
 }
 
-/// Element type of a storage buffer. `bool` is one byte per element in zyx but
-/// 32 bits in WebGPU, and 64-bit integers have no WGSL type at all, so both are
-/// rejected here rather than declared with the wrong stride.
+/// Element type of a storage buffer. `bool` (one byte per element in zyx) and
+/// 64-bit integers are stored as words: bool packs four bytes per `u32` word,
+/// and I64/U64 use two little-endian `u32` words per element.
 fn wgsl_buffer_element(dt: DType) -> Result<&'static str, BackendError> {
     match dt {
-        DType::Bool => Err(wgsl_err("WGSL: bool storage buffers are 1 byte in zyx but 32 bits in WebGPU".into())),
-        DType::I64 | DType::U64 => Err(wgsl_err("WGSL: 64-bit integer storage buffers are not representable".into())),
+        DType::Bool | DType::I8 | DType::I16 | DType::I64 | DType::U8 | DType::U16 | DType::U64 => Ok("u32"),
         _ => wgsl_scalar(dt),
     }
 }
@@ -78,7 +77,13 @@ fn wgsl_literal(c: Constant) -> Result<String, BackendError> {
         Constant::Bool(v) => v.to_string(),
         Constant::I8(v) => format!("{v}i"),
         Constant::I16(v) => format!("{v}i"),
-        Constant::I32(v) => format!("{v}i"),
+        Constant::I32(v) => {
+            if v == i32::MIN {
+                "(-2147483647i - 1i)".to_string()
+            } else {
+                format!("{v}i")
+            }
+        }
         Constant::I64(b) => {
             let v = i64::from_le_bytes(b);
             let narrowed =
@@ -116,18 +121,55 @@ fn wgsl_literal(c: Constant) -> Result<String, BackendError> {
     })
 }
 
-/// `0`/`1` of the given WGSL type, splat over lanes: `vec3<f32>(1.0)`.
-fn typed_one(ty: &str, is_float: bool, one: bool) -> String {
-    let lit = match (is_float, one) {
-        (true, false) => "0.0",
-        (true, true) => "1.0",
-        (false, false) => "0",
-        (false, true) => "1",
+/// `0`/`1` of the given WGSL type, splat over lanes: `vec3<f32>(0.0)`.
+fn typed_one(ty: &str, _is_float: bool, one: bool) -> String {
+    let (is_vec, elem) = match ty.strip_prefix("vec") {
+        Some(rest) => (true, rest.split('<').nth(1).map(|s| s.trim_end_matches('>')).unwrap_or(ty)),
+        None => (false, ty),
     };
-    if ty.starts_with("vec") {
+    let lit = match elem {
+        "f16" | "f32" => {
+            if one {
+                "1.0"
+            } else {
+                "0.0"
+            }
+        }
+        "u32" => {
+            if one {
+                "1u"
+            } else {
+                "0u"
+            }
+        }
+        "i32" => {
+            if one {
+                "1i"
+            } else {
+                "0i"
+            }
+        }
+        "bool" => {
+            if one {
+                "true"
+            } else {
+                "false"
+            }
+        }
+        _ => {
+            if one {
+                "1"
+            } else {
+                "0"
+            }
+        }
+    };
+    if is_vec {
         format!("{ty}({lit})")
-    } else {
+    } else if elem == "bool" {
         lit.to_string()
+    } else {
+        format!("{elem}({lit})")
     }
 }
 
@@ -135,10 +177,18 @@ fn typed_one(ty: &str, is_float: bool, one: bool) -> String {
 fn cast_expr(expr: &str, src: DType, src_ty: &str, dst: DType, dst_ty: &str) -> String {
     if src_ty == dst_ty {
         // Narrow integer aliases (`i8` -> `i32`, `u16` -> `u32`) are the same
-        // WGSL type: the conversion is the identity.
-        return expr.to_string();
+        // WGSL type; apply the destination width where it has to truncate.
+        return match dst {
+            DType::U8 => format!("({expr} & 0xffu)"),
+            DType::U16 => format!("({expr} & 0xffffu)"),
+            DType::I8 => format!("(bitcast<i32>(bitcast<u32>({expr}) << 24u) >> 24)"),
+            DType::I16 => format!("(bitcast<i32>(bitcast<u32>({expr}) << 16u) >> 16)"),
+            _ => expr.to_string(),
+        };
     }
-    if src == DType::Bool {
+    if src == DType::F32 && dst == DType::F16 {
+        format!("{dst_ty}(quantizeToF16({expr}))")
+    } else if src == DType::Bool {
         format!("select({}, {}, {expr})", typed_one(dst_ty, dst.is_float(), false), typed_one(dst_ty, dst.is_float(), true))
     } else if dst == DType::Bool {
         format!("{expr} != {}", typed_one(src_ty, src.is_float(), false))
@@ -182,9 +232,25 @@ impl Kernel {
         if lws.iter().map(|&x| u64::from(x)).product::<u64>() > u64::from(self.dev_info().max_local_threads) {
             return Err(wgsl_err("Invalid local work size.".into()));
         }
-        // Constant group lengths must fit the device grid; this same vector
-        // becomes the rendered `Grid` below.
-        let gws_vec = gws_from_kernel(self, &self.dev_info().max_global_work_dims)?;
+        // A one-dimensional group grid larger than the device per-axis limit
+        // is folded into a 2D dispatch, with the shader rebuilding the linear
+        // group id from `gid.x + gid.y * grid_x`.
+        let mut gws_vec = gws_from_kernel(self, &[i64::MAX; 3])?;
+        const WEBGPU_MAX_GROUPS_PER_DIM: u64 = 65_535;
+        let grid_max = WEBGPU_MAX_GROUPS_PER_DIM;
+        let grid_wrap = match gws_vec.as_slice() {
+            [GwsDim::Const(n)] if *n > grid_max as i64 => {
+                let n = u64::try_from(*n).map_err(|_| wgsl_err(format!("WGSL: negative grid length {n}")))?;
+                let chunks = n.div_ceil(grid_max);
+                let grid_x = u32::try_from(grid_max).map_err(|_| wgsl_err("WGSL: grid x exceeds u32".into()))?;
+                let grid_y = u32::try_from(chunks).map_err(|_| wgsl_err("WGSL: grid y exceeds u32".into()))?;
+                Some((grid_x, grid_y))
+            }
+            _ => None,
+        };
+        if let Some((grid_x, grid_y)) = grid_wrap {
+            gws_vec = vec![GwsDim::Const(i64::from(grid_x)), GwsDim::Const(i64::from(grid_y))];
+        }
         let (dtypes, _rcs) = self.compute_dtypes_and_rcs();
         // Final capability guard: placement already filters devices, but a late
         // pass can introduce an op the chosen device cannot run.
@@ -200,6 +266,8 @@ impl Kernel {
         let mut locals: Vec<(OpId, DType, Dim)> = Vec::new();
         let mut regs: Vec<(OpId, DType, Dim)> = Vec::new();
         let mut variables: Vec<(OpId, DType)> = Vec::new();
+        let mut needs_prmt = false;
+        let mut needs_dp4a = false;
         let mut op_id = self.head;
         let mut steps_op_id = 0usize;
         while !op_id.is_null() {
@@ -220,12 +288,21 @@ impl Kernel {
                         return Err(wgsl_err("WGSL: unexpected global/circular storage".into()));
                     }
                 },
+                Op::PTX(p) => match p.as_ref() {
+                    PTXOp::Prmt { .. } => needs_prmt = true,
+                    PTXOp::Dp4a { .. } => needs_dp4a = true,
+                    _ => {}
+                },
                 _ => {}
             }
             op_id = self.next_op(op_id);
         }
 
+        let has_mut = globals.iter().any(|&(_, _, read_only)| !read_only);
         let mut buffer_names: Map<OpId, String> = Map::default();
+        let global_dtypes: Map<OpId, DType> = globals.iter().map(|&(op, dt, _)| (op, dt)).collect();
+        let global_read_only: Map<OpId, bool> =
+            globals.iter().map(|&(op, _, read_only)| (op, if has_mut { false } else { read_only })).collect();
         let mut variable_members: Map<OpId, (usize, DType)> = Map::default();
         let mut shader = String::new();
 
@@ -237,10 +314,42 @@ impl Kernel {
         if uses_f16 {
             shader.push_str("enable f16;\n\n");
         }
+        if needs_prmt {
+            shader.push_str(
+                "fn zyx_prmt(a: u32, b: u32, c: u32) -> u32 {\n\
+                 \x20 var out: u32 = 0u;\n\
+                 \x20 for (var i: u32 = 0u; i < 4u; i = i + 1u) {\n\
+                 \x20   let sel = (c >> (i * 4u)) & 0xfu;\n\
+                 \x20   let idx = sel & 7u;\n\
+                 \x20   let word = select(a, b, idx >= 4u);\n\
+                 \x20   let byte = (word >> ((idx & 3u) * 8u)) & 0xffu;\n\
+                 \x20   let sign = select(0u, 0xffu, (byte & 0x80u) != 0u);\n\
+                 \x20   let chosen = select(byte, sign, (sel & 8u) != 0u);\n\
+                 \x20   out = out | (chosen << (i * 8u));\n\
+                 \x20 }\n\
+                 \x20 return out;\n\
+                 }\n\n",
+            );
+        }
+        if needs_dp4a {
+            shader.push_str(
+                "fn zyx_dp4a(a: u32, b: u32, c: u32) -> u32 {\n\
+                 \x20 var sum: i32 = bitcast<i32>(c);\n\
+                 \x20 for (var i: u32 = 0u; i < 4u; i = i + 1u) {\n\
+                 \x20   let av: i32 = bitcast<i32>((a >> (i * 8u)) << 24u) >> 24;\n\
+                 \x20   let bv: i32 = bitcast<i32>((b >> (i * 8u)) << 24u) >> 24;\n\
+                 \x20   sum = sum + av * bv;\n\
+                 \x20 }\n\
+                 \x20 return bitcast<u32>(sum);\n\
+                 }\n\n",
+            );
+        }
 
         // --- Bindings ------------------------------------------------------
-        for (binding, &(op, dt, read_only)) in globals.iter().enumerate() {
-            let elem = wgsl_buffer_element(dt)?;
+        for (binding, &(op, dt, _)) in globals.iter().enumerate() {
+            let read_only = global_read_only[&op];
+            let atomic_elem = !read_only && matches!(dt, DType::Bool | DType::I8 | DType::I16 | DType::U8 | DType::U16);
+            let elem = if atomic_elem { "atomic<u32>" } else { wgsl_buffer_element(dt)? };
             let access = if read_only { "read" } else { "read_write" };
             let _ = writeln!(shader, "@group(0) @binding({binding}) var<storage, {access}> p{binding}: array<{elem}>;");
             buffer_names.insert(op, format!("p{binding}"));
@@ -293,7 +402,76 @@ impl Kernel {
             }
             let ind = "  ".repeat(depth);
             match self.ops[op_id].op {
-                Op::Source(_) | Op::GPU(_) | Op::Spirv(_) | Op::PTX(_) => {
+                Op::GPU(ref g) => match g.as_ref() {
+                    GPUOp::ShuffleXor { value, mask } => {
+                        let (dt, shape) = dtypes[&op_id].clone();
+                        let ty = wgsl_type(dt, &shape)?;
+                        let (vdt, vshape) = dtypes[&value].clone();
+                        let vty = wgsl_type(vdt, &vshape)?;
+                        let (mdt, mshape) = dtypes[&mask].clone();
+                        let mty = wgsl_type(mdt, &mshape)?;
+                        let m = as_u32(&format!("v{mask}"), &mty);
+                        let expr = format!("subgroupShuffleXor(v{value}, {m})");
+                        let expr = if ty == vty { expr } else { format!("bitcast<{ty}>({expr})") };
+                        let _ = writeln!(shader, "{ind}let v{op_id}: {ty} = {expr};");
+                    }
+                    GPUOp::Shuffle { value, lane } => {
+                        let (dt, shape) = dtypes[&op_id].clone();
+                        let ty = wgsl_type(dt, &shape)?;
+                        let (vdt, vshape) = dtypes[&value].clone();
+                        let vty = wgsl_type(vdt, &vshape)?;
+                        let (ldt, lshape) = dtypes[&lane].clone();
+                        let lty = wgsl_type(ldt, &lshape)?;
+                        let l = as_u32(&format!("v{lane}"), &lty);
+                        let expr = format!("subgroupShuffle(v{value}, {l})");
+                        let expr = if ty == vty { expr } else { format!("bitcast<{ty}>({expr})") };
+                        let _ = writeln!(shader, "{ind}let v{op_id}: {ty} = {expr};");
+                    }
+                    GPUOp::SubgroupSync => {
+                        let _ = writeln!(shader, "{ind}subgroupBarrier();");
+                    }
+                    GPUOp::LocalWorkSize(_) | GPUOp::Grid(_) | GPUOp::Params(_) => {
+                        return Err(wgsl_err("WGSL: unexpected launch descriptor in kernel body".into()));
+                    }
+                },
+                Op::PTX(ref p) => match p.as_ref() {
+                    PTXOp::Prmt { a, b, c } => {
+                        let (dt, shape) = dtypes[&op_id].clone();
+                        let ty = wgsl_type(dt, &shape)?;
+                        let word = |op: OpId, dtypes: &crate::kernel::DTypeMap| -> Result<String, BackendError> {
+                            let (wdt, wshape) = dtypes[&op].clone();
+                            let wty = wgsl_type(wdt, &wshape)?;
+                            Ok(match wty.as_str() {
+                                "u32" => format!("v{op}"),
+                                "i32" => format!("bitcast<u32>(v{op})"),
+                                _ => format!("u32(v{op})"),
+                            })
+                        };
+                        let av = word(*a, &dtypes)?;
+                        let bv = word(*b, &dtypes)?;
+                        let cv = word(*c, &dtypes)?;
+                        let _ = writeln!(shader, "{ind}let v{op_id}: {ty} = zyx_prmt({av}, {bv}, {cv});");
+                    }
+                    PTXOp::Dp4a { a, b, c } => {
+                        let (dt, shape) = dtypes[&op_id].clone();
+                        let ty = wgsl_type(dt, &shape)?;
+                        let word = |op: OpId, dtypes: &crate::kernel::DTypeMap| -> Result<String, BackendError> {
+                            let (wdt, wshape) = dtypes[&op].clone();
+                            let wty = wgsl_type(wdt, &wshape)?;
+                            Ok(match wty.as_str() {
+                                "u32" => format!("v{op}"),
+                                "i32" => format!("bitcast<u32>(v{op})"),
+                                _ => format!("u32(v{op})"),
+                            })
+                        };
+                        let av = word(*a, &dtypes)?;
+                        let bv = word(*b, &dtypes)?;
+                        let cv = word(*c, &dtypes)?;
+                        let _ = writeln!(shader, "{ind}let v{op_id}: {ty} = zyx_dp4a({av}, {bv}, {cv});");
+                    }
+                    _ => return Err(wgsl_err("WGSL: unsupported PTX op in kernel body".into())),
+                },
+                Op::Source(_) | Op::Spirv(_) => {
                     return Err(wgsl_err("WGSL: unexpected meta op in kernel body".into()));
                 }
                 Op::Unroll { .. } => {
@@ -376,7 +554,67 @@ impl Kernel {
                         let Some(name) = buffer_names.get(&src) else {
                             return Err(wgsl_err("WGSL: load from unknown variable".into()));
                         };
-                        let _ = writeln!(shader, "{ind}let v{op_id}: {ty} = {name}[v{src_idx}];");
+                        let ro = global_read_only.get(&src).copied().unwrap_or(true);
+                        let atomic_src = !ro
+                            && matches!(
+                                global_dtypes.get(&src),
+                                Some(DType::Bool | DType::I8 | DType::I16 | DType::U8 | DType::U16)
+                            );
+                        let word_at = |idx: &str| {
+                            if atomic_src {
+                                format!("atomicLoad(&{name}[{idx}])")
+                            } else {
+                                format!("{name}[{idx}]")
+                            }
+                        };
+                        let byte_word = word_at(&format!("u32(v{src_idx}) / 4u"));
+                        let byte_shift = format!("(u32(v{src_idx}) % 4u) * 8u");
+                        let half_word = word_at(&format!("u32(v{src_idx}) / 2u"));
+                        let half_shift = format!("(u32(v{src_idx}) % 2u) * 16u");
+                        match global_dtypes.get(&src) {
+                            Some(DType::Bool) => {
+                                let _ = writeln!(
+                                    shader,
+                                    "{ind}let v{op_id}: bool = ((({byte_word} >> ({byte_shift})) & 0xffu) != 0u);"
+                                );
+                            }
+                            Some(DType::I64) => {
+                                let w = word_at(&format!("2u * u32(v{src_idx})"));
+                                let _ = writeln!(shader, "{ind}let v{op_id}: {ty} = bitcast<i32>({w});");
+                            }
+                            Some(DType::U64) => {
+                                let w = word_at(&format!("2u * u32(v{src_idx})"));
+                                let _ = writeln!(shader, "{ind}let v{op_id}: {ty} = {w};");
+                            }
+                            Some(DType::U8) => {
+                                let _ = writeln!(
+                                    shader,
+                                    "{ind}let v{op_id}: {ty} = (({byte_word} >> ({byte_shift})) & 0xffu);"
+                                );
+                            }
+                            Some(DType::I8) => {
+                                let _ = writeln!(
+                                    shader,
+                                    "{ind}let b{op_id} = ({byte_word} >> ({byte_shift})) & 0xffu;\n\
+                                     {ind}let v{op_id}: {ty} = bitcast<i32>(b{op_id} << 24u) >> 24;"
+                                );
+                            }
+                            Some(DType::U16) => {
+                                let _ = writeln!(
+                                    shader,
+                                    "{ind}let v{op_id}: {ty} = (({half_word} >> ({half_shift})) & 0xffffu);"
+                                );
+                            }
+                            Some(DType::I16) => {
+                                let _ = writeln!(
+                                    shader,
+                                    "{ind}let v{op_id}: {ty} = bitcast<i32>(bitcast<u32>((({half_word} >> ({half_shift})) & 0xffffu)) << 16u) >> 16;"
+                                );
+                            }
+                            _ => {
+                                let _ = writeln!(shader, "{ind}let v{op_id}: {ty} = {name}[v{src_idx}];");
+                            }
+                        }
                     }
                 }
                 Op::Store { dst, dst_idx, src } => {
@@ -390,7 +628,83 @@ impl Kernel {
                     let Some(name) = buffer_names.get(&dst) else {
                         return Err(wgsl_err("WGSL: store to unknown variable".into()));
                     };
-                    let _ = writeln!(shader, "{ind}{name}[v{dst_idx}] = v{src};");
+                    let ind2 = format!("{ind}  ");
+                    let atomic_store = |shift: &str, word: &str, val: &str, mask: &str| -> String {
+                        format!(
+                            "{ind}let s{op_id} = ({shift});\n\
+                             {ind}var old{op_id}: u32 = atomicLoad(&{name}[{word}]);\n\
+                             {ind}loop {{\n\
+                             {ind2}let new{op_id}: u32 = (old{op_id} & ~({mask} << s{op_id})) | (({val}) << s{op_id});\n\
+                             {ind2}let r{op_id} = atomicCompareExchangeWeak(&{name}[{word}], old{op_id}, new{op_id});\n\
+                             {ind2}if r{op_id}.exchanged {{ break; }}\n\
+                             {ind2}old{op_id} = r{op_id}.old_value;\n\
+                             {ind}}}\n"
+                        )
+                    };
+                    match global_dtypes.get(&dst) {
+                        Some(DType::Bool) => {
+                            let s = atomic_store(
+                                &format!("(u32(v{dst_idx}) % 4u) * 8u"),
+                                &format!("u32(v{dst_idx}) / 4u"),
+                                &format!("select(0u, 1u, v{src})"),
+                                "0xffu",
+                            );
+                            let _ = write!(shader, "{s}");
+                        }
+                        Some(DType::I64) => {
+                            let _ = writeln!(
+                                shader,
+                                "{ind}{name}[2u * u32(v{dst_idx})] = bitcast<u32>(v{src});\n\
+                                 {ind}{name}[2u * u32(v{dst_idx}) + 1u] = select(0xffffffffu, 0u, v{src} >= 0i);"
+                            );
+                        }
+                        Some(DType::U64) => {
+                            let _ = writeln!(
+                                shader,
+                                "{ind}{name}[2u * u32(v{dst_idx})] = v{src};\n\
+                                 {ind}{name}[2u * u32(v{dst_idx}) + 1u] = 0u;"
+                            );
+                        }
+                        Some(DType::U8) => {
+                            let s = atomic_store(
+                                &format!("(u32(v{dst_idx}) % 4u) * 8u"),
+                                &format!("u32(v{dst_idx}) / 4u"),
+                                &format!("(v{src} & 0xffu)"),
+                                "0xffu",
+                            );
+                            let _ = write!(shader, "{s}");
+                        }
+                        Some(DType::I8) => {
+                            let s = atomic_store(
+                                &format!("(u32(v{dst_idx}) % 4u) * 8u"),
+                                &format!("u32(v{dst_idx}) / 4u"),
+                                &format!("(bitcast<u32>(v{src}) & 0xffu)"),
+                                "0xffu",
+                            );
+                            let _ = write!(shader, "{s}");
+                        }
+                        Some(DType::U16) => {
+                            let s = atomic_store(
+                                &format!("(u32(v{dst_idx}) % 2u) * 16u"),
+                                &format!("u32(v{dst_idx}) / 2u"),
+                                &format!("(v{src} & 0xffffu)"),
+                                "0xffffu",
+                            );
+                            let _ = write!(shader, "{s}");
+                        }
+                        Some(DType::I16) => {
+                            let s = atomic_store(
+                                &format!("(u32(v{dst_idx}) % 2u) * 16u"),
+                                &format!("u32(v{dst_idx}) / 2u"),
+                                &format!("(bitcast<u32>(v{src}) & 0xffffu)"),
+                                "0xffffu",
+                            );
+                            let _ = write!(shader, "{s}");
+                        }
+                        _ => {
+                            let _ = writeln!(shader, "{ind}{name}[v{dst_idx}] = v{src};");
+                        }
+                    }
                 }
                 Op::Cast { x, dtype: _ } => {
                     let (src_dt, src_shape) = dtypes[&x].clone();
@@ -418,6 +732,33 @@ impl Kernel {
                             typed_one(&dst_ty, dst_dt.is_float(), false),
                             typed_one(&dst_ty, dst_dt.is_float(), true)
                         )
+                    } else if matches!(src_dt, DType::U16 | DType::I16) && dst_dt == DType::F16 {
+                        let word = if src_ty == "u32" { format!("v{x}") } else { format!("bitcast<u32>(v{x})") };
+                        let _ = writeln!(
+                            shader,
+                            "{ind}let b{op_id}: f32 = unpack2x16float({word})[0];\n\
+                             {ind}let v{op_id}: {dst_ty} = f16(b{op_id});"
+                        );
+                        op_id = self.next_op(op_id);
+                        continue;
+                    } else if src_dt == DType::F16 && matches!(dst_dt, DType::U16 | DType::I16) {
+                        let _ = writeln!(
+                            shader,
+                            "{ind}let p{op_id}: u32 = pack2x16float(vec2<f32>(f32(v{x}), 0.0));\n\
+                             {ind}let v{op_id}: {dst_ty} = {};",
+                            if dst_dt == DType::U16 { format!("p{op_id}") } else { format!("bitcast<i32>(p{op_id})") }
+                        );
+                        op_id = self.next_op(op_id);
+                        continue;
+                    } else if matches!(dst_dt, DType::I8 | DType::I16 | DType::U8 | DType::U16) {
+                        let bits = if src_ty == "u32" { format!("v{x}") } else { format!("bitcast<u32>(v{x})") };
+                        match dst_dt {
+                            DType::I8 => format!("(bitcast<i32>({bits} << 24u) >> 24)"),
+                            DType::I16 => format!("(bitcast<i32>({bits} << 16u) >> 16)"),
+                            DType::U8 => format!("({bits} & 0xffu)"),
+                            DType::U16 => format!("({bits} & 0xffffu)"),
+                            _ => unreachable!(),
+                        }
                     } else {
                         format!("bitcast<{dst_ty}>(v{x})")
                     };
@@ -454,6 +795,13 @@ impl Kernel {
                     }
                     let xs = format!("v{x}");
                     let ys = format!("v{y}");
+                    let f16_round = res_dt == DType::F16
+                        && matches!(bop, BOp::Add | BOp::Sub | BOp::Mul | BOp::Div);
+                    let (xs, ys) = if f16_round {
+                        (format!("f32({xs})"), format!("f32({ys})"))
+                    } else {
+                        (xs.clone(), ys.clone())
+                    };
                     let expr = match bop {
                         BOp::Add => format!("{xs} + {ys}"),
                         BOp::Sub => format!("{xs} - {ys}"),
@@ -481,11 +829,23 @@ impl Kernel {
                             format!("{xs} {op} {amount}")
                         }
                     };
+                    let expr = if f16_round { format!("{ty}(quantizeToF16({expr}))") } else { expr };
                     let _ = writeln!(shader, "{ind}let v{op_id}: {ty} = {expr};");
                 }
                 Op::Range { axis, kind } => {
                     let (dt, shape) = dtypes[&op_id].clone();
                     let ty = wgsl_type(dt, &shape)?;
+                    if matches!(kind, RangeKind::Group(_))
+                        && axis == 0
+                        && let Some((grid_x, _)) = grid_wrap
+                    {
+                        let _ = writeln!(
+                            shader,
+                            "{ind}let v{op_id}: {ty} = {ty}(gid.x + gid.y * {grid_x}u);"
+                        );
+                        op_id = self.next_op(op_id);
+                        continue;
+                    }
                     let src = match kind {
                         RangeKind::Group(_) => "gid",
                         RangeKind::Local(_) => "lid",
@@ -555,6 +915,7 @@ impl Kernel {
             tail: OpId::NULL,
             dev: self.dev,
             dev_info: self.dev_info.clone(),
+            param_bounds: Vec::new(),
         };
         rendered.push_back(Op::GPU(Box::new(GPUOp::Params(params.into_boxed_slice()))));
         rendered.push_back(Op::GPU(Box::new(GPUOp::Grid(gws))));

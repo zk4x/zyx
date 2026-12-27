@@ -484,7 +484,7 @@ fn match_acc_loop(
             continue;
         }
         if let Op::Store { dst, .. } = kernel.at(id)
-            && is_reg_f32_scalar(kernel, *dst)
+            && matches!(kernel.at(*dst), Op::Storage { scope: MemScope::Register, .. })
             && *dst != max.max_acc
             && *dst != acc.sum_acc
         {

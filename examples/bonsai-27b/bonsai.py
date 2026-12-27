@@ -11,8 +11,9 @@ the Python-side code differs only in host type conversions (`int(...)`,
 The forward is ordinary tensor arithmetic on a `Tape`, exactly like the Rust
 example: the trace is frozen per sequence length and replayed on every later
 step. Weight tensors stay in their gguf PQ2_0 super-block form;
-`QWeight.dequantize` is part of the traced graph, so the egraph decides
-whether to fuse the dequant into the projection or materialize it.
+`QWeight.dequantize` decodes the embedding to dense floats while the
+projections use `QWeight.parts()`'s explicit `I8` code and `F32` scale in the
+grouped `I8 x I8 -> I32` form, fused into the projection by the egraph.
 
 Every dtype choice follows llama.cpp: activations, norms, conv, delta-net
 state, logits and the rotation are F32; the full-attention K/V cache is F16.
@@ -267,7 +268,11 @@ class QWeight:
 
     def dequantize(self, dtype):
         """Dequantizes to a dense `[rows, cols]` tensor of `dtype`."""
-        return self.blocks.dequantize(zyx.QDType.PQ2_0, dtype).reshape([self.rows, self.cols])
+        return self.blocks.dequantize_dense(zyx.QDType.PQ2_0, dtype).reshape([self.rows, self.cols])
+
+    def parts(self):
+        """The explicit PQ2_0 `(code: I8, scale: F32)` parts."""
+        return self.blocks.dequantize_parts(zyx.QDType.PQ2_0)
 
 
 class Ffn:
@@ -649,7 +654,7 @@ class Bonsai:
         col = Tensor.arange(0, blocks_per_row, 1).reshape([1, blocks_per_row])
         index = (row + col).reshape([padded * blocks_per_row]).cast(DType.I32)
         picked = self.emb.blocks.index_select(0, index)
-        x = picked.dequantize(zyx.QDType.PQ2_0, DType.F32).reshape([padded, cfg.hidden])
+        x = picked.dequantize_dense(zyx.QDType.PQ2_0, DType.F32).reshape([padded, cfg.hidden])
         if self.prism.is_inverse("token_embd.weight"):
             x = self.prism.inverse(x, cfg.hidden)
         x = x * valid.unsqueeze(1)
@@ -713,12 +718,34 @@ def rms_norm(x, weight, eps):
     return x_normed * weight
 
 
+def quantize_q8_1(x, k):
+    """llama.cpp's activation pre-pass: one int8 code and one f32 scale per
+    32-element group of the contraction axis."""
+    group = 32
+    groups = x.reshape([-1, k // group, group])
+    amax = groups.abs().max_keepdim([2])
+    d = (&amax / 127.0).maximum(1e-30)
+    code = (groups / d).round().cast(DType.I8).contiguous()
+    return code, d
+
+
 def linear(prism, x, w):
-    """A quantized projection: F16 operands on the tensor cores, F32 accumulator
-    and F32 result (llama.cpp's `ggml_mul_mat` contract)."""
+    """A quantized projection in the explicit grouped `I8 x I8 -> I32` form."""
     if w.folded:
         x = prism.forward(x, w.cols)
-    return x.cast(DType.F16).matmul(w.dequantize(DType.F16).t(), acc_dtype=DType.F32, out_dtype=DType.F32)
+    x_code, x_scale = quantize_q8_1(x, w.cols)
+    w_code, w_scale = w.parts()
+    group = 32
+    groups = w.cols // group
+    block_groups = PQ2_BLOCK // group
+    blocks_per_row = w.cols // PQ2_BLOCK
+    w_code = w_code.reshape([1, w.rows, groups, group])
+    w_scale = w_scale.reshape([w.rows, blocks_per_row, 1]).expand([w.rows, blocks_per_row, block_groups]).reshape([1, w.rows, groups])
+    x_code = x_code.reshape([-1, 1, groups, group])
+    x_scale = x_scale.reshape([-1, 1, groups])
+    dot = (x_code.cast(DType.I32) * w_code.cast(DType.I32)).sum_dtype([3], DType.I32)
+    scaled = dot.cast(DType.F32) * x_scale * w_scale
+    return scaled.sum_dtype([2], DType.F32)
 
 
 def linear_input(x, weight):

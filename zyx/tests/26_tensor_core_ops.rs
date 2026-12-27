@@ -16,7 +16,9 @@ use zyx::{DType, Tensor, ZyxError, kernel::Dev};
 /// The tensor-core device, or `None` where there is none (C and Host have no
 /// instructions to tile to).
 fn tensor_core_dev() -> Option<Dev> {
-    Dev::all().into_iter().find(|d| !matches!(d, Dev::C | Dev::Host))
+    Dev::all()
+        .into_iter()
+        .find(|d| !matches!(d, Dev::C | Dev::Host) && d.info().ok().is_some_and(|i| i.supports_dtype(DType::F16).any()))
 }
 
 /// f16 operands, the way the pipeline rounds them: the reference multiplies

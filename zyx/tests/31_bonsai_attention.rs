@@ -73,7 +73,9 @@ fn rope_tables(positions: i64) -> (Vec<f32>, Vec<f32>) {
 
 /// The GPU this class is measured on, or `None` on a CPU-only box.
 fn dev() -> Option<zyx::Dev> {
-    zyx::Dev::all().into_iter().find(|d| !matches!(d, zyx::Dev::C | zyx::Dev::Host))
+    zyx::Dev::all()
+        .into_iter()
+        .find(|d| !matches!(d, zyx::Dev::C | zyx::Dev::Host) && d.info().ok().is_some_and(|i| i.supports_dtype(DType::F16).any()))
 }
 
 /// Collects the autotune search's device-side measurements while it runs.

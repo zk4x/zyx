@@ -1,11 +1,15 @@
 // Copyright (C) 2025 zk4x
 // SPDX-License-Identifier: LGPL-3.0-only WITH Classpath-exception-2.0
 
-use super::{BackendError, ChunkId, ChunkPool, DeviceInfo, ErrorStatus, GwsDim, LaunchArg, MemCtx, Placement, Pool};
+use super::{
+    AllocPlan, BackendError, Cmd, ChunkId, ChunkPool, DeviceInfo, ErrorStatus, GwsDim, LaunchArg, MemCtx, Placement, Pool,
+    Shard,
+};
 use crate::{
-    DType,
+    DType, Map, Set,
     backend::{DTypeCapability, DeviceProgramId},
-    kernel::{GPUOp, Kernel, Op, ParamKind},
+    dtype::Constant,
+    kernel::{GPUOp, Kernel, Op, OpId, ParamKind},
     shape::Dim,
     slab::Slab,
 };
@@ -42,6 +46,60 @@ pub(crate) struct WgpuMemCtx {
 pub(super) fn reserved_size(bytes: usize) -> usize {
     let align = wgpu::COPY_BUFFER_ALIGNMENT as usize;
     (bytes + align - 1) / align * align
+}
+
+/// WGSL uniform member `(size, alignment)` for one scalar parameter type.
+fn uniform_scalar_layout(dt: DType) -> Result<(usize, usize), BackendError> {
+    Ok(match dt {
+        DType::Bool | DType::I8 | DType::I16 | DType::I32 | DType::I64 | DType::U8 | DType::U16 | DType::U32 | DType::U64
+        | DType::F32 => (4, 4),
+        DType::F16 => (2, 2),
+        _ => {
+            return Err(BackendError {
+                status: ErrorStatus::KernelCompilation,
+                context: format!("wgsl: {dt} has no uniform scalar type").into(),
+            });
+        }
+    })
+}
+
+/// Write one launch's scalar variable into its slot in the WGSL `Params`
+/// uniform buffer, matching the narrowed WGSL scalar types.
+fn write_uniform_arg(bytes: &mut [u8], offset: usize, dtype: DType, value: Constant) -> Result<(), BackendError> {
+    let bad = |msg: String| BackendError { status: ErrorStatus::KernelLaunch, context: msg.into() };
+    let put = |bytes: &mut [u8], raw: &[u8]| {
+        bytes[offset..offset + raw.len()].copy_from_slice(raw);
+    };
+    match dtype {
+        DType::Bool => {
+            let v = match value {
+                Constant::Bool(v) => i32::from(v),
+                other => i32::try_from(other.as_integer().ok_or_else(|| bad(format!("wgsl: bool variable {other:?}")))?)
+                    .map_err(|_| bad(format!("wgsl: bool variable {other:?}")))?,
+            };
+            put(bytes, &v.to_le_bytes());
+        }
+        DType::I8 | DType::I16 | DType::I32 | DType::I64 => {
+            let v = value.as_integer().ok_or_else(|| bad(format!("wgsl: integer variable {value:?}")))?;
+            let v = i32::try_from(v).map_err(|_| bad(format!("wgsl: variable {v} does not fit i32")))?;
+            put(bytes, &v.to_le_bytes());
+        }
+        DType::U8 | DType::U16 | DType::U32 | DType::U64 => {
+            let v = value.as_integer().ok_or_else(|| bad(format!("wgsl: unsigned variable {value:?}")))?;
+            let v = u32::try_from(v).map_err(|_| bad(format!("wgsl: variable {v} does not fit u32")))?;
+            put(bytes, &v.to_le_bytes());
+        }
+        DType::F16 => match value {
+            Constant::F16(raw) => put(bytes, &raw),
+            other => return Err(bad(format!("wgsl: f16 variable got {other:?}"))),
+        },
+        DType::F32 => match value {
+            Constant::F32(raw) => put(bytes, &raw),
+            other => return Err(bad(format!("wgsl: f32 variable got {other:?}"))),
+        },
+        _ => return Err(bad(format!("wgsl: {dtype} variable has no uniform type"))),
+    }
+    Ok(())
 }
 
 pub(super) fn alloc_buffer(ctx: &WgpuMemCtx, bytes: usize) -> Result<WGPUBuffer, BackendError> {
@@ -139,6 +197,12 @@ pub(super) struct WGPUProgram {
     pipeline: ComputePipeline,
     bind_group_layout: BindGroupLayout,
     gws: Vec<GwsDim>,
+    /// Uniform binding index for the scalar `Variable` params, if any.
+    uniform_binding: Option<u32>,
+    /// Each scalar variable's param ordinals and byte offset in the
+    /// `Params` uniform struct, in WGSL declaration order.
+    variables: Vec<(usize, DType, usize)>,
+    uniform_size: usize,
 }
 
 pub(super) fn ensure_pool_table(config: &WGPUConfig, debug_dev: bool) -> Result<Vec<Mutex<WGPUMemoryPool>>, BackendError> {
@@ -179,6 +243,12 @@ pub(super) fn ensure_pool_table(config: &WGPUConfig, debug_dev: bool) -> Result<
         if adapter.features().contains(wgpu::Features::SHADER_F16) {
             features |= wgpu::Features::SHADER_F16;
         }
+        if adapter.features().contains(wgpu::Features::SUBGROUP) {
+            features |= wgpu::Features::SUBGROUP;
+        }
+        if adapter.features().contains(wgpu::Features::SUBGROUP_BARRIER) {
+            features |= wgpu::Features::SUBGROUP_BARRIER;
+        }
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: None,
@@ -217,11 +287,6 @@ pub(super) fn ensure_pool_table(config: &WGPUConfig, debug_dev: bool) -> Result<
             ops[DType::F16 as usize] = DTypeCapability::none();
         }
         ops[DType::BF16 as usize] = DTypeCapability::none();
-        // naga validator does not support 8/16-bit integer types at all
-        ops[DType::U8 as usize] = DTypeCapability::none();
-        ops[DType::I8 as usize] = DTypeCapability::none();
-        ops[DType::U16 as usize] = DTypeCapability::none();
-        ops[DType::I16 as usize] = DTypeCapability::none();
         // WGSL has no 8-bit float type: fp8 casts are unusable.
         ops[DType::F8E4M3 as usize] = DTypeCapability::none();
         ops[DType::F8E5M2 as usize] = DTypeCapability::none();
@@ -235,7 +300,11 @@ pub(super) fn ensure_pool_table(config: &WGPUConfig, debug_dev: bool) -> Result<
         chunks: ChunkPool::new(pool_id, Arc::new(AtomicU64::new(1_000_000_000))),
         dev_info: DeviceInfo {
             compute: 1024 * 1024 * 1024 * 1024,
-            max_global_work_dims: vec![100_000; 3],
+            max_global_work_dims: vec![
+                i64::from(limits.max_compute_workgroups_per_dimension) * i64::from(limits.max_compute_workgroups_per_dimension),
+                i64::from(limits.max_compute_workgroups_per_dimension),
+                i64::from(limits.max_compute_workgroups_per_dimension),
+            ],
             max_local_threads: limits.max_compute_invocations_per_workgroup,
             max_local_work_dims: vec![
                 limits.max_compute_workgroup_size_x,
@@ -306,30 +375,27 @@ impl WGPUMemoryPool {
         self.pool_to_host_at(src, 0, dst)
     }
     pub fn pool_to_host_at(&mut self, src: ChunkId, src_offset: usize, dst: &mut [u8]) -> Result<(), BackendError> {
-        // Get the source buffer
-        assert!(src_offset + dst.len() <= self.chunks.chunks[src].bytes, "WGPU readback past source extent");
+        let n = dst.len();
+        if n == 0 {
+            return Ok(());
+        }
+        assert!(src_offset + n <= self.chunks.chunks[src].bytes, "WGPU readback past source extent");
+        let align = wgpu::COPY_BUFFER_ALIGNMENT as usize;
+        let aligned_start = src_offset / align * align;
+        let delta = src_offset - aligned_start;
+        let copy_len = reserved_size(delta + n);
         let src = &self.chunks.chunks[src].buffer.wgpu().buffer;
 
-        // Create a temporary download buffer to receive data from the GPU
         let download_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("DownloadBuffer"),
-            size: dst.len() as u64,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, // Ensure proper usage flags
+            size: copy_len as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
 
-        // Record a command to copy the data from the GPU buffer to the download buffer
         let mut encoder =
             self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("CopyBufferEncoder") });
-
-        // Copy data from the source buffer to the download buffer
-        encoder.copy_buffer_to_buffer(
-            src,
-            src_offset as u64,
-            &download_buffer,
-            0,                // Start at the beginning of the destination buffer
-            dst.len() as u64, // The number of bytes to copy
-        );
+        encoder.copy_buffer_to_buffer(src, aligned_start as u64, &download_buffer, 0, copy_len as u64);
 
         // Submit the command to the GPU
         let command_buffer = encoder.finish();
@@ -351,14 +417,9 @@ impl WGPUMemoryPool {
         let mapping_result = rx.recv().unwrap();
         mapping_result.unwrap(); // Ensure the mapping was successful
 
-        // Now that the buffer is mapped, access the mapped data (entire buffer)
         let mapped_range = download_buffer.get_mapped_range(0..download_buffer.size());
-
-        // Copy the data to the destination
-        dst.copy_from_slice(&mapped_range);
-
-        // Unmap the buffer after use. Make sure to drop the mapped view before unmapping.
-        drop(mapped_range); // This drops the mapped range to release the view before unmapping the buffer.
+        dst.copy_from_slice(&mapped_range[delta..delta + n]);
+        drop(mapped_range);
         download_buffer.unmap();
 
         Ok(())
@@ -400,13 +461,42 @@ impl WGPUDevice {
 
         let name = format!("k_lws_{}", lws.iter().map(ToString::to_string).collect::<Vec<_>>().join("_"),);
 
-        // Bind-group layout straight from the descriptor's `Params`: only
-        // buffer params bind (read-only unless `GlobalMut`); `Variable`
-        // params are push-constant/specialization traffic, not bindings.
-        let bg_layout_entries: Vec<wgpu::BindGroupLayoutEntry> = params
+        // Scalar `Variable` params: collect their param ordinals and lay out
+        // the WGSL `Params` uniform struct (scalars in declaration order).
+        let mut variables: Vec<(usize, DType, usize)> = Vec::new();
+        let mut param_index = 0usize;
+        let mut op_id = kernel.head;
+        let mut offset = 0usize;
+        let mut max_align = 1usize;
+        while !op_id.is_null() {
+            if let Op::Param { kind, dtype, .. } = kernel.ops[op_id].op {
+                if kind == ParamKind::Variable {
+                    let (size, align) = uniform_scalar_layout(dtype)?;
+                    offset = offset.div_ceil(align) * align;
+                    variables.push((param_index, dtype, offset));
+                    offset += size;
+                    max_align = max_align.max(align);
+                }
+                param_index += 1;
+            }
+            op_id = kernel.next_op(op_id);
+        }
+        let uniform_size = if variables.is_empty() {
+            0
+        } else {
+            let align = max_align.max(4);
+            offset.div_ceil(align) * align
+        };
+
+        // Bind-group layout straight from the descriptor's `Params`: buffer
+        // params bind read-only unless the kernel has any `GlobalMut`, in which
+        // case all buffers are read-write so an in-place update can alias the
+        // destination; scalar `Variable` params share one uniform buffer.
+        let has_mut = params.iter().any(|kind| *kind == ParamKind::GlobalMut);
+        let mut bg_layout_entries: Vec<wgpu::BindGroupLayoutEntry> = params
             .iter()
             .filter_map(|kind| match kind {
-                ParamKind::Global => Some(true),
+                ParamKind::Global => Some(!has_mut),
                 ParamKind::GlobalMut => Some(false),
                 ParamKind::Variable => None,
             })
@@ -422,6 +512,22 @@ impl WGPUDevice {
                 count: None,
             })
             .collect();
+        let uniform_binding = if variables.is_empty() {
+            None
+        } else {
+            let binding = u32::try_from(bg_layout_entries.len()).unwrap();
+            bg_layout_entries.push(wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    has_dynamic_offset: false,
+                    min_binding_size: std::num::NonZeroU64::new(uniform_size as u64),
+                    ty: wgpu::BufferBindingType::Uniform,
+                },
+                count: None,
+            });
+            Some(binding)
+        };
 
         let bind_group_layout =
             self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &bg_layout_entries });
@@ -442,7 +548,16 @@ impl WGPUDevice {
         });
 
         let gws = gws.to_vec();
-        let id = self.programs.push(WGPUProgram { name, shader: shader_module, pipeline, bind_group_layout, gws });
+        let id = self.programs.push(WGPUProgram {
+            name,
+            shader: shader_module,
+            pipeline,
+            bind_group_layout,
+            gws,
+            uniform_binding,
+            variables,
+            uniform_size,
+        });
 
         Ok(id)
     }
@@ -509,11 +624,19 @@ impl WGPUDevice {
         let Pool::WGPU(id) = dst_shard.pool else {
             unreachable!("WGPU copy destination pool is not WGPU")
         };
+        assert_eq!(
+            dst_shard.offset % wgpu::COPY_BUFFER_ALIGNMENT as usize,
+            0,
+            "WGPU copy destination offset is not copy-aligned"
+        );
+        let padded_len = reserved_size(n);
+        let mut padded = vec![0u8; padded_len];
+        padded[..n].copy_from_slice(stage_slice);
         let dst_pool = super::lock(self.memory_pool, pool(id)?);
         self.queue.write_buffer(
             &dst_pool.chunks.chunks[dst_shard.chunk].buffer.wgpu().buffer,
             dst_shard.offset as u64,
-            stage_slice,
+            &padded,
         );
         // Staging is caller-owned: release it through the held guard
         // (Pool::release would re-lock the held host pool).
@@ -528,7 +651,7 @@ impl WGPUDevice {
         self.flush_window()?;
         let start = Instant::now();
         let mut solo = vec![(program_id, args.to_vec())];
-        self.record_and_submit(&mut solo);
+        self.record_and_submit(&mut solo)?;
         self.device
             .poll(PollType::Wait { submission_index: None, timeout: None })
             .map_err(|e| BackendError { status: ErrorStatus::KernelSync, context: format!("wgpu poll: {e:?}").into() })?;
@@ -542,36 +665,75 @@ impl WGPUDevice {
             return Ok(());
         }
         let mut pending = std::mem::take(&mut self.pending);
-        self.record_and_submit(&mut pending);
-        Ok(())
+        self.record_and_submit(&mut pending)
+    }
+
+    /// Flushes pending launches and waits for the device to finish them.
+    pub fn synchronize(&mut self) -> Result<(), BackendError> {
+        self.flush_window()?;
+        self.device
+            .poll(PollType::Wait { submission_index: None, timeout: None })
+            .map(|_| ())
+            .map_err(|e| BackendError { status: ErrorStatus::KernelSync, context: format!("wgpu poll: {e:?}").into() })
     }
 
     /// Locks this device's pool (device → pool, never the reverse) for the
     /// buffer handles, records and submits the window.
-    fn record_and_submit(&mut self, pending: &mut Vec<(DeviceProgramId, Vec<LaunchArg>)>) {
+    fn record_and_submit(&mut self, pending: &mut Vec<(DeviceProgramId, Vec<LaunchArg>)>) -> Result<(), BackendError> {
         let Pool::WGPU(id) = self.memory_pool else {
             unreachable!("WGPU device with non-WGPU pool")
         };
         let pool_arc = pool(id).expect("flush on unavailable WGPU pool");
         let memory_pool = super::lock(self.memory_pool, &pool_arc);
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("Kernel::enqueue") });
+        let mut uniform_buffers: Vec<wgpu::Buffer> = Vec::new();
         for (program_id, args) in pending.drain(..) {
             let program = &self.programs[program_id];
-            let binds: Vec<wgpu::BindGroupEntry> = args
-                .iter()
-                .enumerate()
-                .filter_map(|(bind_id, arg)| {
-                    let LaunchArg::Buffer { chunk, .. } = arg else { return None };
-                    let buffer = &memory_pool.chunks.chunks[*chunk].buffer.wgpu().buffer;
-                    Some(wgpu::BindGroupEntry { binding: u32::try_from(bind_id).unwrap(), resource: buffer.as_entire_binding() })
-                })
-                .collect();
-
-            let set = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &program.bind_group_layout,
-                entries: &binds,
-            });
+            let set;
+            let mut uniform_keep = None;
+            {
+                let mut binds: Vec<wgpu::BindGroupEntry> = Vec::new();
+                let mut bind_id = 0u32;
+                for arg in &args {
+                    if let LaunchArg::Buffer { chunk, .. } = arg {
+                        let buffer = &memory_pool.chunks.chunks[*chunk].buffer.wgpu().buffer;
+                        binds.push(wgpu::BindGroupEntry { binding: bind_id, resource: buffer.as_entire_binding() });
+                        bind_id += 1;
+                    }
+                }
+                if let Some(binding) = program.uniform_binding {
+                    let mut bytes = vec![0u8; program.uniform_size];
+                    for &(arg_index, dtype, offset) in &program.variables {
+                        let Some(LaunchArg::Variable(value)) = args.get(arg_index) else {
+                            return Err(BackendError {
+                                status: ErrorStatus::KernelLaunch,
+                                context: format!("wgpu: uniform arg {arg_index} is not a variable").into(),
+                            });
+                        };
+                        write_uniform_arg(&mut bytes, offset, dtype, *value)?;
+                    }
+                    let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("Params"),
+                        size: program.uniform_size as u64,
+                        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    self.queue.write_buffer(&uniform, 0, &bytes);
+                    uniform_keep = Some(uniform);
+                    binds.push(wgpu::BindGroupEntry {
+                        binding,
+                        resource: uniform_keep.as_ref().unwrap().as_entire_binding(),
+                    });
+                }
+                set = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &program.bind_group_layout,
+                    entries: &binds,
+                });
+            }
+            if let Some(uniform) = uniform_keep {
+                uniform_buffers.push(uniform);
+            }
             {
                 let mut cpass = encoder
                     .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("Kernel::enqueue"), timestamp_writes: None });
@@ -595,6 +757,203 @@ impl WGPUDevice {
             }
         }
         self.queue.submit(Some(encoder.finish()));
+        drop(uniform_buffers);
+        Ok(())
+    }
+}
+
+/// A scheduled WGPU partition mirroring [`super::vulkan::VulkanPartition`]:
+/// commands plus per-def allocation plans and deaths. No worker thread — the
+/// device records every launch into its in-order micro-batch window directly.
+#[derive(Debug)]
+pub(crate) struct WGPUPartition {
+    pub(crate) cmds: Vec<Cmd>,
+    deaths: Vec<Vec<OpId>>,
+    allocs: Vec<Vec<AllocPlan>>,
+    pub(crate) dev: u16,
+}
+
+impl WGPUDevice {
+    pub(crate) fn schedule(cmds: Vec<Cmd>, outputs: &Set<OpId>, live_out: Set<OpId>, dev: u16) -> WGPUPartition {
+        let mut last_use: Map<OpId, usize> = Map::default();
+        for (idx, cmd) in cmds.iter().enumerate() {
+            for r in cmd.reads() {
+                last_use.insert(r, idx);
+            }
+        }
+        let mut pinned = outputs.clone();
+        pinned.extend(live_out);
+        let mut deaths: Vec<Vec<OpId>> = vec![Vec::new(); cmds.len()];
+        for (slot, idx) in last_use {
+            if !pinned.contains(&slot) {
+                deaths[idx].push(slot);
+            }
+        }
+        let mut parent: Map<OpId, OpId> = Map::default();
+        let canon = |mut slot: OpId, parent: &Map<OpId, OpId>| -> OpId {
+            while let Some(&p) = parent.get(&slot) {
+                slot = p;
+            }
+            slot
+        };
+        let mut spec: Map<OpId, (DType, Vec<OpId>)> = Map::default();
+        let mut paired: Set<OpId> = Set::default();
+        let mut allocs: Vec<Vec<AllocPlan>> = Vec::with_capacity(cmds.len());
+        for (idx, cmd) in cmds.iter().enumerate() {
+            match cmd {
+                Cmd::Launch { outputs: defs, .. } => {
+                    let mut plans: Vec<AllocPlan> = Vec::with_capacity(defs.len());
+                    for (slot, dtype, dims) in defs {
+                        let mut reuse = None;
+                        for dead_list in deaths.iter().take(idx) {
+                            for dead in dead_list {
+                                if paired.contains(dead) {
+                                    continue;
+                                }
+                                if spec.get(dead).is_some_and(|s| s.0 == *dtype && s.1 == *dims) {
+                                    reuse = Some(*dead);
+                                    break;
+                                }
+                            }
+                            if reuse.is_some() {
+                                break;
+                            }
+                        }
+                        if let Some(dead) = reuse {
+                            paired.insert(dead);
+                            plans.push(AllocPlan::Reuse(dead));
+                        } else {
+                            plans.push(AllocPlan::Fresh);
+                        }
+                        spec.insert(*slot, (*dtype, dims.clone()));
+                    }
+                    allocs.push(plans);
+                }
+                Cmd::Alias { class, to } => {
+                    let root = canon(*to, &parent);
+                    parent.insert(*class, root);
+                    allocs.push(Vec::new());
+                }
+                Cmd::Copy { .. } => unreachable!("copies are Copy partitions, never device runs"),
+            }
+        }
+        WGPUPartition { cmds, deaths, allocs, dev }
+    }
+}
+
+impl WGPUPartition {
+    pub(crate) fn replay(
+        &self,
+        dev: &mut WGPUDevice,
+        resolved: &mut Map<OpId, Arc<Placement>>,
+        vars: &Map<OpId, Constant>,
+        dims: &Map<OpId, Dim>,
+    ) -> Result<Vec<Arc<Placement>>, BackendError> {
+        let my_pool = dev.memory_pool;
+        let Pool::WGPU(pool_id) = my_pool else {
+            unreachable!("WGPU device with non-WGPU pool")
+        };
+        let mut slot_chunk: Map<OpId, (ChunkId, usize, usize)> = Map::default();
+        for (slot, placement) in resolved.iter() {
+            if let Some(shard) = placement.shards.iter().find(|s| s.pool == my_pool) {
+                slot_chunk.insert(*slot, (shard.chunk, shard.offset, shard.len));
+            }
+        }
+        let mut fresh: Map<OpId, usize> = Map::default();
+        let mut stashed: Map<OpId, (ChunkId, usize, usize)> = Map::default();
+        let dims_map: Map<OpId, Dim> = dims.iter().map(|(s, d)| (*s, *d)).collect();
+        debug_assert_eq!(self.cmds.len(), self.allocs.len(), "replay alloc plan length mismatch");
+        debug_assert_eq!(self.cmds.len(), self.deaths.len(), "replay death length mismatch");
+        for (idx, cmd) in self.cmds.iter().enumerate() {
+            match cmd {
+                Cmd::Launch { program, args, outputs } => {
+                    for ((slot, dtype, out_dims), plan) in outputs.iter().zip(self.allocs[idx].iter()) {
+                        if slot_chunk.contains_key(slot) {
+                            continue;
+                        }
+                        let chunk = match plan {
+                            AllocPlan::Reuse(dead) => stashed.remove(dead),
+                            AllocPlan::Fresh => None,
+                        };
+                        let (chunk_id, offset, len) = match chunk {
+                            Some(region) => region,
+                            None => {
+                                let el = Dim::from(dtype.bit_size() / 8);
+                                let bytes = out_dims.iter().map(|d| dims_map[d]).fold(el, |a, b| a * b);
+                                if bytes < 0 {
+                                    return Err(BackendError {
+                                        status: ErrorStatus::MemoryAllocation,
+                                        context: format!("replay allocated negative bytes for {slot:?}").into(),
+                                    });
+                                }
+                                let id = super::lock(my_pool, pool(pool_id)?).allocate(bytes)?;
+                                (id, 0, bytes as usize)
+                            }
+                        };
+                        slot_chunk.insert(*slot, (chunk_id, offset, len));
+                        fresh.insert(*slot, len);
+                    }
+                    let mut launch_args: Vec<LaunchArg> = Vec::with_capacity(args.len());
+                    for slot in args {
+                        if let Some((chunk, offset, len)) = slot_chunk.get(slot) {
+                            launch_args.push(LaunchArg::Buffer { chunk: *chunk, offset: *offset, len: *len });
+                        } else if let Some(c) = vars.get(slot) {
+                            launch_args.push(LaunchArg::Variable(*c));
+                        } else {
+                            return Err(BackendError {
+                                status: ErrorStatus::KernelLaunch,
+                                context: format!("replay: launch slot {slot:?} is neither placed nor bound").into(),
+                            });
+                        }
+                    }
+                    debug_assert!(
+                        dev.programs.contains_id(program.program_id),
+                        "replay: launch of unknown program"
+                    );
+                    dev.pending.push((program.program_id, launch_args));
+                }
+                Cmd::Alias { class, to } => {
+                    let region = *slot_chunk.get(to).ok_or_else(|| BackendError {
+                        status: ErrorStatus::KernelLaunch,
+                        context: format!("replay: alias target {to:?} is unplaced").into(),
+                    })?;
+                    slot_chunk.insert(*class, region);
+                }
+                Cmd::Copy { .. } => unreachable!("copies are Copy partitions, never device runs"),
+            }
+            for dead in &self.deaths[idx] {
+                if let Some(region) = slot_chunk.remove(dead)
+                    && fresh.contains_key(dead)
+                    && !stashed.values().any(|&c| c == region)
+                {
+                    stashed.insert(*dead, region);
+                }
+            }
+        }
+        if self.cmds.iter().any(|cmd| matches!(cmd, Cmd::Launch { .. })) {
+            dev.flush_window()?;
+        }
+        for (slot, len) in fresh.iter() {
+            if let Some((chunk, offset, _)) = slot_chunk.get(slot) {
+                resolved.insert(
+                    *slot,
+                    Arc::new(Placement { shards: vec![Shard { pool: my_pool, chunk: *chunk, offset: *offset, len: *len }] }),
+                );
+            }
+        }
+        let mut dead_placements: Vec<Arc<Placement>> = Vec::new();
+        for dead in self.deaths.iter().flatten() {
+            if let Some(placement) = resolved.remove(dead) {
+                dead_placements.push(placement);
+            }
+        }
+        if !stashed.is_empty() {
+            let mut pool_guard = super::lock(my_pool, pool(pool_id)?);
+            for (_, (chunk, _, _)) in stashed.drain() {
+                pool_guard.release(chunk);
+            }
+        }
+        Ok(dead_placements)
     }
 }
 

@@ -1,19 +1,18 @@
 // Copyright (C) 2025 zk4x
 // SPDX-License-Identifier: LGPL-3.0-only WITH Classpath-exception-2.0
 
-//! The qwen35 projection GEMMs with the PQ2_0 dequant fused into them, split by
-//! phase: `prefill_gemm` is the prefill sequence length, `decode_gemm` is a
-//! single token plus the lm_head.
+//! The qwen35 projection GEMMs in the explicit grouped `I8 x I8 -> I32` form,
+//! split by phase: `prefill_gemm` is the prefill sequence length, `decode_gemm`
+//! is a single token plus the lm_head.
 //!
 //! One bench entry per phase, all ten projections of the two block types and
 //! the output projection: this is the graph the port builds — the activation's
 //! `q8_1` quantize ([`quantize_q8_1`], llama.cpp's `quantize_q8_1` pre-pass)
-//! and `QWeight.dequantize` are part of the traced step — so the measured
-//! kernel is the one the model runs. Weights are `[rows*cols/128, 34]` U8
+//! and the weight's `dequantize_parts` are part of the traced step, and the
+//! contraction sums `I8 * I8` to `I32` per 32-wide group before applying both
+//! scales and summing the groups. Weights are `[rows*cols/128, 34]` U8
 //! super-blocks, the checkpoint's own layout; the activation is f32 and is
-//! quantized to its int8 code and per-group scale inside the traced step, so
-//! the product is an int8 code times an f16 scale on the tensor core's int8
-//! cell, as llama.cpp's `mul_mat` runs it.
+//! quantized to its int8 code and per-group scale inside the traced step.
 //!
 //! Each projection is traced on its own [`Tape`], promoted exactly like the
 //! port's `forward`: the activation and the weight blocks are tape leaves and
@@ -55,7 +54,7 @@ pub fn decode_gemm() -> Result<(), ZyxError> {
 }
 
 /// A PQ2_0 weight on `dev`: raw `[rows*cols/128, 34]` U8 super-blocks, exactly
-/// the shape the checkpoint stores and `QWeight.dequantize` consumes.
+/// the shape the checkpoint stores and `dequantize_parts` consumes.
 fn pq2(dev: Dev, rows: i64, cols: i64) -> Result<Tensor, ZyxError> {
     Tensor::rand([rows * cols / PQ2_BLOCK, PQ2_ROW], DType::U8)?.to(dev)
 }
@@ -72,7 +71,7 @@ fn quantize_q8_1(x: &Tensor, k: i64) -> Result<(Tensor, Tensor), ZyxError> {
     let groups = x.reshape([-1i64, k / GROUP, GROUP])?;
     let amax = groups.abs().max_keepdim([2])?;
     let d = (&amax / 127f32).maximum(1e-30f32)?;
-    let code = (groups / d.clone()).round().cast(DType::I8);
+    let code = (groups / d.clone()).round().cast(DType::I8).contiguous()?;
     Ok((code, d))
 }
 
@@ -86,13 +85,21 @@ fn gemms(sizes: &[i64]) -> Result<(), ZyxError> {
             eprintln!("[mark] {name}: built");
             println!("qwen matmul {name} [{seq}x{k}]x[{k}x{n}]");
             // One tape per timed kernel: leaves promoted as the port promotes
-            // them, the quantize and the weight's dequantize traced ops, then
-            // realized.
+            // them, the activation quantize, the weight's explicit parts and
+            // the grouped I8 x I8 -> I32 contract traced, then realized.
             let tape = Tape::new([&x, &w])?;
-            let (code, d) = quantize_q8_1(&x, k)?;
-            let x = (code * d).reshape([-1i64, k])?;
-            let w = w.dequantize(QDType::PQ2_0, DType::F32)?.reshape([n, k])?;
-            let out = x.dot_dtype_output(w.t(), DType::F32, DType::F32)?;
+            let (x_code, x_scale) = quantize_q8_1(&x, k)?;
+            let (w_code, w_scale) = w.dequantize_parts(QDType::PQ2_0)?;
+            let groups = k / 32;
+            let w_code = w_code.reshape([1i64, n, groups, 32i64])?;
+            let w_scale = w_scale
+                .reshape([n, k / PQ2_BLOCK, 1i64])?
+                .expand([n, k / PQ2_BLOCK, PQ2_BLOCK / 32])?
+                .reshape([1i64, n, groups])?;
+            let x_code = x_code.reshape([-1i64, 1i64, groups, 32i64])?;
+            let x_scale = x_scale.reshape([-1i64, 1i64, groups])?;
+            let dot = (x_code.cast(DType::I32) * w_code.cast(DType::I32)).sum_dtype([3], DType::I32)?;
+            let out = (dot.cast(DType::F32) * x_scale * w_scale).sum_dtype([2], DType::F32)?;
             tape.realize([&out])?;
             eprintln!("[mark] {name}: ran");
         }
@@ -107,12 +114,18 @@ fn lm_head() -> Result<(), ZyxError> {
     let w = pq2(dev, VOCAB, HIDDEN)?;
     println!("qwen matmul lm_head [1x{HIDDEN}]x[{HIDDEN}x{VOCAB}]");
     let tape = Tape::new([&x, &w])?;
-    let (code, d) = quantize_q8_1(&x, HIDDEN)?;
-    let x = (code * d).reshape([-1i64, HIDDEN])?;
-    let w = w
-        .dequantize(QDType::PQ2_0, DType::F32)?
-        .reshape([VOCAB, HIDDEN])?;
-    let out = x.dot_dtype_output(w.t(), DType::F32, DType::F32)?;
+    let (x_code, x_scale) = quantize_q8_1(&x, HIDDEN)?;
+    let (w_code, w_scale) = w.dequantize_parts(QDType::PQ2_0)?;
+    let groups = HIDDEN / 32;
+    let w_code = w_code.reshape([1i64, VOCAB, groups, 32i64])?;
+    let w_scale = w_scale
+        .reshape([VOCAB, HIDDEN / PQ2_BLOCK, 1i64])?
+        .expand([VOCAB, HIDDEN / PQ2_BLOCK, PQ2_BLOCK / 32])?
+        .reshape([1i64, VOCAB, groups])?;
+    let x_code = x_code.reshape([-1i64, 1i64, groups, 32i64])?;
+    let x_scale = x_scale.reshape([-1i64, 1i64, groups])?;
+    let dot = (x_code.cast(DType::I32) * w_code.cast(DType::I32)).sum_dtype([3], DType::I32)?;
+    let out = (dot.cast(DType::F32) * x_scale * w_scale).sum_dtype([2], DType::F32)?;
     tape.realize([&out])?;
     Ok(())
 }

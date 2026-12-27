@@ -2147,53 +2147,37 @@ impl Kernel {
 fn cast_op(src: DType, dst: DType) -> Result<OpCode, BackendError> {
     use DType::*;
     use OpCode::*;
-    Ok(match (src, dst) {
-        (BF16, F32) | (F16, F32) | (F32, F64) | (F16, F64) | (BF16, F64) | (F32, F16) | (F64, F16) | (F64, F32) => OpFConvert,
-        (I8, I32)
-        | (I16, I32)
-        | (I32, I64)
-        | (I8, I64)
-        | (I16, I64)
-        | (I32, I8)
-        | (I64, I8)
-        | (I32, I16)
-        | (I64, I16)
-        | (I64, I32) => OpSConvert,
-        (U8, U32)
-        | (U16, U32)
-        | (U32, U64)
-        | (U8, U64)
-        | (U16, U64)
-        | (U32, U8)
-        | (U64, U8)
-        | (U32, U16)
-        | (U64, U16)
-        | (U64, U32) => OpUConvert,
-        (F32, I32) | (F64, I32) | (F32, I64) | (F64, I64) | (F16, I32) | (F16, I64) => OpConvertFToS,
-        (F32, U32) | (F64, U32) | (F32, U64) | (F64, U64) | (F16, U32) | (F16, U64) => OpConvertFToU,
-        (I32, F32) | (I64, F32) | (I32, F64) | (I64, F64) | (I32, F16) | (I64, F16) => OpConvertSToF,
-        (U32, F32) | (U64, F32) | (U32, F64) | (U64, F64) | (U32, F16) | (U64, F16) => OpConvertUToF,
-        (Bool, I32) | (Bool, U32) | (I32, Bool) | (U32, Bool) => OpBitcast,
-        _ if src == DType::Bool || dst == DType::Bool => {
-            return Err(BackendError {
+    if src == Bool || dst == Bool {
+        return match (src, dst) {
+            (Bool, I32) | (Bool, U32) | (I32, Bool) | (U32, Bool) => Ok(OpBitcast),
+            _ => Err(BackendError {
                 status: ErrorStatus::KernelCompilation,
                 context: format!("Bool cast not handled upstream: {src:?} -> {dst:?}").into(),
-            });
-        }
-        _ => {
-            if bit_size(src) == bit_size(dst) {
-                OpBitcast
-            } else if dst.is_float() {
-                OpFConvert
-            } else if dst.is_int() || dst.is_uint() {
-                // Integer width conversion keeps the source's signedness: an
-                // unsigned value zero-extends (OpSConvert would sign-extend a
-                // u16 bit pattern such as 0xFFFF to -1).
-                if src.is_uint() { OpUConvert } else { OpSConvert }
-            } else {
-                OpUConvert
-            }
-        }
+            }),
+        };
+    }
+    if dst.is_float() {
+        return Ok(if src.is_float() {
+            OpFConvert
+        } else if src.is_uint() {
+            OpConvertUToF
+        } else {
+            OpConvertSToF
+        });
+    }
+    if dst.is_int() || dst.is_uint() {
+        return Ok(if src.is_float() {
+            if dst.is_uint() { OpConvertFToU } else { OpConvertFToS }
+        } else if src.is_uint() {
+            OpUConvert
+        } else {
+            OpSConvert
+        });
+    }
+    Ok(if bit_size(src) == bit_size(dst) {
+        OpBitcast
+    } else {
+        OpUConvert
     })
 }
 

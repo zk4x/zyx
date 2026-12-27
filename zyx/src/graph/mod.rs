@@ -19,6 +19,7 @@ mod attention;
 mod autograd;
 mod graph;
 mod kernelizer;
+mod quantize;
 mod softmax;
 
 pub(crate) use graph::{Graph, GraphId, GraphKind, Leaf, OpNode};

@@ -106,7 +106,16 @@ pub(super) fn copy(src: &Placement, dst: &Placement, bytes: Dim) -> Result<(), B
             todo!("host copy from {:?}", src_shard.pool)
         }
         #[cfg(feature = "wgpu")]
-        Pool::WGPU(_) => todo!("host copy from {:?}", src_shard.pool),
+        Pool::WGPU(id) => {
+            super::wgpu::flush_pending(id)?;
+            let wgpu = super::wgpu::pool(id)?;
+            let mut wp = super::lock(src_shard.pool, wgpu);
+            wp.pool_to_host_at(
+                src_shard.chunk,
+                src_shard.offset,
+                unsafe { std::slice::from_raw_parts_mut(dst_ptr, bytes as usize) },
+            )?;
+        }
     }
     Ok(())
 }

@@ -62,8 +62,12 @@ block of the phase costs in its matmuls.
 
 Framework note: the llama.cpp and torch rows rely on CUDA/cuBLAS (llama.cpp
 through its ggml-cuda backend); the `examples/llama` zyx release binary is
-**9.9 MB** and links neither `libcuda` nor cuBLAS, loading the CUDA driver
-through `libloading` and generating/autotuning its own kernels.
+**9.9 MB** and links neither `libcuda` nor cuBLAS. Its default path needs only
+the NVIDIA driver: codegen emits PTX, which `libloading` loads through
+`libcuda`, and zyx generates and autotunes its own kernels without cuBLAS,
+cuDART, or NVRTC (NVRTC is only used by the opt-in `ZYX_CUDAC=1` CUDA C path).
+The one-time cold-cache emit/compile/autotune takes minutes — less than
+downloading the CUDA toolkit — and is outside the measured steady-state replay.
 
 Two numbers per row, because the two phases stress different limits:
 

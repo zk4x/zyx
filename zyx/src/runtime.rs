@@ -20,6 +20,9 @@ use crate::{
     tensor::TensorId,
 };
 
+#[cfg(feature = "viz")]
+use crate::viz::Viz;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResolvedDim {
     Static(Dim),
@@ -2033,6 +2036,7 @@ impl Runtime {
         kz.fuse_softmax();
         kz.fuse_attention();
         kz.fuse_rmsnorm();
+        kz.fuse_quantize();
 
         let kids: Vec<JitKernelId> = kz.jit_kernels.iter().map(|(kid, _)| kid).collect();
         for kid in kids.iter().copied() {

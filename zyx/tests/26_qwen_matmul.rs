@@ -1,49 +1,42 @@
 // Copyright (C) 2025 zk4x
 // SPDX-License-Identifier: LGPL-3.0-only WITH Classpath-exception-2.0
 
-//! qwen3.5 (Ternary-Bonsai-2-27B) `ffn_gate` prefill projection with the
-//! PQ2_0 dequant fused into the matmul, written as the *naive* custom kernel
-//! the linearizer would emit, so the tiling, the staging and the tensor-core
-//! instruction come from the optimization passes applied afterwards.
+//! qwen3.5 (Ternary-Bonsai-2-27B) `ffn_gate` prefill projection in the
+//! explicit grouped `I8 x I8 -> I32` form, written as the *naive* custom kernel
+//! the linearizer emits, so the grouped tensorization and the per-group scale
+//! epilogue come from the optimization passes applied afterwards.
 //!
 //! The entry is the prefill one: `[128 x 5120] x [5120 x 17408]`, the width
-//! `qwen prefill_gemm` measures. The weight is the checkpoint's own layout —
-//! raw `[rows*cols/128, 34]` U8 super-blocks, 2 scale bytes and 32 code bytes
-//! per 128 weights — and the kernel dequantizes every weight inline, exactly
-//! as the fused decode kernel does:
+//! `qwen prefill_gemm` measures. The contraction runs over 32-wide groups:
 //!
 //! ```text
-//! elem  = n*K + k
-//! blk   = elem / 128                 // one super-block of 128 weights
-//! off   = elem % 128
-//! word  = w16[blk*17 + 1 + off/8]    // 8 two-bit codes per u16 word
-//! code  = (word >> 2*(off%8)) & 3
-//! scale = bits(f16) w16[blk*17]      // the block's first two bytes
-//! w     = (f32(code) - 1) * scale    // then rounded to f16
-//! acc  += f32(f16(w) * f16(act[k]))
+//! for g in 0..K/32:
+//!     dot = 0                                  // I32 register
+//!     for kk in 0..32:
+//!         dot += i32(a_code[m, g*32 + kk]) * i32(w_code[n, g*32 + kk])
+//!     acc += f32(dot) * a_scale[m, g] * w_scale[n, g]   // F32 register
+//! out[m, n] = acc
 //! ```
 //!
-//! The operands are taken in the width the kernel reads them: the weight is
-//! declared `U16` (the 34-byte super-block as its 17 words) and the q8_1
-//! payload `U32` (four int8 per word). The caller supplies those views; the
-//! kernel does no implicit retyping.
+//! Both codes are stored as `I8` (the activation's `q8_1` code and PQ2_0's
+//! centered code), both scales as `F32` per 32-element group. There is no
+//! implicit retyping and no fused dequant chain: the multiply is the explicit
+//! `Cast(I32)` product the grouped matcher requires.
 //!
-//! Asserts the result against a host GEMM on the same f16 operands, the
-//! reference dequantizing the same super-block bytes, and asserts the
-//! tensorization space offers the dequant-fused form: `opt_tensorize` must be
-//! able to match a product whose multiplier is a dequant chain rather than a
-//! bare load, so the staged fill can dequantize while it cooperatively loads
-//! the weight tile into the block's shared memory.
+//! Asserts the result against a host GEMM on the same dequantized operands,
+//! the reference decoding the same super-block bytes, and asserts the
+//! tensorization space offers the grouped WMMA form: `opt_tensorize` matches
+//! the two-loop region and lowers it to two `m8n8k16` instructions per group
+//! with the per-slot `F32` scales.
 
 use zyx::kernel::autotune::BeamSearch;
 use zyx::kernel::{Dev, Kernel, MemScope};
 use zyx::{DType, Tensor, ZyxError, f16};
 
-/// The reference config in the tensorization space: the staged tile grid the
-/// kernel is compared against, the way the llama test names the cuBLAS shape.
-/// `opt_tensorize` lists the kernel's own region first, then one block per tile
-/// grid in each operand orientation.
-const REFERENCE_TILE: u64 = 502;
+/// The reference grouped config: the `128x128` output block (`mt = 16, nt =
+/// 16`), a `128`-wide K chunk (four 32-wide groups, `kg = 4`), staged with the
+/// swizzled row layout at the `4x2` warp grid.
+const REFERENCE_TILE: u64 = 68;
 
 /// Prefill width: the padded sequence length of a prefill chunk.
 const M: i64 = 128;
@@ -60,104 +53,86 @@ const QG: i64 = 32;
 /// Activation groups per row (`K / QG`).
 const KGROUP: i64 = K / QG;
 
+/// The naive explicit grouped kernel the linearizer emits for the projection:
+/// two output ranges, an outer loop over the 32-wide groups, an inner `I8 x
+/// I8 -> I32` dot loop, per-group `F32` scales, an outer `F32` accumulator and
+/// one final store.
+fn grouped_gemm(dev: Dev) -> Kernel {
+    let mut k = Kernel::new(dev);
+    let a_code = k.param(DType::I8);
+    let a_scale = k.param(DType::F32);
+    let b_code = k.param(DType::I8);
+    let b_scale = k.param(DType::F32);
+    let c = k.param_mut(DType::F32);
+    let m = k.group_range(0, M);
+    let n = k.group_range(1, N);
+    let out = k.storage(DType::F32, MemScope::Register, 1);
+    let zero_f = k.const_val(0.0f32);
+    k.store(out, zero_f, 0i64);
+    let dot = k.storage(DType::I32, MemScope::Register, 1);
+    let zero_i = k.const_val(0i32);
+    let ck = k.const_val(K);
+    let ckg = k.const_val(KGROUP);
+    let cqg = k.const_val(QG);
+    k.loop_over(KGROUP, |k, group| {
+        k.store(dot, zero_i, 0i64);
+        k.loop_over(QG, |k, kk| {
+            let gbase = k.mul(group, cqg);
+            let abs_k = k.add(gbase, kk);
+            let a_idx = k.mad(m, ck, abs_k);
+            let a_v = k.load(a_code, a_idx);
+            let a_i = k.cast(a_v, DType::I32);
+            let b_idx = k.mad(n, ck, abs_k);
+            let b_v = k.load(b_code, b_idx);
+            let b_i = k.cast(b_v, DType::I32);
+            let prod = k.mul(a_i, b_i);
+            let prev = k.load(dot, 0i64);
+            let sum = k.add(prod, prev);
+            k.store(dot, sum, 0i64);
+        });
+        let d = k.load(dot, 0i64);
+        let df = k.cast(d, DType::F32);
+        let sa_idx = k.mad(m, ckg, group);
+        let sb_idx = k.mad(n, ckg, group);
+        let sa = k.load(a_scale, sa_idx);
+        let sb = k.load(b_scale, sb_idx);
+        let dot_scaled = k.mul(df, sa);
+        let scaled = k.mul(dot_scaled, sb);
+        let prev = k.load(out, 0i64);
+        let sum = k.add(scaled, prev);
+        k.store(out, sum, 0i64);
+    });
+    let res = k.load(out, 0i64);
+    let c_idx = k.mad(m, N, n);
+    k.store(c, res, c_idx);
+    k.verify();
+    k
+}
+
 #[test]
 fn qwen_ffn_gate() -> Result<(), ZyxError> {
     // The optimizations read the device's warp size and budgets, so the kernel
     // is bound to a concrete device up front. Without a GPU there is no warp
     // size and no tensor core to measure: skip rather than fail.
-    let Some(dev) = Dev::all().into_iter().find(|d| !matches!(d, Dev::C | Dev::Host)) else {
+    let Some(dev) = Dev::all().into_iter().find(|d| {
+        !matches!(d, Dev::C | Dev::Host)
+            && d.info().ok().is_some_and(|i| {
+                i.tensor_cores
+                    && i.supports_dtype(DType::F16).any()
+                    && i.supports_dtype(DType::I8).any()
+                    && i.supports_dtype(DType::F32).any()
+            })
+    }) else {
         return Ok(());
     };
 
-    // ---- the naive kernel the linearizer emits -------------------------
-    // Two group ranges over the output, one accumulation loop over K, one
-    // register accumulator, one store. The weight is dequantized inline, so
-    // the product's multiplier is a chain of ops, not a load.
-    let mut k = Kernel::new(dev);
-    // The operands are taken in the width the kernel reads them: the q8_1
-    // payload as u32 words (four int8 each) and the PQ2_0 super-block as its
-    // 17 u16 words (the f16 scale, then the 32 code bytes). There is no
-    // implicit retyping — the caller supplies the word views.
-    let a8 = k.param(DType::U32);
-    let sa = k.param(DType::F32);
-    let w = k.param(DType::U16);
-    let c = k.param_mut(DType::F32);
-    let m = k.group_range(0, M);
-    let n = k.group_range(1, N);
-    let acc = k.storage(DType::F32, MemScope::Register, 1);
-    let zero = k.const_val(0.0f32);
-    k.store(acc, zero, 0i64);
-    k.loop_over(K, |k, k_loop| {
-        // The weight's element index in the [N, K] row-major projection.
-        let elem = k.mad(n, K, k_loop);
-        let blk = k.div(elem, BLOCK);
-        let off = k.mod_(elem, BLOCK);
-        // The 34-byte super-block as its 17 u16 words: word 0 is the f16
-        // scale, words 1..17 the 32 code bytes, eight 2-bit codes per word.
-        let c17 = k.const_val(17i64);
-        let wrow = k.mul(blk, c17);
-        let two = k.const_val(2i64);
-        let eight_i = k.const_val(8i64);
-        let off_word = k.div(off, eight_i);
-        let word_in_row = k.add(1i64, off_word);
-        let word_idx = k.add(wrow, word_in_row);
-        let word = k.load(w, word_idx);
-        let off_mod = k.mod_(off, eight_i);
-        let shift = k.mul(off_mod, two);
-        // The shift amount is an operand of the word's own dtype (u16), as the
-        // linearized dequant chain shifts by.
-        let shift = k.cast(shift, DType::U16);
-        let shifted = k.bit_shift_right(word, shift);
-        let mask = k.const_val(3u16);
-        let code = k.bit_and(shifted, mask);
-        // The block's scale: little-endian f16 in the super-block's first two
-        // bytes (`f16le` in the dequantize lowering), one u16 load.
-        let bits = k.load(w, wrow);
-        let scale_f16 = k.bitcast(bits, DType::F16);
-        let scale = k.cast(scale_f16, DType::F32);
-        let code_f32 = k.cast(code, DType::F32);
-        let centered = k.sub(code_f32, 1.0f32);
-        let val = k.mul(centered, scale);
-        // The projection is an f16 x f16 multiply with an f32 accumulate.
-        let val = k.cast(val, DType::F16);
-        // The activation's own q8_1 dequant: one int8 value and the scale of
-        // its 32-element group. The payload is read as u32 words, four int8
-        // each; the element's byte is the word's `elem % 4`.
-        let act_idx = k.mad(m, K, k_loop);
-        let four = k.const_val(4i64);
-        let word_i = k.div(act_idx, four);
-        let aword = k.load(a8, word_i);
-        let byte_off = k.mod_(act_idx, four);
-        let bo32 = k.cast(byte_off, DType::U32);
-        let eight_u = k.const_val(8u32);
-        let sh = k.mul(bo32, eight_u);
-        let bword = k.bit_shift_right(aword, sh);
-        let bmask = k.const_val(0xffu32);
-        let byte_bits = k.bit_and(bword, bmask);
-        let byte_u = k.cast(byte_bits, DType::U8);
-        let byte = k.bitcast(byte_u, DType::I8);
-        let byte_f = k.cast(byte, DType::F32);
-        let group = k.div(k_loop, QG);
-        let kgroup = k.const_val(KGROUP);
-        let sa_idx = k.mad(m, kgroup, group);
-        let sa_v = k.load(sa, sa_idx);
-        let act = k.mul(byte_f, sa_v);
-        let act = k.cast(act, DType::F16);
-        let prod = k.mul(val, act);
-        let prod = k.cast(prod, DType::F32);
-        let prev = k.load(acc, 0i64);
-        let sum = k.add(prod, prev);
-        k.store(acc, sum, 0i64);
-    });
-    let res = k.load(acc, 0i64);
-    let c_idx = k.mad(m, N, n);
-    k.store(c, res, c_idx);
-    k.verify();
+    let mut k = grouped_gemm(dev);
 
     // ---- the operands, and the reference they must reproduce ------------
     // Deterministic bytes on the host: the super-block layout the checkpoint
-    // stores, dequantized here with the same arithmetic the kernel runs, so a
-    // mismatch is the kernel's and not the reference's.
+    // stores, decoded into its explicit I8 code and per-group F32 scale. The
+    // scale is the block's f16 widened to f32 and repeated over its four
+    // 32-element groups.
     let blocks = usize::try_from(N * K / BLOCK).expect("block count fits usize");
     let mut raw = vec![0u8; blocks * usize::try_from(ROW).expect("row fits usize")];
     let mut state = 0x2545_f491u64;
@@ -166,8 +141,6 @@ fn qwen_ffn_gate() -> Result<(), ZyxError> {
         (state >> 33) as u8
     };
     for b in 0..blocks {
-        // A finite, non-zero scale: PQ2_0 codes only reach -1..1, so the scale
-        // is what the projection's magnitude comes from.
         let scale = 0.01f32 + (b % 97) as f32 * 0.001;
         let bits = f16::from_f32(scale).0;
         raw[b * 34] = (bits & 0xff) as u8;
@@ -176,37 +149,43 @@ fn qwen_ffn_gate() -> Result<(), ZyxError> {
             raw[b * 34 + 2 + j] = next();
         }
     }
-
-    let mut b_host = vec![0f32; usize::try_from(N * K).expect("weight fits usize")];
-    for (elem, out) in b_host.iter_mut().enumerate() {
-        let blk = elem / 128;
-        let off = elem % 128;
+    let elems = usize::try_from(N * K).expect("weight fits usize");
+    let groups_n = usize::try_from(N * KGROUP).expect("weight scales fit usize");
+    let mut w_code = vec![0i8; elems];
+    let mut w_scale = vec![0f32; groups_n];
+    let mut b_host = vec![0f32; elems];
+    for e in 0..elems {
+        let blk = e / 128;
+        let off = e % 128;
         let base = blk * 34;
         let bits = u16::from(raw[base]) | (u16::from(raw[base + 1]) << 8);
         let scale = f16(bits).to_f32();
-        let code = (raw[base + 2 + off / 4] >> (2 * (off % 4))) & 3;
-        let val = (f32::from(code) - 1.0) * scale;
-        // The kernel rounds the dequantized weight to f16 before the multiply.
-        *out = f16::from_f32(val).to_f32();
+        let code = i32::from((raw[base + 2 + off / 4] >> (2 * (off % 4))) & 3) - 1;
+        w_code[e] = code as i8;
+        w_scale[e / 32] = scale;
+        b_host[e] = code as f32 * scale;
     }
+
     // The activations, quantized to q8_1 on the host exactly as the pre-pass
-    // does (one int8 value per element, one f32 scale per 32-element group),
-    // then dequantized back: that pair is the projection's operand, so the
-    // reference multiplies what the kernel multiplies.
+    // does (one int8 value per element, one f32 scale per 32-element group).
     let a_f16: Vec<f16> = (0..usize::try_from(M * K).expect("activation fits usize"))
         .map(|i| f16::from_f32(((i as u64 * 2654435761) % 1000) as f32 / 1000.0 - 0.5))
         .collect();
-    let mut q8_host = vec![0i8; usize::try_from(M * K).expect("activation fits usize")];
-    let mut sa_host = vec![0f32; usize::try_from(M * KGROUP).expect("scales fit usize")];
+    let a_len = usize::try_from(M * K).expect("activation fits usize");
+    let sa_len = usize::try_from(M * KGROUP).expect("scales fit usize");
+    let mut q8_host = vec![0i8; a_len];
+    let mut sa_host = vec![0f32; sa_len];
+    let k_usize = usize::try_from(K).unwrap();
+    let kgroup_usize = usize::try_from(KGROUP).unwrap();
     for row in 0..usize::try_from(M).unwrap() {
-        for g in 0..usize::try_from(KGROUP).unwrap() {
-            let base = row * usize::try_from(K).unwrap() + g * 32;
+        for g in 0..kgroup_usize {
+            let base = row * k_usize + g * 32;
             let mut amax = 0f32;
             for i in 0..32 {
                 amax = amax.max(a_f16[base + i].to_f32().abs());
             }
             let scale = if amax == 0.0 { 1.0 } else { amax / 127.0 };
-            sa_host[row * usize::try_from(KGROUP).unwrap() + g] = scale;
+            sa_host[row * kgroup_usize + g] = scale;
             for i in 0..32 {
                 let v = a_f16[base + i].to_f32();
                 // `cvt.rni` (the kernel's cast) rounds ties to even.
@@ -215,20 +194,18 @@ fn qwen_ffn_gate() -> Result<(), ZyxError> {
             }
         }
     }
-    // The f16 operand the f16 form multiplies: the dequantized q8 value.
-    let a_host: Vec<f32> = (0..usize::try_from(M * K).expect("activation fits usize"))
+    let a_host: Vec<f32> = (0..a_len)
         .map(|i| {
-            let row = i / usize::try_from(K).unwrap();
-            f16::from_f32(
-                f32::from(q8_host[i]) * sa_host[row * usize::try_from(KGROUP).unwrap() + (i % usize::try_from(K).unwrap()) / 32],
-            )
-            .to_f32()
+            let row = i / k_usize;
+            let g = (i % k_usize) / 32;
+            f32::from(q8_host[i]) * sa_host[row * kgroup_usize + g]
         })
         .collect();
 
-    // `sgemm` is row-major `a @ b.T`: A is the m x k `a` (row stride k), B is
-    // k x n laid out as the row-major n x k weights (row stride 1, column
-    // stride k).
+    // `sgemm` is row-major `a @ b.T`: A is the m x k `a_host` (row stride k),
+    // B is k x n laid out as the row-major n x k weights (row stride 1, column
+    // stride k). The dequantized operands multiply to the sum of the grouped
+    // integer dots times both scales.
     let mut want = vec![0f32; usize::try_from(M * N).expect("output fits usize")];
     unsafe {
         matrixmultiply::sgemm(
@@ -250,18 +227,16 @@ fn qwen_ffn_gate() -> Result<(), ZyxError> {
     };
 
     // ---- the selected optimization -------------------------------------
-    // The tensorization space is the whole thing in one pass: for a matmul
-    // whose operands are dequant chains it holds both forms the int8-era
-    // tensor core offers — the f16 one, which evaluates each chain into an f16
-    // staged tile, and the int8 one, which stages the chains' codes with their
-    // per-32 scales — and the search decides between them. This config is the
-    // reference kernel's shape, and it must be one of the options.
+    // The tensorization space offers the grouped two-loop region as a grouped
+    // WMMA plan: one warp computes an 8x8 output tile, staging both operands'
+    // packed code words per 32-wide group and applying both per-group scales
+    // to the int32 dot before accumulating in F32.
     let t0 = std::time::Instant::now();
     let recipe = k.opt_tensorize();
     eprintln!("T opt_tensorize {} ms", t0.elapsed().as_millis());
     assert!(
         REFERENCE_TILE < recipe.nconfigs(),
-        "the tensorization space must contain the reference tile: {} configs",
+        "the tensorization space must contain the grouped WMMA plan: {} configs",
         recipe.nconfigs()
     );
     recipe.apply(&mut k, REFERENCE_TILE);
@@ -269,6 +244,22 @@ fn qwen_ffn_gate() -> Result<(), ZyxError> {
     k.default_epilogue();
     eprintln!("T epilogue {} ms", t0.elapsed().as_millis());
     k.verify();
+
+    // The lowered kernel must carry the grouped m8n8k16 form for the selected
+    // tile grid: two staged tiles, one ldmatrix per (group, fragment pair)
+    // and two WMMA instructions per (fragment, group).
+    let (mut local, mut ldmatrix, mut mma) = (0usize, 0usize, 0usize);
+    let mut op_id = k.head;
+    while !op_id.is_null() {
+        match k.at(op_id) {
+            zyx::kernel::Op::Storage { scope: MemScope::Local, .. } => local += 1,
+            zyx::kernel::Op::PTX(p) if matches!(**p, zyx::kernel::PTXOp::VLdMatrix { .. }) => ldmatrix += 1,
+            zyx::kernel::Op::Wmma { dtype: zyx::kernel::MMADType::s8_s8_s32_s32, .. } => mma += 1,
+            _ => {}
+        }
+        op_id = k.next_op(op_id);
+    }
+    assert_eq!((local, ldmatrix, mma), (2, 8, 256), "grouped tensorize must emit the 128x128x128 staged block");
 
     // ---- run -----------------------------------------------------------
     // The q8_1 pre-pass first: llama.cpp's quantizer is its own kernel, and the
@@ -289,31 +280,35 @@ fn qwen_ffn_gate() -> Result<(), ZyxError> {
             return Err(ZyxError::kernel_error(format!("q8 scale {i}: {g} != {h}").into()));
         }
     }
-    // The word views the projection takes: the q8_1 payload as u32 words (four
-    // int8 each) and the PQ2_0 super-block as 17 u16 words. The kernel does no
-    // implicit retyping, so the caller packs them here.
-    let a32: Vec<u32> =
-        q8_host.chunks_exact(4).map(|c| u32::from_le_bytes([c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8])).collect();
-    let w16: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-    let a32_t: Tensor = Tensor::from_vec(a32, [M * K / 4])?.to(dev)?;
-    let w16_t: Tensor = Tensor::from_vec(w16, [N * K / BLOCK * 17])?.to(dev)?;
+    let w_code_t: Tensor = Tensor::from_vec(w_code.clone(), [N, K])?.to(dev)?;
+    let w_scale_t: Tensor = Tensor::from_vec(w_scale.clone(), [N, KGROUP])?.to(dev)?;
     // The timing is the search's device-side measurement: one warmup and one
     // timed launch, bracketed by timing events, not host wall time around a
     // queue of launches. The values come from a copy compiled on its own.
     let scratch = Tensor::zeros([M, N], DType::F32).to(dev)?;
     let values = k.clone();
-    let (_winner, nanos) = BeamSearch::new().run([k], &[&a32_t, &sa_t, &w16_t, &scratch], &[], |_| {}, |_| 0)?;
+    let (_winner, nanos) = BeamSearch::new().run(
+        [k],
+        &[&q8_t, &sa_t, &w_code_t, &w_scale_t, &scratch],
+        &[],
+        |_| {},
+        |_| 0,
+    )?;
     let compiled = values.compile()?;
-    let out = compiled.forward(&[&a32_t, &sa_t, &w16_t], vec![[M, N]])?.pop().unwrap();
+    let out = compiled.forward(&[&q8_t, &sa_t, &w_code_t, &w_scale_t], vec![[M, N]])?.pop().unwrap();
     let got: Vec<f32> = out.try_into()?;
     let nanos = nanos as f64;
 
     let flop = 2.0 * (M * N * K) as f64;
     // The packed operands: the activations are int8 with one f32 scale per 32,
-    // the weight is read in its 34-byte blocks.
-    let bytes = (M * K) as f64 + (M * KGROUP) as f64 * 4.0 + (N * K / BLOCK * ROW) as f64 + (M * N) as f64 * 4.0;
+    // the weight is int8 with one f32 scale per 32, plus the f32 output.
+    let bytes = (M * K) as f64
+        + (M * KGROUP) as f64 * 4.0
+        + (N * K) as f64
+        + (N * KGROUP) as f64 * 4.0
+        + (M * N) as f64 * 4.0;
     println!(
-        "qwen ffn_gate {M}x{K}x{N}: {:.4} ms, {:.2} GFLOP/s, {:.1} GB/s (tensorized, dequant fused)",
+        "qwen ffn_gate {M}x{K}x{N}: {:.4} ms, {:.2} GFLOP/s, {:.1} GB/s (grouped wmma)",
         nanos * 1e-6,
         flop / nanos,
         bytes / nanos
@@ -325,12 +320,10 @@ fn qwen_ffn_gate() -> Result<(), ZyxError> {
     assert!(tflops > 17.0, "ffn_gate must clear the cold-clock floor (17 TFLOP/s), got {tflops:.2}");
 
     // ---- the kernel must reproduce the reference ------------------------
-    // The tensorized forms are not bit-identical to the scalar kernel: the f16
-    // form sums f16 products in fragment order, the int8 form sums exact
-    // integer products and scales each 32-group. Both round within an f16 ulp
-    // (a few 1e-3 of the sum of |products|), which is the bound the host GEMM
-    // below is compared at; layout, scale or index bugs are O(1), far outside
-    // it.
+    // The grouped form sums exact integer dots per 32-wide group and applies
+    // both scales in f32; the host reference uses the same integer products and
+    // scales, so the bound is the f32 rounding of the dequantized GEMM. Layout,
+    // scale, or group-index bugs are O(1), far outside it.
     let n_usize = usize::try_from(N).unwrap();
     let mut worst = (0f32, 0i64, 0i64);
     for i in 0..usize::try_from(M).unwrap() {
@@ -338,50 +331,8 @@ fn qwen_ffn_gate() -> Result<(), ZyxError> {
             let got = got[i * n_usize + j];
             let want = want[i * n_usize + j];
             let err = (got - want).abs();
-            if j < 8 && i < 8 {
-                print!("{got:>9.4}");
-            }
-            if err > worst.0 {
-                worst = (err, i as i64, j as i64);
-            }
-        }
-        if i < 8 {
-            print!("   |");
-            for j in 0..8 {
-                print!("{:>9.4}", want[i * n_usize + j]);
-            }
-            println!();
-        }
-    }
-    println!("DBG worst |err| = {:.3e} at (m={}, n={})", worst.0, worst.1, worst.2);
-    {
-        let mut bad = 0;
-        let mut rows = vec![0usize; usize::try_from(M).unwrap()];
-        let mut cols = std::collections::HashMap::new();
-        for i in 0..usize::try_from(M).unwrap() {
-            for j in 0..n_usize {
-                let got = got[i * n_usize + j];
-                let want = want[i * n_usize + j];
-                let tol = 5e-2f32.max(2e-3 * want.abs());
-                if (got - want).abs() > tol {
-                    bad += 1;
-                    rows[i] += 1;
-                    *cols.entry(j % 64).or_insert(0usize) += 1;
-                }
-            }
-        }
-        println!("DBG bad={bad} rows={:?}", rows.iter().enumerate().filter(|(_, c)| **c > 0).take(12).collect::<Vec<_>>());
-        let mut by_col: Vec<_> = cols.into_iter().collect();
-        by_col.sort_by_key(|&(c, n)| (std::cmp::Reverse(n), c));
-        println!("DBG cols(n%64)={:?}", &by_col[..by_col.len().min(10)]);
-    }
-    for i in 0..usize::try_from(M).unwrap() {
-        for j in 0..n_usize {
-            let got = got[i * n_usize + j];
-            let want = want[i * n_usize + j];
-            let err = (got - want).abs();
             let tol = 5e-2f32.max(2e-3 * want.abs());
-            if err > tol {
+            if (got - want).abs() > tol {
                 return Err(ZyxError::kernel_error(
                     format!("ffn_gate disagrees with the host GEMM at (m={i}, n={j}): {got} vs {want}, tol {tol}").into(),
                 ));
@@ -408,17 +359,12 @@ fn quantize_q8_kernel(dev: Dev) -> Kernel {
     let cg = k.const_val(QG);
     let gk = k.mul(g, cg);
     let base = k.mad(row, kg, gk);
-    // The 32 values of the group are one lane: one load, one maximum, one
-    // quantize, one store of the group's bytes. Only the bit packing that
-    // crosses lanes (in the GEMM's fill) stays serial.
     let l32 = k.unroll(1, 32);
     let vidx = k.add(base, l32);
     let raw = k.load(a, vidx);
     let vals = k.cast(raw, DType::F32);
     let av = k.abs(vals);
     let amax = k.reduce_max(av, l32);
-    // `d = amax / 127`; an all-zero group quantizes to zeros rather than to a
-    // division by zero (the same guard llama.cpp's quantizer has).
     let hundred = k.const_val(127.0f32);
     let zero = k.const_val(0f32);
     let cond = k.equal(amax, zero);

@@ -367,7 +367,7 @@ fn huber_loss_1() -> Result<(), ZyxError> {
 fn huber_loss_2() -> Result<(), ZyxError> {
     // Test huber loss with small differences (quadratic region)
     let predictions = Tensor::from([1.0f32]);
-    let targets = Tensor::from([1.5]); // Difference = 0.5 < delta (1.0)
+    let targets = Tensor::from([1.5f32]); // Difference = 0.5 < delta (1.0)
     let loss = predictions.huber_loss(&targets, 1.0f32, Reduction::Sum);
 
     // Should be quadratic: 0.5 * (1.0 - 1.5)² = 0.5 * 0.25 = 0.125
