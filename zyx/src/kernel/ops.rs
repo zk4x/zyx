@@ -254,6 +254,18 @@ pub enum Op {
         /// Index arithmetic into `dst`.
         dst_idx: OpId,
     },
+    /// Unroll lane vector: the lane constants `0..len` as a single
+    /// post-linearize value, tagged with the axis it was split from.
+    /// Produced only by `split`; devectorized into a `Stack` of consts
+    /// right before codegen. Shapes the ops it flows through: a binary
+    /// of a scalar with an unroll is a vector, unrolls of two different
+    /// axes in one expression form a tile.
+    Dim {
+        /// The `Op::Range`/`Op::Loop` axis this lane vector was split from.
+        axis: u32,
+        /// Number of lanes: the vector holds values `0..len`.
+        len: OpId,
+    },
     // Like loop, but for dimensions always executed in parallel
     /// A dimension always executed in parallel (never a trip-counted loop).
     Range {
@@ -390,19 +402,6 @@ pub enum Op {
     Detach {
         /// Value to detach from the backpropagation graph.
         x: OpId,
-    },
-
-    /// Unroll lane vector: the lane constants `0..len` as a single
-    /// post-linearize value, tagged with the axis it was split from.
-    /// Produced only by `split`; devectorized into a `Stack` of consts
-    /// right before codegen. Shapes the ops it flows through: a binary
-    /// of a scalar with an unroll is a vector, unrolls of two different
-    /// axes in one expression form a tile.
-    Unroll {
-        /// The `Op::Range`/`Op::Loop` axis this lane vector was split from.
-        axis: u32,
-        /// Number of lanes: the vector holds values `0..len`.
-        len: u16,
     },
 
     /// Program source block
@@ -1245,7 +1244,7 @@ impl Op {
             Op::PTX(_) => 39,
             // Appended past every existing discriminant: inserting an
             // in-declaration-order number would reorder existing variants.
-            Op::Unroll { .. } => 41,
+            Op::Dim { .. } => 41,
             Op::Select { .. } => 42,
             Op::Detach { .. } => 43,
         }
@@ -1315,7 +1314,7 @@ impl PartialEq for Op {
             (Op::Narrow { x: a, axis: aa, start: as_, len: al }, Op::Narrow { x: b, axis: ba, start: bs, len: bl }) => {
                 a == b && aa == ba && as_ == bs && al == bl
             }
-            (Op::Unroll { axis: aa, len: al }, Op::Unroll { axis: ba, len: bl }) => aa == ba && al == bl,
+            (Op::Dim { axis: aa, len: al }, Op::Dim { axis: ba, len: bl }) => aa == ba && al == bl,
             // Different variants are never equal (Hash carries no
             // discriminant, so cross-variant collisions land here).
             _ => false,
@@ -1425,7 +1424,7 @@ impl Hash for Op {
             }
             Op::Contiguous { x } => x.hash(state),
             Op::Detach { x } => x.hash(state),
-            Op::Unroll { axis, len } => {
+            Op::Dim { axis, len } => {
                 axis.hash(state);
                 len.hash(state);
             }
@@ -1876,11 +1875,11 @@ impl Op {
             | Op::Storage { .. }
             | Op::EndLoop
             | Op::Barrier
-            | Op::Unroll { .. }
             | Op::Source(_)
             | Op::Spirv(_)
             | Op::Kernel(_)
             | Op::Program { .. } => ParamsMut::Empty,
+            Op::Dim { len, .. } => ParamsMut::One(std::iter::once(len)),
             Op::GPU(g) => match g.as_mut() {
                 GPUOp::LocalWorkSize(_) | GPUOp::Grid(_) | GPUOp::Params(_) | GPUOp::SubgroupSync => ParamsMut::Empty,
                 GPUOp::Shuffle { value, lane } => ParamsMut::Two(std::iter::once(value).chain(std::iter::once(lane))),
@@ -2018,11 +2017,11 @@ impl Op {
             | Op::Storage { .. }
             | Op::EndLoop
             | Op::Barrier
-            | Op::Unroll { .. }
             | Op::Source(_)
             | Op::Spirv(_)
             | Op::Kernel(_)
             | Op::Program { .. } => None,
+            Op::Dim { len, .. } => [*len].get(i).copied(),
             Op::GPU(g) => match g.as_ref() {
                 GPUOp::LocalWorkSize(_) | GPUOp::Grid(_) | GPUOp::Params(_) | GPUOp::SubgroupSync => None,
                 GPUOp::Shuffle { value, lane } => [*value, *lane].get(i).copied(),
@@ -2661,8 +2660,8 @@ impl SerBin for Op {
                 29u8.ser_bin(out);
                 x.ser_bin(out);
             }
-            Op::Unroll { axis, len } => {
-                30u8.ser_bin(out);
+            Op::Dim { axis, len } => {
+                38u8.ser_bin(out);
                 axis.ser_bin(out);
                 len.ser_bin(out);
             }
@@ -2786,7 +2785,6 @@ impl DeBin for Op {
             },
             28 => Op::Contiguous { x: DeBin::de_bin(offset, bytes)? },
             29 => Op::Detach { x: DeBin::de_bin(offset, bytes)? },
-            30 => Op::Unroll { axis: DeBin::de_bin(offset, bytes)?, len: DeBin::de_bin(offset, bytes)? },
             31 => Op::Source(DeBin::de_bin(offset, bytes)?),
             32 => Op::Program {
                 inputs: DeBin::de_bin(offset, bytes)?,
@@ -2798,6 +2796,7 @@ impl DeBin for Op {
             35 => Op::GPU(DeBin::de_bin(offset, bytes)?),
             36 => Op::Spirv(DeBin::de_bin(offset, bytes)?),
             37 => Op::PTX(DeBin::de_bin(offset, bytes)?),
+            38 => Op::Dim { axis: DeBin::de_bin(offset, bytes)?, len: DeBin::de_bin(offset, bytes)? },
             _ => return Err(bad_tag(tag, *offset)),
         };
         Ok(op)

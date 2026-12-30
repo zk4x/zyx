@@ -339,7 +339,11 @@ impl Kernel {
         let lanes: Dim = self
             .iter_unordered()
             .filter_map(|(_, op)| match op {
-                Op::Unroll { len, .. } => Some(Dim::from(i64::from(*len))),
+                Op::Dim { len, .. } => Some(
+                    self.resolve_const(*len)
+                        .and_then(Constant::as_dim)
+                        .expect("local staging: Dim len must resolve to a constant"),
+                ),
                 _ => None,
             })
             .product();
@@ -507,7 +511,13 @@ impl Kernel {
                             Op::Range { kind: RangeKind::Local(len), .. } => {
                                 tile.push((var, Dim::from(len), stride));
                             }
-                            Op::Unroll { len, .. } => tile.push((var, Dim::from(len), stride)),
+                            Op::Dim { len, .. } => {
+                                let len = self
+                                    .resolve_const(len)
+                                    .and_then(Constant::as_dim)
+                                    .expect("local staging: Dim len must resolve to a constant");
+                                tile.push((var, len, stride));
+                            }
                             Op::Range { .. } | Op::Loop { .. } => fixed.push((var, stride)),
                             _ => skip = true,
                         }

@@ -39,7 +39,7 @@ impl Kernel {
         self.iter_unordered().all(|(_, op)| {
             !matches!(
                 op,
-                Op::Unroll { .. }
+                Op::Dim { .. }
                     | Op::Barrier
                     | Op::Reduce { .. }
                     | Op::Wmma { .. }
@@ -368,7 +368,11 @@ impl Kernel {
         let existing_lanes: Dim = self
             .iter_unordered()
             .filter_map(|(_, op)| match op {
-                Op::Unroll { len, .. } => Some(Dim::from(i64::from(*len))),
+                Op::Dim { len, .. } => Some(
+                    self.resolve_const(*len)
+                        .and_then(crate::dtype::Constant::as_dim)
+                        .expect("recipe: Dim len must resolve to a constant"),
+                ),
                 _ => None,
             })
             .product();
@@ -517,7 +521,7 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            let unrolled = c.iter_unordered().any(|(_, op)| matches!(op, Op::Unroll { .. }));
+            let unrolled = c.iter_unordered().any(|(_, op)| matches!(op, Op::Dim { .. }));
             let laned = c.iter_unordered().any(|(_, op)| matches!(op, Op::Range { kind: RangeKind::Local(_), .. }));
             if !unrolled && laned && locals == [Dim::from(32)] {
                 lane_only += 1;
@@ -606,7 +610,7 @@ mod tests {
         // Config 0 leaves both ranges alone: only the loop is cut.
         opt.apply(&mut k, 0);
         k.verify();
-        let unrolls = k.iter_unordered().filter(|(_, op)| matches!(op, Op::Unroll { .. })).count();
+        let unrolls = k.iter_unordered().filter(|(_, op)| matches!(op, Op::Dim { .. })).count();
         assert_eq!(unrolls, 1, "the reduce loop's lanes");
         assert!(
             k.iter_unordered().any(|(_, op)| matches!(op, Op::Reduce { .. })),
@@ -641,7 +645,7 @@ mod tests {
         // global combo of the first reduce combo is 4 * 4 - 1 = 15.
         opt.apply(&mut k, 15);
         k.verify();
-        let unrolls = k.iter_unordered().filter(|(_, op)| matches!(op, Op::Unroll { .. })).count();
+        let unrolls = k.iter_unordered().filter(|(_, op)| matches!(op, Op::Dim { .. })).count();
         assert_eq!(unrolls, 3, "the reduce loop and both output ranges");
     }
 
@@ -695,6 +699,6 @@ mod tests {
             "the shared operand is staged"
         );
         assert!(k.iter_unordered().any(|(_, op)| matches!(op, Op::Range { kind: RangeKind::Local(_), .. })));
-        assert!(k.iter_unordered().any(|(_, op)| matches!(op, Op::Unroll { .. })), "the register tile");
+        assert!(k.iter_unordered().any(|(_, op)| matches!(op, Op::Dim { .. })), "the register tile");
     }
 }

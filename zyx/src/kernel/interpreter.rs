@@ -234,10 +234,14 @@ impl Kernel {
                     .collect();
                 values.insert(id, per_thread);
             }
-            Op::Unroll { axis, len } => {
+            Op::Dim { axis, len } => {
+                let len = self
+                    .resolve_const(*len)
+                    .and_then(crate::dtype::Constant::as_dim)
+                    .expect("interpreter: Dim len must resolve to a constant");
                 let mut shape = vec![0; *axis as usize + 1];
-                shape[*axis as usize] = Dim::from(*len);
-                let data = (0..*len).map(|i| Constant::new(i as i64)).collect();
+                shape[*axis as usize] = Dim::from(len);
+                let data = (0..len).map(|i| Constant::new(i as i64)).collect();
                 values.insert(id, vec![Value { dtype: DType::I64, shape, data }; nthreads]);
             }
             Op::Binary { x, y, bop } => {

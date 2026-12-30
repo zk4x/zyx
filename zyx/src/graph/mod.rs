@@ -570,7 +570,7 @@ impl Runtime {
             | Op::Barrier
             | Op::Wmma { .. }
             | Op::TT { .. }
-            | Op::Unroll { .. } => unreachable!("shape: kernel-internal op never appears in graph classes"),
+            | Op::Dim { .. } => unreachable!("shape: kernel-internal op never appears in graph classes"),
         }
     }
 
@@ -672,7 +672,7 @@ impl Runtime {
             | Op::Barrier
             | Op::Wmma { .. }
             | Op::TT { .. }
-            | Op::Unroll { .. } => unreachable!("shape: kernel-internal op never appears in graph classes"),
+            | Op::Dim { .. } => unreachable!("shape: kernel-internal op never appears in graph classes"),
         }
     }
 
@@ -736,7 +736,7 @@ impl Runtime {
             | Op::Barrier
             | Op::Wmma { .. }
             | Op::TT { .. }
-            | Op::Unroll { .. } => unreachable!("dtype: kernel-internal op never appears in graph classes"),
+            | Op::Dim { .. } => unreachable!("dtype: kernel-internal op never appears in graph classes"),
         }
     }
 

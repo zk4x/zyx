@@ -478,7 +478,7 @@ impl Kernel {
                 Op::Source(_) | Op::Spirv(_) => {
                     return Err(wgsl_err("WGSL: unexpected meta op in kernel body".into()));
                 }
-                Op::Unroll { .. } => {
+                Op::Dim { .. } => {
                     return Err(wgsl_err("WGSL: unroll lane vector must be devectorized before codegen".into()));
                 }
                 Op::Select { cond, if_true, if_false } => {

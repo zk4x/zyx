@@ -208,9 +208,15 @@ impl Kernel {
                 if !idx.is_null()
                     && let Some(strides) = self.get_strides(idx)
                     && strides.get(&op).is_some_and(|&(_, s)| s == 32)
-                    && strides
-                        .iter()
-                        .any(|(v, &(_, s))| *v != op && s == 1 && matches!(self.ops[*v].op, Op::Unroll { len: 32, .. }))
+                    && strides.iter().any(|(v, &(_, s))| {
+                        *v != op
+                            && s == 1
+                            && matches!(
+                                self.ops[*v].op,
+                                Op::Dim { len, .. }
+                                    if self.resolve_const(len).and_then(crate::dtype::Constant::as_dim) == Some(32)
+                            )
+                    })
                 {
                     tiled = true;
                 }
@@ -300,7 +306,7 @@ impl Kernel {
             for (_, op) in self.iter_unordered() {
                 let Op::Binary { x, y, bop: BOp::Add } = *op else { continue };
                 for (scaled, lane) in [(x, y), (y, x)] {
-                    if !matches!(self.ops[lane].op, Op::Unroll { .. }) {
+                    if !matches!(self.ops[lane].op, Op::Dim { .. }) {
                         continue;
                     }
                     let Op::Binary { x: m, y: n, bop: BOp::Mul } = self.ops[scaled].op else {

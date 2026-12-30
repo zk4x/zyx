@@ -491,7 +491,7 @@ impl Runtime {
                 | Op::Barrier
                 | Op::Wmma { .. }
                 | Op::TT { .. }
-                | Op::Unroll { .. } => {
+                | Op::Dim { .. } => {
                     unreachable!("gradient runs on graph ops, never kernel-only: {:?}", self.ops[nid].op)
                 }
             }

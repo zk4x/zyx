@@ -265,10 +265,10 @@ impl Kernel {
                 if let Some(idx) = idx
                     && let Op::Binary { x, y, bop: BOp::Add } = *self.at(idx)
                 {
-                    if matches!(self.at(x), Op::Unroll { .. }) {
+                    if matches!(self.at(x), Op::Dim { .. }) {
                         lane_base.insert(probe, y);
                         skip.insert(idx);
-                    } else if matches!(self.at(y), Op::Unroll { .. }) {
+                    } else if matches!(self.at(y), Op::Dim { .. }) {
                         lane_base.insert(probe, x);
                         skip.insert(idx);
                     }
@@ -396,7 +396,7 @@ impl Kernel {
                 },
                 // An address lane the device supports: the load/store covers
                 // the lanes, so the address is the lane-0 base.
-                Op::Unroll { .. } => {
+                Op::Dim { .. } => {
                     constants.insert(op_id, Constant::new::<i64>(0));
                 }
                 // Branchless select via the ternary (see the C backend):
@@ -647,7 +647,7 @@ impl Kernel {
                     // form here (`Unroll` renders as 0, which would write lane
                     // 0 into every lane), so reject the candidate loudly
                     // instead of emitting a wrong kernel.
-                    if matches!(self.at(x), Op::Unroll { .. }) || matches!(self.at(y), Op::Unroll { .. }) {
+                    if matches!(self.at(x), Op::Dim { .. }) || matches!(self.at(y), Op::Dim { .. }) {
                         return Err(BackendError {
                             status: ErrorStatus::KernelCompilation,
                             context: format!("CUDA codegen: lane op used as a value operand of binary {op_id}").into(),

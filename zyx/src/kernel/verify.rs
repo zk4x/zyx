@@ -100,7 +100,7 @@ impl Kernel {
                     | Op::Loop { .. }
                     | Op::EndLoop
                     | Op::Index { .. }
-                    | Op::Unroll { .. }
+                    | Op::Dim { .. }
                     | Op::Barrier
                     | Op::Wmma { .. }
                     | Op::TT(_) => has_post_linearize_ops = true,
@@ -346,7 +346,7 @@ impl Kernel {
                                         if !src_seen.insert(id) {
                                             continue;
                                         }
-                                        if matches!(self.ops[id].op, Op::Unroll { .. }) {
+                                        if matches!(self.ops[id].op, Op::Dim { .. }) {
                                             src_unrolls.insert(id);
                                         }
                                         stack.extend(self.ops[id].op.parameters());
@@ -358,7 +358,7 @@ impl Kernel {
                                         if !idx_seen.insert(id) {
                                             continue;
                                         }
-                                        if matches!(self.ops[id].op, Op::Unroll { .. }) {
+                                        if matches!(self.ops[id].op, Op::Dim { .. }) {
                                             idx_unrolls.insert(id);
                                         }
                                         stack.extend(self.ops[id].op.parameters());
@@ -632,9 +632,12 @@ impl Kernel {
                 Op::Const(v) => {
                     dtypes.insert(op_id, v.dtype());
                 }
-                Op::Unroll { len, .. } => {
+                Op::Dim { len, .. } => {
                     dtypes.insert(op_id, IDX_T);
-                    debug_assert!(len > 0, "unroll with zero lanes");
+                    debug_assert!(
+                        self.resolve_const(len).and_then(Constant::as_dim).map_or(true, |len| len > 0),
+                        "unroll with zero lanes"
+                    );
                 }
                 Op::Param { dtype, kind, shape, .. } => {
                     params.insert(op_id, kind);
@@ -1053,13 +1056,18 @@ impl Kernel {
                         None => bounds.insert(op_id, (0, Dim::MAX)),
                     };
                 }
-                Op::Unroll { len, .. } => {
-                    // Lane vectors hold exactly 0..len-1; the width is an
-                    // immediate, no resolution needed. Zero lanes are
-                    // malformed — leave them unbounded (conservative)
-                    // rather than fabricate a range.
-                    if len > 0 {
-                        bounds.insert(op_id, (0, Dim::from(len - 1)));
+                Op::Dim { len, .. } => {
+                    // Lane vectors hold exactly 0..len-1. A dynamic length
+                    // still has lower bound 0; zero lanes are malformed — leave
+                    // them unbounded (conservative) rather than fabricate a range.
+                    match self.resolve_const(len).and_then(Constant::as_dim) {
+                        Some(len) if len > 0 => {
+                            bounds.insert(op_id, (0, len - 1));
+                        }
+                        Some(_) => {}
+                        None => {
+                            bounds.insert(op_id, (0, Dim::MAX));
+                        }
                     }
                 }
                 Op::TT(TTOp::Unpacr { src, .. }) => {

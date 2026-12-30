@@ -1505,7 +1505,7 @@ impl Kernel {
                     // access to emit it with. Reject the candidate rather than
                     // abort the run: the autotuner treats a failed candidate as
                     // unrenderable and keeps tuning the rest.
-                    Op::Unroll { len, .. } => {
+                    Op::Dim { len, .. } => {
                         return Err(BackendError {
                             status: ErrorStatus::KernelCompilation,
                             context: format!(

@@ -112,7 +112,7 @@ impl Kernel {
                     )
                     .unwrap();
                 }
-                Op::Unroll { axis, len } => {
+                Op::Dim { axis, len } => {
                     dtypes.insert(op_id, IDX_T);
                     let shp = self.shape_suffix(op_id, &shapes);
                     writeln!(f, "{indent}r{out_id}{grey}: {IDX_T}{shp}{reset} = {red}unroll{reset} axis{axis} lanes {len}")

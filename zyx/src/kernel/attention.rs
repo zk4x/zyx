@@ -103,7 +103,7 @@ fn match_attention(kernel: &Kernel) -> Option<AttentionMatch> {
     for op in kernel.ops_in_order() {
         match op {
             Op::Barrier
-            | Op::Unroll { .. }
+            | Op::Dim { .. }
             | Op::Storage { scope: MemScope::Local, .. }
             | Op::Range { kind: RangeKind::Local(_), .. } => return None,
             Op::Range { axis: 0, kind: RangeKind::Group(_), .. } => has_row_group = true,

@@ -479,7 +479,7 @@ impl Kernel {
                 | Op::Flip { .. }
                 | Op::Pad { .. }
                 | Op::Narrow { .. }
-                | Op::Unroll { .. } => storage,
+                | Op::Dim { .. } => storage,
                 Op::After { .. }
                 | Op::ToDevice { .. }
                 | Op::Contiguous { .. }
@@ -815,7 +815,7 @@ impl Kernel {
                     // `Op::Unroll`, otherwise drop the last dim.
                     let (dtype, mut dims) = dtypes[&x].clone();
                     match (!reduce_axis.is_null()).then(|| &self.ops[reduce_axis].op) {
-                        Some(Op::Unroll { axis, .. }) => {
+                        Some(Op::Dim { axis, .. }) => {
                             dims[*axis as usize] = 0;
                         }
                         _ => {
@@ -967,11 +967,13 @@ impl Kernel {
                         *rcs.entry(x).or_insert(0) += 1;
                     }
                 }
-                Op::Unroll { axis, len } => {
+                Op::Dim { axis, len } => {
                     // Lane dim sits in its axis slot, the rest unset.
+                    let len_dim = self.resolve_const(len).and_then(crate::dtype::Constant::as_dim).unwrap_or(-1);
                     let mut dims = vec![0; axis as usize + 1];
-                    dims[axis as usize] = len as Dim;
+                    dims[axis as usize] = len_dim;
                     dtypes.insert(op_id, (IDX_T, dims));
+                    *rcs.entry(len).or_insert(0) += 1;
                 }
                 Op::Index { vec, idx: _ } => {
                     let dtype = dtypes[&vec].0;
@@ -1080,7 +1082,7 @@ impl Kernel {
                 Op::Load { src, .. } => op_id = src,
                 Op::Copy { src, .. } => op_id = src,
                 Op::Unary { x, .. } => op_id = x,
-                Op::Unroll { .. } => return IDX_T,
+                Op::Dim { .. } => return IDX_T,
                 Op::Binary { y, bop, .. } => {
                     if bop.returns_bool() {
                         return DType::Bool;
@@ -1844,8 +1846,8 @@ impl Kernel {
                     visited.insert(op_id, vec![]);
                 }
                 // Unroll lane values: one dim of `len` lanes on `axis`.
-                Op::Unroll { axis, len } => {
-                    visited.insert(op_id, vec![self.const_idx(u32::from(len))]);
+                Op::Dim { axis, len } => {
+                    visited.insert(op_id, vec![len]);
                     axes.insert(op_id, vec![axis]);
                 }
                 Op::Param { shape, .. } => {
@@ -1976,7 +1978,7 @@ impl Kernel {
                             }
                             let node_op = self.ops[id].op.clone();
                             match node_op {
-                                Op::Unroll { axis, .. } => reduce_axes.push(axis),
+                                Op::Dim { axis, .. } => reduce_axes.push(axis),
                                 Op::Binary { x: a, y: b, .. } => {
                                     axis_stack.push(a);
                                     axis_stack.push(b);
@@ -2204,10 +2206,10 @@ impl Kernel {
                     visited.insert(id, (arena.len() as u32, 0));
                 }
                 // Only unroll sets slots: one dim of `len` lanes on `axis`.
-                Op::Unroll { axis, len } => {
+                Op::Dim { axis, len } => {
                     scratch.clear();
                     scratch.resize(axis as usize + 1, 0);
-                    scratch[axis as usize] = Dim::from(len);
+                    scratch[axis as usize] = resolve_dim(self, len);
                     let start = arena.len() as u32;
                     arena.extend_from_slice(&scratch);
                     visited.insert(id, (start, scratch.len() as u32));
@@ -2359,7 +2361,7 @@ impl Kernel {
                         scratch.clear();
                         scratch.extend_from_slice(&arena[off as usize..(off + plen) as usize]);
                         match (!reduce_axis.is_null()).then(|| &self.ops[reduce_axis].op) {
-                            Some(Op::Unroll { axis, .. }) => {
+                            Some(Op::Dim { axis, .. }) => {
                                 if scratch.len() <= *axis as usize {
                                     scratch.resize(*axis as usize + 1, 0);
                                 }
@@ -2686,16 +2688,18 @@ impl Kernel {
             // stride 1 (times the inherited scale), length is the lane
             // count; lane var scaled by a const (lane-tree terms) folds
             // the factor into the stride.
-            if let Op::Unroll { len, .. } = self.at(param) {
-                add_stride(&mut indices, param, i64::from(*len), scale);
+            if let Op::Dim { len, .. } = self.at(param) {
+                let len = self.resolve_const(*len).and_then(crate::dtype::Constant::as_dim)?;
+                add_stride(&mut indices, param, len, scale);
                 continue;
             }
             if let Op::Binary { x, y, bop: BOp::Mul } = self.at(param) {
                 match (self.at(*x), self.at(*y)) {
-                    (Op::Unroll { len, .. }, Op::Const(c)) | (Op::Const(c), Op::Unroll { len, .. }) => {
+                    (Op::Dim { len, .. }, Op::Const(c)) | (Op::Const(c), Op::Dim { len, .. }) => {
+                        let len = self.resolve_const(*len).and_then(crate::dtype::Constant::as_dim)?;
                         let k = c.as_integer()?;
-                        let lane = if matches!(self.at(*x), Op::Unroll { .. }) { *x } else { *y };
-                        add_stride(&mut indices, lane, i64::from(*len), k * scale);
+                        let lane = if matches!(self.at(*x), Op::Dim { .. }) { *x } else { *y };
+                        add_stride(&mut indices, lane, len, k * scale);
                         continue;
                     }
                     _ => {}
@@ -2756,7 +2760,7 @@ impl Kernel {
                 continue;
             }
             match self.ops[n].op {
-                Op::Unroll { .. } => return true,
+                Op::Dim { .. } => return true,
                 // A loop var is a scalar iterator, not a lane; so is a value
                 // read from a page (the gather's token).
                 Op::Const(_) | Op::Param { .. } | Op::Range { .. } | Op::Storage { .. } | Op::Loop { .. } | Op::Load { .. } => {}
@@ -2859,7 +2863,7 @@ impl Kernel {
                 // legitimate dynamic length (same as Param).
                 Op::Load { .. } => None,
                 // The unroll value op is the lane id vector — runtime data.
-                Op::Unroll { .. } => None,
+                Op::Dim { .. } => None,
                 // A lane extracted from a vector value is runtime data too.
                 Op::Index { .. } => None,
                 // A reduction is computed at launch, not folded into a length.

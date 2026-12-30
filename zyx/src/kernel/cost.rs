@@ -134,7 +134,7 @@ impl Kernel {
                 | Op::Param { .. }
                 | Op::Storage { .. }
                 | Op::Const(_)
-                | Op::Unroll { .. }
+                | Op::Dim { .. }
                 | Op::Range { .. } => true,
                 Op::Store { .. } | Op::Copy { .. } | Op::TT(_) | Op::EndLoop | Op::Barrier => false,
                 // Counted loops produce the induction value; boolean
@@ -223,7 +223,10 @@ impl Kernel {
                 .map(|p| lane_lens.get(&p).copied().unwrap_or(1))
                 .fold(1, |a, b| a.saturating_mul(b));
             let own_lanes = match *op {
-                Op::Unroll { len, .. } => i64::from(len),
+                Op::Dim { len, .. } => self
+                    .resolve_const(len)
+                    .and_then(crate::dtype::Constant::as_dim)
+                    .expect("cost: Dim len must resolve to a constant"),
                 _ => lane_mult,
             };
             lane_lens.insert(op_id, own_lanes.max(1));
@@ -255,7 +258,13 @@ impl Kernel {
                             continue;
                         }
                         match self.at(p) {
-                            Op::Unroll { len, .. } => lane_len *= u64::from(*len),
+                            Op::Dim { len, .. } => {
+                                let len = self
+                                    .resolve_const(*len)
+                                    .and_then(crate::dtype::Constant::as_dim)
+                                    .expect("cost: Dim len must resolve to a constant");
+                                lane_len *= u64::try_from(len).expect("cost: Dim len must be non-negative");
+                            }
                             Op::Binary { x, y, .. } => {
                                 stack.push(*x);
                                 stack.push(*y);
@@ -274,7 +283,7 @@ impl Kernel {
                 | Op::Storage { .. }
                 | Op::Index { .. }
                 | Op::Stack { .. }
-                | Op::Unroll { .. }
+                | Op::Dim { .. }
                 | Op::Expand { .. }
                 | Op::Permute { .. }
                 | Op::Flip { .. }
@@ -673,7 +682,13 @@ impl Kernel {
         let lane_product: u64 = self
             .iter_unordered()
             .filter_map(|(_, op)| match op {
-                Op::Unroll { len, .. } => Some(u64::from(*len)),
+                Op::Dim { len, .. } => {
+                    let len = self
+                        .resolve_const(*len)
+                        .and_then(crate::dtype::Constant::as_dim)
+                        .expect("cost: Dim len must resolve to a constant");
+                    Some(u64::try_from(len).expect("cost: Dim len must be non-negative"))
+                }
                 _ => None,
             })
             .product();

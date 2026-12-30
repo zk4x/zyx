@@ -303,7 +303,7 @@ mod tests {
         inputs: HashMap<String, Tensor>,
     ) -> Result<HashMap<String, Tensor>, ZyxError> {
         // test both simple_eval and OnnxModel give same
-        let mut inputs_clone = inputs.clone();
+        let inputs_clone = inputs.clone();
         let out_simple = simple_eval(model, inputs_clone)?;
         let onnx_model = OnnxModel::from_model(model)?;
         let out_frozen = onnx_model.run(inputs)?;

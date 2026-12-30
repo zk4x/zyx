@@ -122,7 +122,7 @@ impl Chain {
                 | Op::Range { .. }
                 | Op::Loop { .. }
                 | Op::EndLoop
-                | Op::Unroll { .. }
+                | Op::Dim { .. }
         )
     }
 
@@ -165,7 +165,7 @@ impl Chain {
                 continue;
             }
             for p in k.at(id).parameters() {
-                if matches!(k.at(p), Op::Range { .. } | Op::Loop { .. } | Op::Unroll { .. }) && p != mn && p != k_leaf {
+                if matches!(k.at(p), Op::Range { .. } | Op::Loop { .. } | Op::Dim { .. }) && p != mn && p != k_leaf {
                     return None;
                 }
             }
@@ -429,7 +429,7 @@ fn depends_on_acc(k: &Kernel, id: OpId, acc: OpId) -> bool {
         }
         match k.at(cur) {
             Op::Load { src, .. } if *src == acc => return true,
-            Op::Param { .. } | Op::Const(_) | Op::Storage { .. } | Op::Range { .. } | Op::Loop { .. } | Op::Unroll { .. } => {}
+            Op::Param { .. } | Op::Const(_) | Op::Storage { .. } | Op::Range { .. } | Op::Loop { .. } | Op::Dim { .. } => {}
             op => stack.extend(op.parameters()),
         }
     }
@@ -459,7 +459,7 @@ fn epi_tree_supported(k: &Kernel, id: OpId, acc: OpId, seen: &mut Set<OpId>, loa
             }
             epi_tree_supported(k, *src_idx, acc, seen, loads)
         }
-        Op::Const(_) | Op::Param { .. } | Op::Storage { .. } | Op::Range { .. } | Op::Unroll { .. } => true,
+        Op::Const(_) | Op::Param { .. } | Op::Storage { .. } | Op::Range { .. } | Op::Dim { .. } => true,
         Op::Cast { x, .. } | Op::Bitcast { x, .. } | Op::Unary { x, .. } | Op::Index { vec: x, .. } => {
             epi_tree_supported(k, *x, acc, seen, loads)
         }
@@ -500,7 +500,7 @@ fn clone_epi_value(
     let new = match kernel.at(id) {
         Op::Load { src, .. } if *src == acc => acc_value,
         Op::Const(_) | Op::Param { .. } | Op::Storage { .. } | Op::Range { .. } => id,
-        Op::Unroll { .. } => subs.get(&id).copied().unwrap_or(id),
+        Op::Dim { .. } => subs.get(&id).copied().unwrap_or(id),
         _ => {
             let mut op = kernel.at(id).clone();
             let params: Vec<OpId> = op.parameters().filter(|p| !p.is_null()).collect();
@@ -552,7 +552,7 @@ fn clone_expr(
     let cur = kernel.at(id).clone();
     let new = match cur {
         Op::Load { src, .. } if acc.is_some_and(|(a, _)| src == a) => acc.unwrap().1,
-        Op::Const(_) | Op::Param { .. } | Op::Storage { .. } | Op::Range { .. } | Op::Loop { .. } | Op::Unroll { .. } => id,
+        Op::Const(_) | Op::Param { .. } | Op::Storage { .. } | Op::Range { .. } | Op::Loop { .. } | Op::Dim { .. } => id,
         Op::Load { src, src_idx } => {
             let idx = clone_expr(kernel, before, src_idx, subs, acc, memo);
             kernel.insert_before(before, Op::Load { src, src_idx: idx })
@@ -584,7 +584,7 @@ fn expr_leaves(k: &Kernel, root: OpId, leaves: &mut Set<OpId>) -> bool {
             continue;
         }
         match k.at(id) {
-            Op::Const(_) | Op::Param { .. } | Op::Storage { .. } | Op::Range { .. } | Op::Loop { .. } | Op::Unroll { .. } => {
+            Op::Const(_) | Op::Param { .. } | Op::Storage { .. } | Op::Range { .. } | Op::Loop { .. } | Op::Dim { .. } => {
                 leaves.insert(id);
             }
             Op::Load { src_idx, .. } => {
@@ -1399,7 +1399,13 @@ fn coop_fill_load_with(
     let iters = outer_extent * per_row / threads;
     // The vector width is the innermost lane (axis 1: the access's own
     // elements), the step is the outer one (axis 0: copies of the access).
-    let op = Op::Unroll { axis: 1, len: u16::try_from(vec).expect("fill vector width") };
+    let vector_len = u16::try_from(vec).expect("fill vector width");
+    let vector_len = if before.is_null() {
+        kernel.const_idx(vector_len)
+    } else {
+        kernel.insert_const_idx_before(before, vector_len)
+    };
+    let op = Op::Dim { axis: 1, len: vector_len };
     let vector = if before.is_null() {
         kernel.push_back(op)
     } else {
@@ -1418,7 +1424,13 @@ fn coop_fill_load_with(
         kernel.insert_before(before, op)
     };
     let step = if iters > 1 {
-        let op = Op::Unroll { axis: 0, len: u16::try_from(iters).expect("fill step count") };
+        let step_len = u16::try_from(iters).expect("fill step count");
+        let step_len = if before.is_null() {
+            kernel.const_idx(step_len)
+        } else {
+            kernel.insert_const_idx_before(before, step_len)
+        };
+        let op = Op::Dim { axis: 0, len: step_len };
         let lanes = if before.is_null() {
             kernel.push_back(op)
         } else {
@@ -1896,7 +1908,8 @@ fn s8_fill_tile(
             (tid, None)
         }
     } else {
-        let step = kernel.insert_before(before, Op::Unroll { axis, len: u16::try_from(steps).expect("word fill step count") });
+        let step_len = kernel.insert_const_idx_before(before, u16::try_from(steps).expect("word fill step count"));
+        let step = kernel.insert_before(before, Op::Dim { axis, len: step_len });
         let th = kernel.insert_before(before, Op::Const(Constant::idx(threads)));
         let st = kernel.insert_before(before, Op::Binary { x: step, y: th, bop: BOp::Mul });
         let w = kernel.insert_before(before, Op::Binary { x: tid, y: st, bop: BOp::Add });
@@ -2262,7 +2275,8 @@ fn acc_frag_index(
     let base = kernel.insert_before(at, Op::Binary { x: base, y: tn, bop: BOp::Add });
     let sc = kernel.insert_const_idx_before(at, t.slots);
     let base = kernel.insert_before(at, Op::Binary { x: base, y: sc, bop: BOp::Mul });
-    let lanes = kernel.insert_before(at, Op::Unroll { axis: slots_axis, len: slots });
+    let slots_c = kernel.insert_const_idx_before(at, slots);
+    let lanes = kernel.insert_before(at, Op::Dim { axis: slots_axis, len: slots_c });
     kernel.insert_before(at, Op::Binary { x: base, y: lanes, bop: BOp::Add })
 }
 
@@ -2667,7 +2681,8 @@ fn gcl_fill_payload(
             (tid, None)
         }
     } else {
-        let step = kernel.insert_before(before, Op::Unroll { axis, len: u16::try_from(steps).expect("grouped fill step count") });
+        let step_len = kernel.insert_const_idx_before(before, u16::try_from(steps).expect("grouped fill step count"));
+        let step = kernel.insert_before(before, Op::Dim { axis, len: step_len });
         let th = kernel.insert_before(before, Op::Const(Constant::idx(threads)));
         let st = kernel.insert_before(before, Op::Binary { x: step, y: th, bop: BOp::Mul });
         let mut w = kernel.insert_before(before, Op::Binary { x: tid, y: st, bop: BOp::Add });
@@ -2734,8 +2749,8 @@ fn gcl_fill_scales(
             (tid, None)
         }
     } else {
-        let step =
-            kernel.insert_before(before, Op::Unroll { axis, len: u16::try_from(steps).expect("grouped scale fill step count") });
+        let step_len = kernel.insert_const_idx_before(before, u16::try_from(steps).expect("grouped scale fill step count"));
+        let step = kernel.insert_before(before, Op::Dim { axis, len: step_len });
         let th = kernel.insert_before(before, Op::Const(Constant::idx(threads)));
         let st = kernel.insert_before(before, Op::Binary { x: step, y: th, bop: BOp::Mul });
         let mut w = kernel.insert_before(before, Op::Binary { x: tid, y: st, bop: BOp::Add });
@@ -2900,8 +2915,8 @@ fn tile_to_wmma_s8_grouped_grid(
     if let Op::Storage { len: l, .. } = &mut kernel.ops[g.out_acc].op {
         *l = Dim::from(acc_len as i64);
     }
-    let clear_lane =
-        kernel.insert_before(g.out_init, Op::Unroll { axis: 0, len: u16::try_from(acc_len).expect("grouped accumulator words") });
+    let acc_len_c = kernel.insert_const_idx_before(g.out_init, u16::try_from(acc_len).expect("grouped accumulator words"));
+    let clear_lane = kernel.insert_before(g.out_init, Op::Dim { axis: 0, len: acc_len_c });
     kernel.insert_before(g.out_init, Op::Store { dst: g.out_acc, dst_idx: clear_lane, src: zero_f });
     kernel.remove_op(g.out_init);
 
@@ -3311,7 +3326,8 @@ fn tile_to_wmma_s8_grouped_grid(
     for ai in 0..mt_w {
         for bj in 0..nt_w {
             let combo = kernel.insert_before(g.g_loop, Op::Const(Constant::idx((ai * nt_w + bj) as i64)));
-            let sl = kernel.insert_before(g.g_loop, Op::Unroll { axis: 2, len: u16::try_from(slots).expect("C words") });
+            let slots_c = kernel.insert_const_idx_before(g.g_loop, u16::try_from(slots).expect("C words"));
+            let sl = kernel.insert_before(g.g_loop, Op::Dim { axis: 2, len: slots_c });
             for &store in &g.epilogue {
                 gcl_scatter(kernel, g, store, combo, sl, gid, tig2, nt_w, slots, fm, fn_, warp_off_m, warp_off_n, m_base, n_base);
             }
@@ -3368,7 +3384,8 @@ fn tile_to_wmma_s8_cell(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: b
         Op::Store { src, .. } => *src,
         _ => unreachable!("tiled tensorize: init is not a store"),
     };
-    let clear_lane = kernel.insert_before(t.init, Op::Unroll { axis: 0, len: u16::try_from(len).expect("accumulator words") });
+    let len_c = kernel.insert_const_idx_before(t.init, u16::try_from(len).expect("accumulator words"));
+    let clear_lane = kernel.insert_before(t.init, Op::Dim { axis: 0, len: len_c });
     kernel.insert_before(t.init, Op::Store { dst: t.acc, dst_idx: clear_lane, src: zero_i });
     kernel.remove_op(t.init);
 
@@ -3715,7 +3732,8 @@ fn tile_to_wmma_s8_cell(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: b
         for bj in 0..usize::try_from(nt_w).expect("n fragments") {
             let combo = kernel
                 .insert_before(t.loop_id, Op::Const(Constant::idx(i64::try_from(ai * n_bands + bj).expect("fragment lane"))));
-            let sl = kernel.insert_before(t.loop_id, Op::Unroll { axis: 2, len: u16::try_from(slots).expect("C words") });
+            let slots_c = kernel.insert_const_idx_before(t.loop_id, u16::try_from(slots).expect("C words"));
+            let sl = kernel.insert_before(t.loop_id, Op::Dim { axis: 2, len: slots_c });
             scatter_epilogue(kernel, t, combo, sl, gid, tig, nt_w, slots, fm, fn_, warp_off_m, warp_off_n);
         }
     }
@@ -3951,10 +3969,10 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
     {
         let slots: Dim = Dim::from(t.variant.c.slots.len() as i64);
         let frags = len / slots;
-        let fr =
-            kernel.insert_before(t.init, Op::Unroll { axis: 0, len: u16::try_from(frags).expect("accumulator fragment count") });
-        let sl = kernel.insert_before(t.init, Op::Unroll { axis: 1, len: u16::try_from(slots).expect("fragment slot count") });
-        let sc = kernel.insert_const_idx_before(t.init, slots);
+        let frags_c = kernel.insert_const_idx_before(t.init, u16::try_from(frags).expect("accumulator fragment count"));
+        let fr = kernel.insert_before(t.init, Op::Dim { axis: 0, len: frags_c });
+        let sc = kernel.insert_const_idx_before(t.init, u16::try_from(slots).expect("fragment slot count"));
+        let sl = kernel.insert_before(t.init, Op::Dim { axis: 1, len: sc });
         let base = kernel.insert_before(t.init, Op::Binary { x: fr, y: sc, bop: BOp::Mul });
         let idx = kernel.insert_before(t.init, Op::Binary { x: base, y: sl, bop: BOp::Add });
         kernel.insert_before(t.init, Op::Store { dst: t.acc, dst_idx: idx, src: zero });
@@ -4470,7 +4488,8 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
                 // its last K step: the steps chain through the instruction's
                 // `c`, which accumulates in place.
                 let grid = mt * nt;
-                let tl = kernel.insert_before(end, Op::Unroll { axis: 0, len: u16::try_from(grid).expect("tile count") });
+                let grid_c = kernel.insert_const_idx_before(end, u16::try_from(grid).expect("tile count"));
+                let tl = kernel.insert_before(end, Op::Dim { axis: 0, len: grid_c });
                 debug_assert!(nt.is_power_of_two(), "tile-grid lane split: n tile count is not a power of two");
                 let shift = kernel.insert_const_idx_before(end, Dim::from(nt.trailing_zeros() as i64));
                 let tml = kernel.insert_before(end, Op::Binary { x: tl, y: shift, bop: BOp::BitShiftRight });
@@ -4505,7 +4524,8 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
                 let nlanes = 2 * npairs;
                 let ab_st =
                     insert_scoped_storage(kernel, DType::U32, MemScope::Register, Dim::from((nlanes * mt * wwidth) as i64));
-                let tlane = kernel.insert_before(end, Op::Unroll { axis: 0, len: u16::try_from(mt).expect("tile count") });
+                let mt_c = kernel.insert_const_idx_before(end, u16::try_from(mt).expect("tile count"));
+                let tlane = kernel.insert_before(end, Op::Dim { axis: 0, len: mt_c });
                 // The lane's slot: its pair section, its tile, and the warp's own
                 // band. A section is the K steps its pair covers — two per
                 // `ldmatrix`, or the window's single step when it has no pair to
@@ -4531,11 +4551,13 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
                 let sect = kernel.insert_const_idx_before(end, Dim::from((mt * wwidth) as i64));
                 let ws = kernel.insert_const_idx_before(end, Dim::from(wwidth as i64));
                 let tb = kernel.insert_before(end, Op::Binary { x: tlane, y: ws, bop: BOp::Mul });
-                let wl = kernel.insert_before(end, Op::Unroll { axis: 1, len: u16::try_from(wwidth).expect("fragment width") });
+                let wwidth_c = kernel.insert_const_idx_before(end, u16::try_from(wwidth).expect("fragment width"));
+                let wl = kernel.insert_before(end, Op::Dim { axis: 1, len: wwidth_c });
                 {
                     // A: the K pairs are its outer lane, the tile grid its
                     // inner one, and its own shared section starts at zero.
-                    let ap = kernel.insert_before(end, Op::Unroll { axis: 3, len: u16::try_from(npairs).expect("A pair lane") });
+                    let npairs_c = kernel.insert_const_idx_before(end, u16::try_from(npairs).expect("A pair lane"));
+                    let ap = kernel.insert_before(end, Op::Dim { axis: 3, len: npairs_c });
                     let sb = kernel.insert_before(end, Op::Binary { x: ap, y: ps, bop: BOp::Mul });
                     let sb = kernel.insert_before(end, Op::Binary { x: sb, y: toff, bop: BOp::Add });
                     let sb = kernel.insert_before(end, Op::Binary { x: sb, y: a_band_w, bop: BOp::Add });
@@ -4564,7 +4586,8 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
                     // its own transposed/row order. It uses a separate pair
                     // lane so the two operands can carry different `ldmatrix`
                     // transpose flags.
-                    let bp = kernel.insert_before(end, Op::Unroll { axis: 4, len: u16::try_from(npairs).expect("B pair lane") });
+                    let npairs_c = kernel.insert_const_idx_before(end, u16::try_from(npairs).expect("B pair lane"));
+                    let bp = kernel.insert_before(end, Op::Dim { axis: 4, len: npairs_c });
                     let sb = kernel.insert_before(end, Op::Binary { x: bp, y: ps, bop: BOp::Mul });
                     let sb = kernel.insert_before(end, Op::Binary { x: sb, y: toff, bop: BOp::Add });
                     let sb = kernel.insert_before(end, Op::Binary { x: sb, y: b_band_w, bop: BOp::Add });
@@ -4611,8 +4634,8 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
                         let abase = kernel.insert_before(end, Op::Binary { x: abase, y: asec, bop: BOp::Add });
                         let am = kernel.insert_const_idx_before(end, Dim::from((sl * a_w) as i64));
                         let abase = kernel.insert_before(end, Op::Binary { x: abase, y: am, bop: BOp::Add });
-                        let alane =
-                            kernel.insert_before(end, Op::Unroll { axis: 1, len: u16::try_from(a_w).expect("a fragment slots") });
+                        let a_w_c = kernel.insert_const_idx_before(end, u16::try_from(a_w).expect("a fragment slots"));
+                        let alane = kernel.insert_before(end, Op::Dim { axis: 1, len: a_w_c });
                         let aidx = kernel.insert_before(end, Op::Binary { x: abase, y: alane, bop: BOp::Add });
                         let a_frag = kernel.insert_before(end, Op::Load { src: ab_st, src_idx: aidx });
                         // B: operand 1, the `ldmatrix`'s own word order:
@@ -4628,8 +4651,8 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
                         let bsl = kernel.insert_const_idx_before(end, Dim::from(b_w as i64));
                         let bmid = kernel.insert_before(end, Op::Binary { x: tidx, y: bsl, bop: BOp::Mul });
                         let bbase = kernel.insert_before(end, Op::Binary { x: bbase, y: bmid, bop: BOp::Add });
-                        let blane =
-                            kernel.insert_before(end, Op::Unroll { axis: 1, len: u16::try_from(b_w).expect("b fragment slots") });
+                        let b_w_c = kernel.insert_const_idx_before(end, u16::try_from(b_w).expect("b fragment slots"));
+                        let blane = kernel.insert_before(end, Op::Dim { axis: 1, len: b_w_c });
                         let bidx = kernel.insert_before(end, Op::Binary { x: bbase, y: blane, bop: BOp::Add });
                         let b_frag = kernel.insert_before(end, Op::Load { src: ab_st, src_idx: bidx });
                         acc = kernel.insert_before(
@@ -4703,8 +4726,8 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
         let cl = |kernel: &mut Kernel| -> OpId { kernel.insert_const_idx_before(anchor, acc_len) };
         // One lane over the accumulator's elements: the partial write and the
         // cross-warp sum are each one op, duplicated per element.
-        let il =
-            kernel.insert_before(anchor, Op::Unroll { axis: 0, len: u16::try_from(acc_len).expect("accumulator element count") });
+        let acc_len_c = kernel.insert_const_idx_before(anchor, u16::try_from(acc_len).expect("accumulator element count"));
+        let il = kernel.insert_before(anchor, Op::Dim { axis: 0, len: acc_len_c });
         {
             let at = il;
             let v = kernel.insert_before(anchor, Op::Load { src: t.acc, src_idx: at });
@@ -4843,12 +4866,14 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
         // The warp's tile grid as one lane per axis: the store is written once
         // and `devectorize` duplicates it per tile.
         let tm = if mt_w > 1 {
-            kernel.insert_before(epi.store, Op::Unroll { axis: 0, len: u16::try_from(mt_w).expect("m tile count") })
+            let mt_w_c = kernel.insert_const_idx_before(epi.store, u16::try_from(mt_w).expect("m tile count"));
+            kernel.insert_before(epi.store, Op::Dim { axis: 0, len: mt_w_c })
         } else {
             kernel.insert_const_idx_before(epi.store, 0i64)
         };
         let tn = if nt_w > 1 {
-            kernel.insert_before(epi.store, Op::Unroll { axis: 1, len: u16::try_from(nt_w).expect("n tile count") })
+            let nt_w_c = kernel.insert_const_idx_before(epi.store, u16::try_from(nt_w).expect("n tile count"));
+            kernel.insert_before(epi.store, Op::Dim { axis: 1, len: nt_w_c })
         } else {
             kernel.insert_const_idx_before(epi.store, 0i64)
         };
@@ -4862,7 +4887,8 @@ fn tile_to_wmma(kernel: &mut Kernel, t: &Tiled, staged: bool, swizzle: bool, lay
             let half = u16::try_from(nslots / 2).expect("fragment slot rows");
             let drow = Dim::from(v.c.slots.get(half as usize).map(|s| s.0).unwrap_or(0) as i64);
             let dcol = Dim::from(v.c.slots.get(1).map(|s| s.1).unwrap_or(0) as i64);
-            let sl = kernel.insert_before(epi.store, Op::Unroll { axis: 2, len: u16::try_from(nslots).expect("fragment slots") });
+            let nslots_c = kernel.insert_const_idx_before(epi.store, u16::try_from(nslots).expect("fragment slots"));
+            let sl = kernel.insert_before(epi.store, Op::Dim { axis: 2, len: nslots_c });
             let hc = kernel.insert_const_idx_before(epi.store, Dim::from(half as i64));
             let slot_row = kernel.insert_before(epi.store, Op::Binary { x: sl, y: hc, bop: BOp::Div });
             let slot_col = kernel.insert_before(epi.store, Op::Binary { x: sl, y: hc, bop: BOp::Mod });
@@ -4981,7 +5007,7 @@ impl Kernel {
             matches!(
                 self.at(id),
                 Op::Range { kind: RangeKind::Local(_), .. }
-                    | Op::Unroll { .. }
+                    | Op::Dim { .. }
                     | Op::Barrier
                     | Op::Reduce { .. }
                     | Op::Wmma { .. }
@@ -5761,7 +5787,7 @@ impl Kernel {
         // reduce, take the m/n lane axes from the two index maps, and let
         // `apply` emit the wmmas in place.
         let mut tiled: Vec<Tiled> = Vec::new();
-        let has_unroll = self.iter_unordered().any(|(_, op)| matches!(op, Op::Unroll { .. }));
+        let has_unroll = self.iter_unordered().any(|(_, op)| matches!(op, Op::Dim { .. }));
         let has_local = self.iter_unordered().any(|(_, op)| matches!(op, Op::Range { kind: RangeKind::Local(_), .. }));
         if has_unroll && !has_local {
             let mut order: Vec<OpId> = Vec::new();
@@ -5915,7 +5941,10 @@ impl Kernel {
                     map.keys()
                         .filter(|&&var| !var.is_null())
                         .filter_map(|&var| match *self.at(var) {
-                            Op::Unroll { len, .. } => Some((var, len)),
+                            Op::Dim { len, .. } => {
+                                let len = self.resolve_const(len).and_then(Constant::as_dim)?;
+                                Some((var, u16::try_from(len).ok()?))
+                            }
                             _ => None,
                         })
                         .collect()
@@ -6396,7 +6425,7 @@ impl Kernel {
         let plain = self.iter_unordered().all(|(_, op)| {
             !matches!(
                 op,
-                Op::Unroll { .. }
+                Op::Dim { .. }
                     | Op::Barrier
                     | Op::Reduce { .. }
                     | Op::Wmma { .. }

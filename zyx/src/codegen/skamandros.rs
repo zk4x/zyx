@@ -157,7 +157,7 @@ impl Compiler<'_> {
                 continue;
             }
             match &self.k.ops[id].op {
-                Op::Unroll { axis, .. } => return Some(*axis),
+                Op::Dim { axis, .. } => return Some(*axis),
                 op => stack.extend(op.parameters()),
             }
         }
@@ -203,7 +203,7 @@ impl Compiler<'_> {
             // A lane is the unit's own axis: the prologue emits every lane
             // variable as the constant 0, so it names no unit.
             match self.k.ops[var].op {
-                Op::Unroll { .. } | Op::Range { kind: RangeKind::Local(_), .. } => continue,
+                Op::Dim { .. } | Op::Range { kind: RangeKind::Local(_), .. } => continue,
                 _ => {}
             }
             if s % plane == 0 && s >= plane {
@@ -395,7 +395,7 @@ impl Kernel {
                     // program this backend can render.
                     return Err(tt_err(format!("skamandros: local work axis {axis} has no Tensix form")));
                 }
-                Op::Unroll { .. } => {
+                Op::Dim { .. } => {
                     // A lane is the access unit's own dimension; the emitted
                     // index is its base (lane 0) and the unit names the rest.
                     let dt = "i32";
@@ -416,7 +416,7 @@ impl Kernel {
             }
             let name = c.name(op_id);
             match &self.ops[op_id].op {
-                Op::Const(_) | Op::Param { .. } | Op::Storage { .. } | Op::Range { .. } | Op::Unroll { .. } => {}
+                Op::Const(_) | Op::Param { .. } | Op::Storage { .. } | Op::Range { .. } | Op::Dim { .. } => {}
                 // A shape is metadata; every use reads it through the shape
                 // descriptors, never as a value.
                 Op::Stack { .. } => {}

@@ -455,7 +455,7 @@ impl Kernel {
                     | Op::Loop { .. }
                     | Op::EndLoop
                     | Op::Barrier
-                    | Op::Unroll { .. }
+                    | Op::Dim { .. }
                     | Op::Source(_)
                     | Op::Program { .. }
                     | Op::Kernel(_)
@@ -522,7 +522,7 @@ impl Kernel {
                     Op::Param { shape, .. } => self.shape_descriptor(shape),
                     Op::Load { src, .. } => shapes[&src].clone(),
                     Op::Storage { len, .. } => vec![self.const_idx(len)],
-                    Op::Unroll { len, .. } => vec![self.const_idx(u32::from(len))],
+                    Op::Dim { len, .. } => vec![len],
                     Op::Stack { ref ops } => match ops.first() {
                         None => Vec::new(),
                         Some(&x) => {

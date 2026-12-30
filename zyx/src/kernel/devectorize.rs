@@ -80,7 +80,7 @@ impl Kernel {
         // miss the clones. The lane ids themselves are stable — the unfolding
         // never inserts an `Unroll`, and only a lane's own round removes it.
         let mut lanes: Vec<OpId> =
-            self.iter_unordered().filter_map(|(id, op)| matches!(op, Op::Unroll { .. }).then_some(id)).collect();
+            self.iter_unordered().filter_map(|(id, op)| matches!(op, Op::Dim { .. }).then_some(id)).collect();
         // A register storage is a run of slots, and a store whose index is the
         // lane's own run writes one value element per slot. Unfolding that lane
         // hands each clone one slot, so its value is the lane's element: the
@@ -157,17 +157,19 @@ impl Kernel {
             return Some((base, 1));
         }
         // A lane on its own is the run `0..len`.
-        if let Op::Unroll { len, .. } = self.at(idx) {
-            return Some((0, i64::from(*len)));
+        if let Op::Dim { len, .. } = self.at(idx) {
+            let len = self.resolve_const(*len).and_then(Constant::as_dim).expect("devectorize: Dim len must resolve to a constant");
+            return Some((0, len));
         }
         let Op::Binary { x, y, bop: BOp::Add } = self.at(idx) else {
             return None;
         };
         for (a, b) in [(*x, *y), (*y, *x)] {
-            if let Op::Unroll { len, .. } = self.at(a)
+            if let Op::Dim { len, .. } = self.at(a)
                 && let Some(base) = self.resolve_const(b).and_then(Constant::as_dim)
             {
-                return Some((base, i64::from(*len)));
+                let len = self.resolve_const(*len).and_then(Constant::as_dim).expect("devectorize: Dim len must resolve to a constant");
+                return Some((base, len));
             }
         }
         None
@@ -313,7 +315,10 @@ impl Kernel {
                     continue;
                 }
                 match self.at(id) {
-                    Op::Unroll { axis, len } => ordered.push((id, *len, *axis)),
+                    Op::Dim { axis, len } => {
+                        let len = self.resolve_const(*len).and_then(Constant::as_dim).expect("devectorize: Dim len must resolve to a constant");
+                        ordered.push((id, u16::try_from(len).expect("devectorize: Dim len overflows u16"), *axis));
+                    }
                     Op::Binary { x, y, .. } => {
                         stack.push(*x);
                         stack.push(*y);
@@ -438,7 +443,7 @@ impl Kernel {
                                 match self.at(x) {
                                     // Any lane in the address is a dimension of the
                                     // value in front of its words.
-                                    Op::Unroll { .. } => {
+                                    Op::Dim { .. } => {
                                         rank_one = false;
                                         break;
                                     }
@@ -474,7 +479,7 @@ impl Kernel {
         while !walk_id.is_null()
             && matches!(
                 self.ops[walk_id].op,
-                Op::Storage { .. } | Op::Param { .. } | Op::Range { .. } | Op::Const(_) | Op::Unroll { .. }
+                Op::Storage { .. } | Op::Param { .. } | Op::Range { .. } | Op::Const(_) | Op::Dim { .. }
             )
         {
             walk_id = self.next_op(walk_id);
@@ -510,7 +515,7 @@ impl Kernel {
             match op {
                 Op::Storage { .. }
                 | Op::Range { .. }
-                | Op::Unroll { .. }
+                | Op::Dim { .. }
                 | Op::Loop { .. }
                 | Op::EndLoop
                 | Op::Barrier
@@ -676,9 +681,11 @@ impl Kernel {
     /// first, so none survive to the unroll rounds.
     fn devectorize_unroll_one(&mut self, unroll_id: OpId, dup: &Set<OpId>) {
         let len = match self.at(unroll_id) {
-            Op::Unroll { len, .. } => *len,
+            Op::Dim { len, .. } => *len,
             _ => unreachable!("devectorize: not an unroll node"),
         };
+        let len = self.resolve_const(len).and_then(Constant::as_dim).expect("devectorize: Dim len must resolve to a constant");
+        let len = u16::try_from(len).expect("devectorize: Dim len overflows u16");
         let (_, aliases) = self.duplicate_lanes(&[(unroll_id, len)], DupMode::Unroll { dup });
         // The repointed extracts have no reader left.
         let extracts: Vec<OpId> = aliases.keys().copied().collect();
@@ -814,10 +821,10 @@ impl Kernel {
     /// Empty when the lane is a vector width throughout, i.e. when nothing
     /// needs unfolding.
     fn lane_expansion(&self, id: OpId) -> Set<OpId> {
-        let Op::Unroll { len, .. } = *self.at(id) else {
+        let Op::Dim { len, .. } = *self.at(id) else {
             return Set::default();
         };
-        let width = Dim::from(len);
+        let width = self.resolve_const(len).and_then(Constant::as_dim).expect("devectorize: Dim len must resolve to a constant");
         let mut consumers: Map<OpId, Vec<OpId>> = Map::default();
         for (op, x) in self.iter_unordered() {
             for p in x.parameters() {
@@ -905,10 +912,10 @@ impl Kernel {
         if idx.is_null() {
             return None;
         }
-        let Op::Unroll { len, .. } = *self.at(id) else {
+        let Op::Dim { len, .. } = *self.at(id) else {
             return None;
         };
-        let width = Dim::from(len);
+        let width = self.resolve_const(len).and_then(Constant::as_dim).expect("devectorize: Dim len must resolve to a constant");
         (self.supported(width) && self.vector_lane(idx, id)).then_some(width)
     }
 
@@ -974,7 +981,7 @@ impl Kernel {
             if !seen.insert(x) {
                 continue;
             }
-            if matches!(self.at(x), Op::Unroll { .. }) {
+            if matches!(self.at(x), Op::Dim { .. }) {
                 if x != id && self.unit_lane_term(idx, x) {
                     return false;
                 }
@@ -1060,7 +1067,7 @@ mod tests {
         Optimization::apply(&split, &mut k, 0);
         k.devectorize().expect("small kernel devectorizes");
 
-        assert!(!k.iter_unordered().any(|(_, op)| matches!(op, Op::Unroll { .. })));
+        assert!(!k.iter_unordered().any(|(_, op)| matches!(op, Op::Dim { .. })));
         assert!(!k.iter_unordered().any(|(_, op)| matches!(op, Op::Reduce { .. })));
         k.verify();
     }
@@ -1089,7 +1096,7 @@ mod tests {
         k.store(out, v, off);
 
         k.devectorize().expect("strided lane devectorizes");
-        assert!(!k.iter_unordered().any(|(_, op)| matches!(op, Op::Unroll { .. })));
+        assert!(!k.iter_unordered().any(|(_, op)| matches!(op, Op::Dim { .. })));
         assert_eq!(loads(&k), 4, "one scalar load per lane");
         k.verify();
     }
@@ -1103,7 +1110,7 @@ mod tests {
         k.store(out, v, lane);
 
         k.devectorize().expect("unit-stride lane devectorizes");
-        assert!(k.iter_unordered().any(|(_, op)| matches!(op, Op::Unroll { .. })), "the lane stays a vector width");
+        assert!(k.iter_unordered().any(|(_, op)| matches!(op, Op::Dim { .. })), "the lane stays a vector width");
         assert_eq!(loads(&k), 1, "the access stays one vector load");
         k.verify();
     }
@@ -1122,7 +1129,7 @@ mod tests {
         k.store(out, sum, lane);
 
         k.devectorize().expect("mixed lane devectorizes");
-        assert!(!k.iter_unordered().any(|(_, op)| matches!(op, Op::Unroll { .. })));
+        assert!(!k.iter_unordered().any(|(_, op)| matches!(op, Op::Dim { .. })));
         // 4 lanes x 2 loads, minus the lane-0 pair: both name address 0, and
         // the epilogue's CSE merges them.
         assert_eq!(loads(&k), 7, "both accesses unfold, one merged");
@@ -1143,7 +1150,7 @@ mod tests {
         let _dead = k.add(v, one);
 
         k.devectorize().expect("access-free lane devectorizes");
-        assert!(!k.iter_unordered().any(|(_, op)| matches!(op, Op::Unroll { .. })));
+        assert!(!k.iter_unordered().any(|(_, op)| matches!(op, Op::Dim { .. })));
         assert_eq!(loads(&k), 0, "the whole dead chain is gone");
         k.verify();
     }

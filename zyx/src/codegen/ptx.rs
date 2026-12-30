@@ -118,7 +118,7 @@ fn slot_base(kernel: &Kernel, idx: OpId) -> u16 {
         // trip count.
         Op::Loop { .. } => todo!("PTX: runtime index into a register storage"),
         // Lane 0 of an unroll vector sits at offset 0.
-        Op::Unroll { .. } => 0i64,
+        Op::Dim { .. } => 0i64,
         // Both sides contribute to lane 0; a nested `(c + lane) + d` must
         // sum every constant instead of dropping the inner one.
         Op::Binary { x, y, bop: BOp::Add } => {
@@ -150,7 +150,7 @@ fn index_align_factor(kernel: &Kernel, id: OpId) -> i64 {
     };
     match kernel.at(id) {
         Op::Const(c) => c.as_dim().map(|v| v.saturating_abs()).unwrap_or(1),
-        Op::Unroll { .. } => 0,
+        Op::Dim { .. } => 0,
         Op::Cast { x, .. } | Op::Bitcast { x, .. } | Op::Unary { x, .. } => index_align_factor(kernel, *x),
         Op::Binary { x, y, bop } => {
             let kx = index_align_factor(kernel, *x);
@@ -1386,8 +1386,8 @@ impl Kernel {
                     // is the lane number, which is what the C renderer writes
                     // into `.s0..` too. Its one register stays 0 for the
                     // addresses that read it as a width.
-                    let xu = matches!(self.at(x), Op::Unroll { .. });
-                    let yu = matches!(self.at(y), Op::Unroll { .. });
+                    let xu = matches!(self.at(x), Op::Dim { .. });
+                    let yu = matches!(self.at(y), Op::Dim { .. });
                     let base = comp.new_var(op_id, dtype, shape, rcs[&op_id]);
                     for component in 0..n {
                         let xs = match imm(self, x) {
@@ -1761,11 +1761,16 @@ impl Kernel {
                 // A kept lane is the vector width: the access covers its
                 // lanes, so the address is the lane-0 base and the value's
                 // shape (from `Op::Unroll` in the operand chain) is the access width.
-                Op::Unroll { len, .. } => {
+                Op::Dim { len, .. } => {
                     // The lane vector `0..len`: element `i` is the constant
                     // `i`, and its base (element 0) is the lane-0 address
                     // marker. It is never released, so it must not be
                     // refcounted (like a constant).
+                    let len = self
+                        .resolve_const(len)
+                        .and_then(Constant::as_dim)
+                        .expect("PTX: Dim len must resolve to a constant");
+                    let len = u16::try_from(len).expect("PTX: Dim len overflows u16");
                     let shape = vec![Dim::from(i64::from(len))];
                     let reg = comp.new_var(op_id, DType::I64, shape, u32::MAX);
                     for lane in 0..len {

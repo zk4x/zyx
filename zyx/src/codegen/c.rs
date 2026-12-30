@@ -135,7 +135,7 @@ impl Kernel {
                 Op::PTX(_) => todo!(),
                 // An address lane the device supports: the load/store covers
                 // the lanes, so the address is the lane-0 base.
-                Op::Unroll { .. } => {
+                Op::Dim { .. } => {
                     constants.insert(op_id, Constant::new::<i64>(0));
                 }
                 // Branchless select: the ternary copies the winning arm's
@@ -161,9 +161,9 @@ impl Kernel {
                     // shapes is `0, 1, ... len-1`, so a value operand that *is*
                     // the lane takes the loop's lane, not the address-marker
                     // zero `get_var` hands back.
-                    let cond_lane = matches!(self.ops[cond].op, Op::Unroll { .. });
-                    let true_lane = matches!(self.ops[if_true].op, Op::Unroll { .. });
-                    let false_lane = matches!(self.ops[if_false].op, Op::Unroll { .. });
+                    let cond_lane = matches!(self.ops[cond].op, Op::Dim { .. });
+                    let true_lane = matches!(self.ops[if_true].op, Op::Dim { .. });
+                    let false_lane = matches!(self.ops[if_false].op, Op::Dim { .. });
                     let cond = get_var(cond, &constants, &indices, &reg_map, &mut registers, loop_id, &var_params)?;
                     let if_true = get_var(if_true, &constants, &indices, &reg_map, &mut registers, loop_id, &var_params)?;
                     let if_false = get_var(if_false, &constants, &indices, &reg_map, &mut registers, loop_id, &var_params)?;
@@ -364,7 +364,7 @@ impl Kernel {
                         && !constants.contains_key(&src)
                         && !indices.contains_key(&src)
                         && !var_params.contains_key(&src);
-                    let x_lane = matches!(self.ops[src].op, Op::Unroll { .. });
+                    let x_lane = matches!(self.ops[src].op, Op::Dim { .. });
                     let x = get_var(src, &constants, &indices, &reg_map, &mut registers, loop_id, &var_params)?;
                     match access_shape.as_slice() {
                         [] => match dtypes[&dst_buf].0 {
@@ -446,7 +446,7 @@ impl Kernel {
                         && !constants.contains_key(&x)
                         && !indices.contains_key(&x)
                         && !var_params.contains_key(&x);
-                    let x_lane = matches!(self.ops[x].op, Op::Unroll { .. });
+                    let x_lane = matches!(self.ops[x].op, Op::Dim { .. });
                     let x = get_var(x, &constants, &indices, &reg_map, &mut registers, loop_id, &var_params)?;
                     let reg = new_reg(op_id, &mut reg_map, &mut registers, (dtype, vlen.clone()), rcs[&op_id], loop_id);
                     // F8 needs real encode/decode: a plain C cast would
@@ -491,7 +491,7 @@ impl Kernel {
                         && !constants.contains_key(&x)
                         && !indices.contains_key(&x)
                         && !var_params.contains_key(&x);
-                    let x_lane = matches!(self.ops[x].op, Op::Unroll { .. });
+                    let x_lane = matches!(self.ops[x].op, Op::Dim { .. });
                     let x = get_var(x, &constants, &indices, &reg_map, &mut registers, loop_id, &var_params)?;
                     let reg = new_reg(op_id, &mut reg_map, &mut registers, (dtype, vlen.clone()), rcs[&op_id], loop_id);
                     // F16/BF16 compute regs are float, so a raw memcpy is only
@@ -548,7 +548,7 @@ impl Kernel {
                         && !constants.contains_key(&x)
                         && !indices.contains_key(&x)
                         && !var_params.contains_key(&x);
-                    let x_lane = matches!(self.ops[x].op, Op::Unroll { .. });
+                    let x_lane = matches!(self.ops[x].op, Op::Dim { .. });
                     let x = get_var(x, &constants, &indices, &reg_map, &mut registers, loop_id, &var_params)?;
                     let reg = new_reg(op_id, &mut reg_map, &mut registers, dtype.clone(), rcs[&op_id], loop_id);
                     match dtype.1.as_slice() {
@@ -634,7 +634,7 @@ impl Kernel {
                     let dtype = dtypes[&op_id].clone();
                     // An extract of a lane node names the lane's own index; the
                     // node itself is the address marker `get_var` renders as 0.
-                    let x = if matches!(self.ops[vec].op, Op::Unroll { .. }) {
+                    let x = if matches!(self.ops[vec].op, Op::Dim { .. }) {
                         format!("{idx}l")
                     } else {
                         let vec = get_var(vec, &constants, &indices, &reg_map, &mut registers, loop_id, &var_params)?;
@@ -653,8 +653,8 @@ impl Kernel {
                         && !constants.contains_key(&y)
                         && !indices.contains_key(&y)
                         && !var_params.contains_key(&y);
-                    let x_lane = matches!(self.ops[x].op, Op::Unroll { .. });
-                    let y_lane = matches!(self.ops[y].op, Op::Unroll { .. });
+                    let x_lane = matches!(self.ops[x].op, Op::Dim { .. });
+                    let y_lane = matches!(self.ops[y].op, Op::Dim { .. });
                     let x = get_var(x, &constants, &indices, &reg_map, &mut registers, loop_id, &var_params)?;
                     let y = get_var(y, &constants, &indices, &reg_map, &mut registers, loop_id, &var_params)?;
                     let reg = new_reg(op_id, &mut reg_map, &mut registers, dtype.clone(), rcs[&op_id], loop_id);

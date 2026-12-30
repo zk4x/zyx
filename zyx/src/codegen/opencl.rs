@@ -139,7 +139,7 @@ impl Kernel {
                 Op::PTX(_) => todo!(),
                 // An address lane the device supports: the load/store covers
                 // the lanes, so the address is the lane-0 base.
-                Op::Unroll { .. } => {
+                Op::Dim { .. } => {
                     constants.insert(op_id, Constant::new::<i64>(0));
                 }
                 // Branchless select via the ternary (see the C backend):

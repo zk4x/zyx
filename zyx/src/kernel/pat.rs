@@ -1455,10 +1455,13 @@ impl Kernel {
                 _ => false,
             },
             Pat::Unroll { axis, len } => match self.at(id) {
-                Op::Unroll { axis: a, len: l } => {
+                Op::Dim { axis: a, len: l } => {
+                    let Some(l) = self.resolve_const(*l).and_then(Constant::as_dim) else {
+                        return false;
+                    };
                     let snap = bindings.clone();
                     let ok = (*axis == '\0' || bindings.try_insert(*axis, id, Binding::Int(i64::from(*a))))
-                        && (*len == '\0' || bindings.try_insert(*len, id, Binding::Int(i64::from(*l))));
+                        && (*len == '\0' || bindings.try_insert(*len, id, Binding::Int(l)));
                     if !ok {
                         *bindings = snap;
                     }
@@ -2021,10 +2024,16 @@ impl Runtime {
                 _ => false,
             }),
             Pat::Unroll { axis, len } => self.try_graph_nodes(gid, id, bindings, |op, bindings| match op {
-                Op::Unroll { axis: a, len: l } => {
+                Op::Dim { axis: a, len: l } => {
+                    let Op::Const(c) = &self.ops[*l].op else {
+                        return false;
+                    };
+                    let Some(l) = c.as_dim() else {
+                        return false;
+                    };
                     let snap = bindings.clone();
                     let ok = (*axis == '\0' || bindings.try_insert(*axis, id, Binding::Int(i64::from(*a))))
-                        && (*len == '\0' || bindings.try_insert(*len, id, Binding::Int(i64::from(*l))));
+                        && (*len == '\0' || bindings.try_insert(*len, id, Binding::Int(l)));
                     if !ok {
                         *bindings = snap;
                     }

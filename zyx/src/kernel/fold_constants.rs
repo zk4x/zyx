@@ -101,7 +101,7 @@ impl Kernel {
                 | Op::Copy { .. }
                 | Op::Range { .. }
                 | Op::Loop { .. }
-                | Op::Unroll { .. }
+                | Op::Dim { .. }
                 | Op::EndLoop => {}
                 Op::After { .. } | Op::ToDevice { .. } | Op::Contiguous { .. } | Op::Program { .. } | Op::Kernel(_) => {
                     todo!()

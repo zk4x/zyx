@@ -314,7 +314,7 @@ impl Kernel {
                 }
                 Op::Param { .. }
                 | Op::Const(_)
-                | Op::Unroll { .. }
+                | Op::Dim { .. }
                 | Op::Storage { .. }
                 | Op::EndLoop
                 | Op::Barrier

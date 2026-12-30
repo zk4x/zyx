@@ -440,12 +440,13 @@ impl Kernel {
         // storage's slots.
         let mut axis = 0u32;
         for (_, op) in self.iter_unordered() {
-            if let Op::Unroll { axis: a, .. } = op {
+            if let Op::Dim { axis: a, .. } = op {
                 axis = Ord::max(axis, a + 1);
             }
         }
         let lanes = u16::try_from(len).expect("zeros: register storage wider than an unroll lane");
-        let lane = self.push_back(Op::Unroll { axis, len: lanes });
+        let lanes = self.const_idx(lanes);
+        let lane = self.push_back(Op::Dim { axis, len: lanes });
         self.store(acc, zero, lane);
         acc
     }
@@ -487,7 +488,8 @@ impl Kernel {
     /// (a vector width and a step count, say) must sit on different axes, or
     /// their shapes fail to broadcast.
     pub fn unroll(&mut self, axis: u32, len: u16) -> OpId {
-        self.push_back(Op::Unroll { axis, len })
+        let len = self.const_idx(len);
+        self.push_back(Op::Dim { axis, len })
     }
 
     /// Warp lane index derived from a local thread range.
@@ -580,8 +582,8 @@ impl Kernel {
         let mut idx = base;
         let n = block.len();
         for (i, &len) in block.iter().enumerate() {
-            let lanes =
-                self.push_back(Op::Unroll { axis: i as u32, len: u16::try_from(len).expect("block lane count overflows u16") });
+            let len = self.const_idx(u16::try_from(len).expect("block lane count overflows u16"));
+            let lanes = self.push_back(Op::Dim { axis: i as u32, len });
             let term = if i == n - 1 {
                 lanes
             } else {

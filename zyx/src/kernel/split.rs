@@ -90,7 +90,7 @@ impl Kernel {
                     Op::Loop { .. }
                     | Op::EndLoop
                     | Op::Barrier
-                    | Op::Unroll { .. }
+                    | Op::Dim { .. }
                     | Op::Param { .. }
                     | Op::Storage { .. }
                     | Op::TT(_)
@@ -277,12 +277,11 @@ impl Kernel {
                 // the make scan and apply, so the state matches make's view.
                 let mut next_lane_axis = 0u64;
                 for (_, op) in self.iter_unordered() {
-                    if let Op::Unroll { axis, .. } = op {
+                    if let Op::Dim { axis, .. } = op {
                         next_lane_axis = next_lane_axis.max(u64::from(*axis) + 1)
                     }
                 }
                 let axis = u32::try_from(next_lane_axis).expect("unroll lane axis overflows u32");
-                let lanes = factor;
                 match self.ops[axis_id].op {
                     Op::Range { axis: group_axis, kind: RangeKind::Group(len_id) } => {
                         // Global -> unroll lanes. Soundness validation first,
@@ -369,7 +368,7 @@ impl Kernel {
                         let group_len = self.insert_before(axis_id, Op::Binary { x: len_id, y: f_const, bop: BOp::Div });
                         let mut splits = vec![
                             Op::Range { axis: group_axis, kind: RangeKind::Group(group_len) },
-                            Op::Unroll { axis, len: lanes },
+                            Op::Dim { axis, len: f_const },
                         ];
                         // Each part's stride is the product of the lengths
                         // inside it. A symbolic length has no value to
@@ -388,7 +387,7 @@ impl Kernel {
                                     self.resolve_const(*len).and_then(crate::dtype::Constant::as_dim)
                                 }
                                 Op::Range { kind: RangeKind::Local(len), .. } => Some(i64::from(*len)),
-                                Op::Unroll { len, .. } => Some(Dim::from(*len)),
+                                Op::Dim { len, .. } => self.resolve_const(*len).and_then(Constant::as_dim),
                                 _ => unreachable!("split can be only index or loop"),
                             };
                             st = st.zip(len).map(|(s, l)| s * l);
@@ -758,7 +757,7 @@ impl Kernel {
                         // Next free lane axis for the Unroll node.
                         let mut next_lane_axis = 0u64;
                         for (_, op) in self.iter_unordered() {
-                            if let Op::Unroll { axis, .. } = op {
+                            if let Op::Dim { axis, .. } = op {
                                 next_lane_axis = next_lane_axis.max(u64::from(*axis) + 1)
                             }
                         }
@@ -770,7 +769,8 @@ impl Kernel {
                         // factor, so it takes the strip-mined form.
                         let len = self.resolve_const(len_id).and_then(Constant::as_dim);
                         let unroll_id = if len == Some(factor_dim) {
-                            self.ops[axis_id].op = Op::Unroll { axis: lane_axis, len: factor };
+                            let factor = self.insert_const_idx_before(axis_id, factor_dim);
+                            self.ops[axis_id].op = Op::Dim { axis: lane_axis, len: factor };
                             self.remove_op(endloop_id);
                             axis_id
                         } else {
@@ -786,7 +786,7 @@ impl Kernel {
                             let outer_id = self.insert_before(axis_id, Op::Loop { len: new_len });
                             let stride = self.insert_before(axis_id, Op::Const(Constant::idx(factor_dim)));
                             let scaled = self.insert_before(axis_id, Op::Binary { x: outer_id, y: stride, bop: BOp::Mul });
-                            let lane_id = self.insert_before(axis_id, Op::Unroll { axis: lane_axis, len: factor });
+                            let lane_id = self.insert_before(axis_id, Op::Dim { axis: lane_axis, len: stride });
                             self.ops[axis_id].op = Op::Binary { x: scaled, y: lane_id, bop: BOp::Add };
                             lane_id
                         };
@@ -1364,7 +1364,9 @@ mod tests {
             if matches!(op, Op::Reduce { rop, .. } if *rop == crate::kernel::BOp::Add) {
                 reduces += 1;
             }
-            if matches!(op, Op::Unroll { len, .. } if *len == 4) {
+            if let Op::Dim { len, .. } = op
+                && k.resolve_const(*len) == Some(crate::dtype::Constant::new(4i64))
+            {
                 unrolls += 1;
             }
         }
@@ -1409,7 +1411,9 @@ mod tests {
         assert!(matches!(k.at(acc), Op::Storage { len, scope: MemScope::Register, .. } if *len == 8));
         let mut unrolls = 0;
         for (_, op) in k.iter_unordered() {
-            if let Op::Unroll { len: 8, .. } = op {
+            if let Op::Dim { len, .. } = op
+                && k.resolve_const(*len) == Some(crate::dtype::Constant::new(8i64))
+            {
                 unrolls += 1
             }
         }
