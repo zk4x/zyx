@@ -1,26 +1,32 @@
 // Copyright (C) 2025 zk4x
 // SPDX-License-Identifier: LGPL-3.0-only WITH Classpath-exception-2.0
 
-use super::Register;
 use crate::{
-    DType, Map, Set,
     backend::{GwsDim, gws_from_kernel},
-    dtype::Constant,
     error::{BackendError, ErrorStatus},
-    kernel::{
-        BOp, GPUOp, Kernel, MMADType, MMADims, MMALayout, MemScope, Op, OpId, PTXOp, ParamKind, RangeKind, SourceBlock, UOp,
-    },
-    scalar::{bf16, f16},
-    shape::Dim,
+    kernel::{GPUOp, Kernel, Op, OpId, PTXOp, RangeKind},
     slab::Slab,
 };
+#[cfg(feature = "cuda_c")]
+use super::Register;
+#[cfg(feature = "cuda_c")]
+use crate::{
+    DType, Map, Set,
+    dtype::Constant,
+    kernel::{BOp, MMADType, MMADims, MMALayout, MemScope, ParamKind, SourceBlock, UOp},
+    scalar::{bf16, f16},
+    shape::Dim,
+};
+#[cfg(feature = "cuda_c")]
 use std::hash::BuildHasherDefault;
 
+#[cfg(feature = "cuda_c")]
 const VEC_COMPONENTS: [&str; 16] = [
     "x", "y", "z", "w", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "sa", "sb",
 ];
 
 /// Bit width of one MMA input element.
+#[cfg(feature = "cuda_c")]
 const fn mma_input_bits(dtype: MMADType) -> u64 {
     match dtype {
         MMADType::f16_f16_f16_f32 | MMADType::f16_f16_f16_f16 => 16,
@@ -31,6 +37,7 @@ const fn mma_input_bits(dtype: MMADType) -> u64 {
 }
 
 /// (input type, accumulator type, op suffix, accumulator PTX constraint, accumulator C type)
+#[cfg(feature = "cuda_c")]
 const fn mma_dtype_parts(dtype: MMADType) -> (&'static str, &'static str, &'static str, char, &'static str) {
     match dtype {
         MMADType::f16_f16_f16_f32 => ("f16", "f32", "", 'f', "float"),
@@ -43,6 +50,7 @@ const fn mma_dtype_parts(dtype: MMADType) -> (&'static str, &'static str, &'stat
 }
 
 /// MMA layout as a PTX instruction modifier.
+#[cfg(feature = "cuda_c")]
 const fn mma_layout_parts(layout: MMALayout) -> &'static str {
     match layout {
         MMALayout::row_col => "row.col",
@@ -50,6 +58,7 @@ const fn mma_layout_parts(layout: MMALayout) -> &'static str {
 }
 
 /// Name of the generated `__device__` helper for one (dims, layout, dtype) combo.
+#[cfg(feature = "cuda_c")]
 fn mma_helper_name(dims: MMADims, layout: MMALayout, dtype: MMADType) -> String {
     let (m, n, k) = dims.decompose_mnk();
     let (in_s, acc_s, op_s, _, _) = mma_dtype_parts(dtype);
@@ -64,6 +73,7 @@ fn mma_helper_name(dims: MMADims, layout: MMALayout, dtype: MMADType) -> String 
 /// Fragments are passed as 32-bit register arrays (a, b) and accumulator array (c).
 /// Per PTX ISA, A holds m*k/32 elements per thread, B holds n*k/32, C/D holds
 /// m*n/32 accumulator elements; sub-32-bit elements are bit-packed into registers.
+#[cfg(feature = "cuda_c")]
 fn mma_helper(dims: MMADims, layout: MMALayout, dtype: MMADType) -> String {
     use std::fmt::Write;
     let (m, n, k) = dims.decompose_mnk();
@@ -187,15 +197,21 @@ impl Kernel {
             rendered.push_back(fourth);
             Ok(rendered)
         };
+        #[cfg(feature = "cuda_c")]
+        let use_cuda_c = std::env::var("ZYX_CUDAC").is_ok();
+        #[cfg(not(feature = "cuda_c"))]
+        let use_cuda_c = false;
         // The PTX-direct renderer is the default: the kernel is lowered by
         // `generate_ptx` alone. The CUDA C++ emission below is a different
         // renderer with its own restrictions (`ZYX_CUDAC`), and those
         // rejections would fail candidates before the PTX emitter ever saw
         // them, so it must not run at all — not even to throw the text away.
-        if std::env::var("ZYX_CUDAC").is_err() {
+        if !use_cuda_c {
             let (ptx, _) = self.generate_ptx(&name)?;
             return descriptor(Op::PTX(Box::new(PTXOp::Bytes(ptx.into_boxed_slice()))));
         }
+        #[cfg(feature = "cuda_c")]
+        {
         use std::fmt::Write;
 
         let mut global_args = String::new();
@@ -878,10 +894,16 @@ impl Kernel {
 
         let source =
             format!("{pragma}{helper_funcs}extern \"C\"\n__global__ void {name}(\n{global_args}) {{\n{reg_str}{source}}}\n\t\0");
-        descriptor(Op::Source(SourceBlock(source.into_boxed_str())))
+        return descriptor(Op::Source(SourceBlock(source.into_boxed_str())));
+        }
+        #[cfg(not(feature = "cuda_c"))]
+        {
+            unreachable!("CUDA C codegen requires feature `cuda_c`");
+        }
     }
 }
 
+#[cfg(feature = "cuda_c")]
 fn new_reg(
     op_id: OpId,
     reg_map: &mut Map<OpId, usize>,
@@ -904,6 +926,7 @@ fn new_reg(
     i
 }
 
+#[cfg(feature = "cuda_c")]
 fn get_var(
     op_id: OpId,
     constants: &Map<OpId, Constant>,
@@ -941,6 +964,7 @@ fn get_var(
 /// index op's register instead stays live for the whole kernel; the
 /// Load/Copy arms in `compute_dtypes_and_rcs` still count their operands
 /// once (flat) for consistency with the rest of the accounting.
+#[cfg(feature = "cuda_c")]
 #[allow(clippy::too_many_arguments)]
 fn get_var_addr(
     op_id: OpId,
@@ -966,6 +990,7 @@ fn get_var_addr(
         })
     }
 }
+#[cfg(feature = "cuda_c")]
 impl DType {
     pub(super) fn cu(&self) -> &'static str {
         match self {
@@ -996,6 +1021,7 @@ impl DType {
     }
 }
 
+#[cfg(feature = "cuda_c")]
 impl Constant {
     fn cu(&self) -> String {
         fn format_precise(val: impl std::fmt::Display, decimals: usize) -> String {

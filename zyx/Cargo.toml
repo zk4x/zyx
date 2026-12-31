@@ -78,6 +78,12 @@ default = [
 # Enables wgpu backend
 wgpu = ["dep:wgpu", "dep:pollster"]
 
+# Enables the host kernel interpreter (`Kernel::interpret`)
+interpreter = []
+
+# Enables CUDA C++ codegen and NVRTC compilation (`ZYX_CUDAC`)
+cuda_c = []
+
 # Enables timing for optimization passes
 time = []
 

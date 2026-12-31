@@ -185,7 +185,11 @@ impl Kernel {
             // into the byte addresses the instructions take, so nothing
             // element-indexed may follow it. Skipped for the CUDA C++ source,
             // which does not render those ops.
-            if self.device_info().cc != [0, 0] && std::env::var("ZYX_CUDAC").is_err() {
+            #[cfg(feature = "cuda_c")]
+            let ptx_direct = std::env::var("ZYX_CUDAC").is_err();
+            #[cfg(not(feature = "cuda_c"))]
+            let ptx_direct = true;
+            if self.device_info().cc != [0, 0] && ptx_direct {
                 // Fuse `round_neven(x)` followed by an integer cast into one
                 // PTX `cvt.rni.<dst>.f32`; the original float operand is all
                 // the instruction needs, and the standalone round becomes dead.
@@ -852,7 +856,7 @@ fn record_measurement(
     let info = kernel.dev_info();
     // The rendering path is part of the measurement: PTX-direct skips NVRTC and
     // can produce different SASS, so it must not mix with NVRTC rows.
-    let codegen = if std::env::var("ZYX_CUDAC").is_ok() { "" } else { "+ptx" };
+    let codegen = if cfg!(feature = "cuda_c") && std::env::var("ZYX_CUDAC").is_ok() { "" } else { "+ptx" };
     let measurement = Measurement {
         dev: format!("{:?}{codegen}", kernel.dev),
         cc: info.cc,

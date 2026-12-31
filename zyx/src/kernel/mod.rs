@@ -132,6 +132,7 @@ mod fold_loops;
 mod fuse;
 mod fuse_loops;
 mod instr_sched;
+#[cfg(feature = "interpreter")]
 mod interpreter;
 mod licm;
 mod linearize;

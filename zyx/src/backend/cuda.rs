@@ -1930,7 +1930,11 @@ fn initialize_backend() -> Result<(Vec<Mutex<CUDAMemoryPool>>, Vec<Mutex<CUDADev
                 // at f32). `exp`/`ln` lower onto `ex2`/`lg2`, so they go with
                 // them. The CUDA C++ renderer (`ZYX_CUDAC`) calls libdevice and
                 // keeps them.
-                if std::env::var("ZYX_CUDAC").is_err() {
+                #[cfg(feature = "cuda_c")]
+                let ptx_only = std::env::var("ZYX_CUDAC").is_err();
+                #[cfg(not(feature = "cuda_c"))]
+                let ptx_only = true;
+                if ptx_only {
                     let missing = DTypeCapability::EXP
                         | DTypeCapability::EXP2
                         | DTypeCapability::LN
@@ -2124,6 +2128,8 @@ impl CUDADevice {
                 .unwrap();
             return recv_low_latency(&reply_rx).unwrap();
         }
+        #[cfg(feature = "cuda_c")]
+        {
         let Op::Source(source) = fourth else {
             return Err(BackendError {
                 status: ErrorStatus::KernelCompilation,
@@ -2243,7 +2249,15 @@ impl CUDADevice {
                 reply,
             })
             .unwrap();
-        recv_low_latency(&reply_rx).unwrap()
+        return recv_low_latency(&reply_rx).unwrap();
+        }
+        #[cfg(not(feature = "cuda_c"))]
+        {
+            return Err(BackendError {
+                status: ErrorStatus::KernelCompilation,
+                context: "CUDA C codegen requires feature `cuda_c`".into(),
+            });
+        }
     }
 
     /// Timed launch for autotune. Returns the kernel's run time in nanos,
@@ -3094,13 +3108,16 @@ impl CUDAStatus {
     }
 }
 
+#[cfg(feature = "cuda_c")]
 #[repr(C)]
 #[derive(Debug)]
 struct _nvrtcProgram {
     _unused: [u8; 0],
 }
+#[cfg(feature = "cuda_c")]
 type nvrtcProgram = *mut _nvrtcProgram;
 
+#[cfg(feature = "cuda_c")]
 #[allow(unused)]
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(C)]
@@ -3120,6 +3137,7 @@ enum nvrtcResult {
     NVRTC_ERROR_TIME_FILE_WRITE_FAILED = 12,
 }
 
+#[cfg(feature = "cuda_c")]
 impl nvrtcResult {
     fn check(self, status: ErrorStatus) -> Result<(), BackendError> {
         if self == Self::NVRTC_SUCCESS {
