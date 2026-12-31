@@ -487,7 +487,7 @@ impl Plan {
             let value = evaluated
                 .as_ref()
                 .and_then(|values| values.get(&op).copied())
-                .or_else(|| rt.eval_symbolic_op(op, &symbolic))
+                .or_else(|| rt.eval_symbolic_ops(&[op], &symbolic).and_then(|m| m.get(&op).copied()))
                 .unwrap_or_else(|| panic!("symbolic input {op:?} does not resolve to a value"));
             vars.insert(cid, value);
         }
@@ -497,7 +497,7 @@ impl Plan {
             let value = evaluated
                 .as_ref()
                 .and_then(|values| values.get(&op).copied())
-                .or_else(|| rt.eval_symbolic_op(op, &symbolic))
+                .or_else(|| rt.eval_symbolic_ops(&[op], &symbolic).and_then(|m| m.get(&op).copied()))
                 .unwrap_or_else(|| panic!("dim {op:?} is unbound at execution time"));
             let dim = value.as_dim().unwrap_or_else(|| panic!("dim {op:?} is not an integer: {value:?}"));
             dims.insert(op, dim);

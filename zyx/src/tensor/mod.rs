@@ -576,15 +576,7 @@ impl Tensor {
             let mut rt = RT.lock();
             let n: Dim = match &shape {
                 Some(s) => {
-                    let expr = if rt.cell_is_symbolic(s.id) {
-                        match &rt.ops[s.id].op {
-                            Op::Tensor { op, graph } => (*op, *graph),
-                            other => panic!("tensor handle {} is not an Op::Tensor cell: {other:?}", s.id),
-                        }
-                        .0
-                    } else {
-                        panic!("rand: shape tid {} is not symbolic", s.id)
-                    };
+                    let expr = rt.dim_op(s.id);
                     rt.resolve_symbolic_dims(expr).into_iter().product()
                 }
                 None => 1,
@@ -804,16 +796,7 @@ impl Tensor {
         }
         let shape = Tensor::stack(&dims)?;
         let mut rt = RT.lock();
-        let shape_expr = if rt.cell_is_symbolic(shape.id) {
-            match &rt.ops[shape.id].op {
-                Op::Tensor { op, graph } => (*op, *graph),
-                other => panic!("tensor handle {} is not an Op::Tensor cell: {other:?}", shape.id),
-            }
-            .0
-        } else {
-            panic!("randint: shape tid {} is not symbolic", shape.id)
-        };
-        let n: Dim = rt.resolve_symbolic_dims(shape_expr).into_iter().product();
+        let n: Dim = rt.resolve_symbolic_dims(rt.dim_op(shape.id)).into_iter().product();
         let data: Vec<T> = (0..n).map(|_| rt.rng.range(range.clone())).collect();
         Ok(Tensor { id: rt.new_host_tensor(shape.id, data.into())? })
     }
@@ -842,16 +825,7 @@ impl Tensor {
             shape_st
                 .as_ref()
                 .map(|s| {
-                    let expr = if rt.cell_is_symbolic(s.id) {
-                        match &rt.ops[s.id].op {
-                            Op::Tensor { op, graph } => (*op, *graph),
-                            other => panic!("tensor handle {} is not an Op::Tensor cell: {other:?}", s.id),
-                        }
-                        .0
-                    } else {
-                        panic!("kaiming_uniform: shape tid {} is not symbolic", s.id)
-                    };
-                    rt.resolve_symbolic_dims(expr)
+                    rt.resolve_symbolic_dims(rt.dim_op(s.id))
                 })
                 .unwrap_or_default()
         };
@@ -889,16 +863,7 @@ impl Tensor {
             let resolved: Vec<Dim> = shape_st
                 .as_ref()
                 .map(|s| {
-                    let expr = if rt.cell_is_symbolic(s.id) {
-                        match &rt.ops[s.id].op {
-                            Op::Tensor { op, graph } => (*op, *graph),
-                            other => panic!("tensor handle {} is not an Op::Tensor cell: {other:?}", s.id),
-                        }
-                        .0
-                    } else {
-                        panic!("glorot_uniform: shape tid {} is not symbolic", s.id)
-                    };
-                    rt.resolve_symbolic_dims(expr)
+                    rt.resolve_symbolic_dims(rt.dim_op(s.id))
                 })
                 .unwrap_or_default();
             6. / (resolved[0] + resolved.iter().skip(1).product::<Dim>()) as f32

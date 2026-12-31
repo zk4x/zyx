@@ -99,111 +99,69 @@ impl Runtime {
 
     // ── scalar/symbolic op queries ──────────────────────────────────────
 
-    /// A launch-bound variable symbol.
-    pub(crate) fn is_variable_op(&self, op: OpId) -> bool {
-        matches!(&self.ops[op].op, Op::Variable(_))
-    }
-
     /// Post-order walk of a symbolic op tree. `Index` over a `Stack` is
     /// transparent: the selected element is the node's only child.
     pub(crate) fn symbolic_postorder(&self, roots: &[OpId]) -> Result<Vec<OpId>, OpId> {
+        self.walk_symbolic(roots, None)
+    }
+
+    /// Shared post-order walk. With `leaves = Some`, `Param` nodes follow their
+    /// bound symbolic leaf and `Stack` nodes are rejected (evaluation mode);
+    /// with `None`, `Param` is a leaf and `Stack` is a structural node.
+    fn walk_symbolic(&self, roots: &[OpId], leaves: Option<&Map<OpId, OpId>>) -> Result<Vec<OpId>, OpId> {
         let mut seen: Set<OpId> = Set::default();
         let mut order = Vec::new();
-        for &root in roots {
-            if root.is_null() {
+        let mut stack: Vec<(OpId, bool)> = roots.iter().rev().map(|&root| (root, false)).collect();
+        while let Some((id, done)) = stack.pop() {
+            if id.is_null() {
                 continue;
             }
-            let mut stack = vec![(root, false)];
-            while let Some((id, done)) = stack.pop() {
-                if id.is_null() {
-                    continue;
-                }
-                if done {
-                    order.push(id);
-                    continue;
-                }
-                if !seen.insert(id) {
-                    continue;
-                }
-                stack.push((id, true));
-                match &self.ops[id].op {
-                    Op::Const(_) | Op::Variable(_) | Op::Param { .. } => {}
-                    Op::Cast { x, .. } | Op::Bitcast { x, .. } | Op::Unary { x, .. } => stack.push((*x, false)),
-                    Op::Binary { x, y, .. } => {
-                        stack.push((*y, false));
-                        stack.push((*x, false));
+            if done {
+                order.push(id);
+                continue;
+            }
+            if !seen.insert(id) {
+                continue;
+            }
+            stack.push((id, true));
+            match &self.ops[id].op {
+                Op::Const(_) | Op::Variable(_) => {}
+                Op::Param { .. } => {
+                    if let Some(leaves) = leaves {
+                        let Some(&leaf) = leaves.get(&id) else { return Err(id) };
+                        stack.push((leaf, false));
                     }
-                    Op::Select { cond, if_true, if_false } => {
-                        stack.push((*if_false, false));
-                        stack.push((*if_true, false));
-                        stack.push((*cond, false));
+                }
+                op @ (Op::Cast { .. } | Op::Bitcast { .. } | Op::Unary { .. } | Op::Binary { .. } | Op::Select { .. }) => {
+                    let start = stack.len();
+                    stack.extend(op.parameters().map(|c| (c, false)));
+                    stack[start..].reverse();
+                }
+                Op::Stack { ops } => {
+                    if leaves.is_some() {
+                        return Err(id);
                     }
-                    Op::Stack { ops } => {
-                        for &o in ops.iter().rev() {
-                            stack.push((o, false));
-                        }
+                    for &o in ops.iter().rev() {
+                        stack.push((o, false));
                     }
-                    Op::Index { vec, idx } => match &self.ops[*vec].op {
-                        Op::Stack { ops } => stack.push((ops[*idx], false)),
-                        _ => return Err(id),
-                    },
+                }
+                Op::Index { vec, idx } => match &self.ops[*vec].op {
+                    Op::Stack { ops } => stack.push((ops[*idx], false)),
                     _ => return Err(id),
-                }
+                },
+                _ => return Err(id),
             }
         }
         Ok(order)
     }
 
-    /// Host value of a scalar op tree, with `Param` classes bound to their
-    /// symbolic arena expressions through `leaves`.
-    pub(crate) fn eval_symbolic_op(&self, root: OpId, leaves: &Map<OpId, OpId>) -> Option<Constant> {
-        if root.is_null() {
-            return None;
-        }
-        self.eval_symbolic_ops(&[root], leaves)?.get(&root).copied()
-    }
-
     /// Evaluate symbolic op roots in one shared postorder pass, substituting
     /// `Param` classes through their symbolic leaf expressions.
     pub(crate) fn eval_symbolic_ops(&self, roots: &[OpId], leaves: &Map<OpId, OpId>) -> Option<Map<OpId, Constant>> {
-        let mut out: Map<OpId, Constant> = Map::default();
-        out.reserve(roots.len());
-        if roots.is_empty() {
-            return Some(out);
-        }
+        let order = self.walk_symbolic(roots, Some(leaves)).ok()?;
         let mut values: Map<OpId, Constant> = Map::default();
-        let mut seen: Set<OpId> = Set::default();
-        let mut stack: Vec<(OpId, bool)> = roots.iter().map(|&root| (root, false)).collect();
-        while let Some((id, done)) = stack.pop() {
-            if id.is_null() {
-                continue;
-            }
-            if !done {
-                if !seen.insert(id) {
-                    continue;
-                }
-                stack.push((id, true));
-                match &self.ops[id].op {
-                    Op::Const(_) | Op::Variable(_) => {}
-                    Op::Param { .. } => stack.push((*leaves.get(&id)?, false)),
-                    Op::Cast { x, .. } | Op::Bitcast { x, .. } | Op::Unary { x, .. } => stack.push((*x, false)),
-                    Op::Binary { x, y, .. } => {
-                        stack.push((*y, false));
-                        stack.push((*x, false));
-                    }
-                    Op::Select { cond, if_true, if_false } => {
-                        stack.push((*if_false, false));
-                        stack.push((*if_true, false));
-                        stack.push((*cond, false));
-                    }
-                    Op::Index { vec, idx } => match &self.ops[*vec].op {
-                        Op::Stack { ops } => stack.push((ops[*idx], false)),
-                        _ => return None,
-                    },
-                    _ => return None,
-                }
-                continue;
-            }
+        values.reserve(order.len());
+        for id in order {
             let value = match &self.ops[id].op {
                 Op::Const(v) | Op::Variable(v) => *v,
                 Op::Param { .. } => {
@@ -236,20 +194,11 @@ impl Runtime {
             };
             values.insert(id, value);
         }
-        for &root in roots {
-            if root.is_null() {
-                continue;
-            }
-            out.insert(root, *values.get(&root)?);
-        }
-        Some(out)
+        Some(values)
     }
 
     /// Host value of a scalar op tree, if every leaf is a constant.
     pub(crate) fn resolve_op_const(&self, root: OpId) -> Option<Constant> {
-        if root.is_null() {
-            return None;
-        }
         self.eval_symbolic_ops(&[root], &Map::default())?.get(&root).copied()
     }
 
@@ -360,10 +309,13 @@ impl Runtime {
     }
 
     pub(crate) fn resolve_symbolic_dims(&self, shape: OpId) -> Vec<Dim> {
-        self.class_dims(shape)
-            .into_iter()
+        let dims = self.class_dims(shape);
+        let values = self.eval_symbolic_ops(&dims, &Map::default());
+        dims.into_iter()
             .map(|d| {
-                self.resolve_op_const(d)
+                values
+                    .as_ref()
+                    .and_then(|v| v.get(&d))
                     .and_then(|c| c.as_dim())
                     .unwrap_or_else(|| panic!("dim class {d:?} does not resolve to an integer"))
             })
@@ -371,13 +323,14 @@ impl Runtime {
     }
 
     fn symbolic_leaves(&self, graph: GraphId) -> Map<OpId, OpId> {
-        let mut leaves = Map::default();
-        for (&cid, leaf) in &self.graphs[graph].inputs {
-            if let Leaf::Symbolic(op) = leaf {
-                leaves.insert(cid, *op);
-            }
-        }
-        leaves
+        self.graphs[graph]
+            .inputs
+            .iter()
+            .filter_map(|(&cid, leaf)| match leaf {
+                Leaf::Symbolic(op) => Some((cid, *op)),
+                _ => None,
+            })
+            .collect()
     }
 
     pub(crate) fn resolve_dims(&self, x: OpId, keep_variables: bool) -> Vec<ResolvedDim> {
@@ -385,35 +338,31 @@ impl Runtime {
         let graph = if x.is_null() || !self.ops.contains_id(x) {
             GraphId::NULL
         } else {
-            let (_, graph) = {
-                let this = &self;
-                let tid = x;
-                match &this.ops[tid].op {
-                    Op::Tensor { op, graph } => (*op, *graph),
-                    other => panic!("tensor handle {tid:?} is not an Op::Tensor cell: {other:?}"),
-                }
-            };
-            graph
+            match &self.ops[x].op {
+                Op::Tensor { graph, .. } => *graph,
+                other => panic!("tensor handle {x:?} is not an Op::Tensor cell: {other:?}"),
+            }
         };
         let leaves = if !graph.is_null() && self.graphs.contains_id(graph) {
             self.symbolic_leaves(graph)
         } else {
             Map::default()
         };
+        let eval = |d: OpId| {
+            self.eval_symbolic_ops(&[d], &leaves).and_then(|m| m.get(&d).copied()).and_then(|c| c.as_dim())
+        };
         dims.into_iter()
             .map(|d| {
                 if !keep_variables {
                     return ResolvedDim::Static(
-                        self.eval_symbolic_op(d, &leaves)
-                            .and_then(|c| c.as_dim())
-                            .unwrap_or_else(|| panic!("dim class {d:?} does not resolve to an integer")),
+                        eval(d).unwrap_or_else(|| panic!("dim class {d:?} does not resolve to an integer")),
                     );
                 }
                 let order = self
                     .symbolic_postorder(&[d])
                     .unwrap_or_else(|id| panic!("non-symbolic op in shape expression: {:?}", self.ops[id].op));
                 let symbolic = order.iter().any(|&id| {
-                    self.is_variable_op(id)
+                    matches!(&self.ops[id].op, Op::Variable(_))
                         || matches!(&self.ops[id].op, Op::Param { .. })
                             && leaves
                                 .get(&id)
@@ -422,11 +371,7 @@ impl Runtime {
                 if symbolic {
                     ResolvedDim::Symbolic(d)
                 } else {
-                    ResolvedDim::Static(
-                        self.eval_symbolic_op(d, &leaves)
-                            .and_then(|c| c.as_dim())
-                            .unwrap_or_else(|| panic!("dim class {d:?} does not resolve")),
-                    )
+                    ResolvedDim::Static(eval(d).unwrap_or_else(|| panic!("dim class {d:?} does not resolve")))
                 }
             })
             .collect()
@@ -446,7 +391,8 @@ impl Runtime {
         if root.is_null() {
             return false;
         }
-        self.symbolic_postorder(&[root]).is_ok_and(|order| order.iter().any(|&id| self.is_variable_op(id)))
+        self.symbolic_postorder(&[root])
+            .is_ok_and(|order| order.iter().any(|&id| matches!(&self.ops[id].op, Op::Variable(_))))
     }
 
     fn preceded_by_reduce(&self, root: OpId) -> bool {
@@ -542,7 +488,7 @@ impl Runtime {
             let inputs = std::mem::take(&mut self.graphs[graph].inputs);
             let mut dims = self.class_shape(op);
             for d in &mut dims {
-                *d = self.export_symbolic_op(&inputs, *d);
+                *d = self.remap_symbolic_op(*d, None, Some(&inputs));
             }
             self.graphs[graph].inputs = inputs;
             dims
@@ -591,7 +537,7 @@ impl Runtime {
         }
     }
 
-    pub(crate) fn leaf_placement(&self, x: OpId) -> Option<OpId> {
+    pub(crate) fn leaf_buffer(&self, x: OpId) -> Option<Arc<Placement>> {
         if x.is_null() || !self.ops.contains_id(x) {
             return None;
         }
@@ -602,18 +548,13 @@ impl Runtime {
                 ref other => panic!("tensor handle {tid:?} is not an Op::Tensor cell: {other:?}"),
             }
         };
-        (graph.is_null() && matches!(self.ops[op].op, Op::Placement { .. })).then_some(op)
-    }
-
-    pub(crate) fn placement_data(&self, pid: OpId) -> Arc<Placement> {
-        match &self.ops[pid].op {
-            Op::Placement { data, .. } => Arc::clone(data),
-            other => panic!("placement node {pid:?} is not Op::Placement: {other:?}"),
+        if !graph.is_null() {
+            return None;
         }
-    }
-
-    pub(crate) fn leaf_buffer(&self, x: OpId) -> Option<Arc<Placement>> {
-        self.leaf_placement(x).map(|pid| self.placement_data(pid))
+        match &self.ops[op].op {
+            Op::Placement { data, .. } => Some(Arc::clone(data)),
+            _ => None,
+        }
     }
 
     pub fn supports_dtype(&mut self, dtype: DType) -> DTypeCapability {
@@ -821,7 +762,7 @@ impl Runtime {
     /// Replay a symbolic op tree into a graph (`gid = Some`) or back into the
     /// arena (`inputs = Some`). Graph-side symbolic leaves become graph input
     /// bindings; arena-side `Param` leaves resolve through `inputs`.
-    fn remap_symbolic_op(
+    pub(crate) fn remap_symbolic_op(
         &mut self,
         root: OpId,
         gid: Option<GraphId>,
@@ -861,24 +802,14 @@ impl Runtime {
                     Op::Stack { ops } => memo[&ops[idx]],
                     _ => unreachable!(),
                 },
-                node => {
-                    let op = match node {
-                        Op::Const(v) => Op::Const(v),
-                        Op::Variable(v) => Op::Variable(v),
-                        Op::Cast { x, dtype } => Op::Cast { x: memo[&x], dtype },
-                        Op::Bitcast { x, dtype } => Op::Bitcast { x: memo[&x], dtype },
-                        Op::Unary { x, uop } => Op::Unary { x: memo[&x], uop },
-                        Op::Binary { x, y, bop } => Op::Binary { x: memo[&x], y: memo[&y], bop },
-                        Op::Select { cond, if_true, if_false } => {
-                            Op::Select { cond: memo[&cond], if_true: memo[&if_true], if_false: memo[&if_false] }
-                        }
-                        Op::Stack { ops } => Op::Stack { ops: ops.iter().map(|o| memo[o]).collect() },
-                        other => unreachable!("remap_symbolic_op: {other:?}"),
-                    };
+                mut node => {
+                    for p in node.parameters_mut() {
+                        *p = memo[&*p];
+                    }
                     if let Some(gid) = gid {
-                        self.push_graph_op(gid, op)
+                        self.push_graph_op(gid, node)
                     } else {
-                        self.push_op(op)
+                        self.push_op(node)
                     }
                 }
             };
@@ -887,23 +818,11 @@ impl Runtime {
         memo[&root]
     }
 
-    /// Replay a symbolic op tree into graph `gid`. Symbolic leaves become
-    /// graph inputs bound through `Leaf::Symbolic`.
-    fn import_symbolic_op(&mut self, gid: GraphId, root: OpId) -> OpId {
-        self.remap_symbolic_op(root, Some(gid), None)
-    }
-
-    /// Replay a graph class expression as an arena symbolic op, substituting
-    /// each bound `Param` class with its symbolic input expression.
-    pub(crate) fn export_symbolic_op(&mut self, inputs: &Map<OpId, Leaf>, root: OpId) -> OpId {
-        self.remap_symbolic_op(root, None, Some(inputs))
-    }
-
     pub(crate) fn import_shape(&mut self, gid: GraphId, shape: OpId) -> OpId {
         if shape.is_null() {
             OpId::NULL
         } else {
-            self.import_symbolic_op(gid, shape)
+            self.remap_symbolic_op(shape, Some(gid), None)
         }
     }
 
@@ -1013,7 +932,7 @@ impl Runtime {
         let (cid, old_placement) = if matches!(self.ops[op].op, Op::Placement { .. }) {
             (self.data_input_class(gid, op), Some(op))
         } else {
-            (self.import_symbolic_op(gid, op), None)
+            (self.import_shape(gid, op), None)
         };
         match &mut self.ops[tid].op {
             Op::Tensor { op: o, graph: g } => {
@@ -1051,7 +970,7 @@ impl Runtime {
         if matches!(self.ops[op].op, Op::Placement { .. }) {
             return Ok(self.data_input_class(gid, op));
         }
-        Ok(self.import_symbolic_op(gid, op))
+        Ok(self.import_shape(gid, op))
     }
 
     fn target_graph(&mut self, xs: &[OpId]) -> GraphId {
@@ -1347,18 +1266,14 @@ impl Runtime {
 
     pub(crate) fn dim_op(&self, x: OpId) -> OpId {
         let (op, graph) = {
-            let this = &self;
             let tid = x;
-            match &this.ops[tid].op {
+            match &self.ops[tid].op {
                 Op::Tensor { op, graph } => (*op, *graph),
                 other => panic!("tensor handle {tid:?} is not an Op::Tensor cell: {other:?}"),
             }
         };
-        if graph.is_null() && !matches!(self.ops[op].op, Op::Placement { .. }) {
-            op
-        } else {
-            panic!("shape argument must be symbolic")
-        }
+        assert!(graph.is_null() && !matches!(self.ops[op].op, Op::Placement { .. }), "shape argument must be symbolic");
+        op
     }
 
     pub fn reshape(&mut self, x: OpId, shape_id: OpId) -> Result<OpId, ZyxError> {
@@ -1433,8 +1348,8 @@ impl Runtime {
         let force_store =
             grows && !graph.is_null() && self.graphs[graph].kind == GraphKind::Eager && self.preceded_by_compute(op);
         self.emit_op([x], false, OpFlush::Store { force: force_store }, |rt, gid, [x]| {
-            let lp = rt.import_symbolic_op(gid, lp_op);
-            let len = rt.import_symbolic_op(gid, len_op);
+            let lp = rt.import_shape(gid, lp_op);
+            let len = rt.import_shape(gid, len_op);
             Op::Pad { x, axis, lp, len }
         })
         .unwrap()
@@ -1444,8 +1359,8 @@ impl Runtime {
         self.emit_op([x], false, OpFlush::Store { force: false }, |rt, gid, [x]| {
             let start_op = rt.dim_op(start);
             let len_op = rt.dim_op(len);
-            let start = rt.import_symbolic_op(gid, start_op);
-            let len = rt.import_symbolic_op(gid, len_op);
+            let start = rt.import_shape(gid, start_op);
+            let len = rt.import_shape(gid, len_op);
             Op::Narrow { x, axis, start, len }
         })
         .unwrap()
@@ -1545,7 +1460,7 @@ impl Runtime {
             return Ok(());
         }
         if matches!(self.ops[op].op, Op::Placement { .. }) {
-            let data = self.placement_data(op);
+            let data = self.leaf_buffer(dst).expect("assign: dst placement has no buffer");
             let (_, src_graph) = {
                 let this = &self;
                 let tid = src;
@@ -1667,7 +1582,7 @@ impl Runtime {
                 let dtype = self.class_dtype(op);
                 let mut dims = self.class_shape(op);
                 for d in &mut dims {
-                    *d = self.export_symbolic_op(&graph_inputs, *d);
+                    *d = self.remap_symbolic_op(*d, None, Some(&graph_inputs));
                 }
                 let shape = self.shape_class_global(dims);
                 let pid = self.ops.push(OpNode {
@@ -1787,8 +1702,7 @@ impl Runtime {
     // ── plan cache, compilation and autotune ─────────────────────────────
 
     pub(crate) fn resolve_symbolic_class(&self, gid: GraphId, root: OpId) -> Option<Constant> {
-        let leaves = self.symbolic_leaves(gid);
-        self.eval_symbolic_op(root, &leaves)
+        self.eval_symbolic_ops(&[root], &self.symbolic_leaves(gid))?.get(&root).copied()
     }
 
     pub(crate) fn compile_graph(&mut self, gid: GraphId, output_set: &BTreeSet<OpId>) -> Result<Plan, ZyxError> {

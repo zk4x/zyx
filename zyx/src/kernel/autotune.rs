@@ -498,11 +498,7 @@ impl BeamSearch {
         let rt = crate::RT.lock();
         let mut args: Vec<LaunchArg> = Vec::with_capacity(tensors.len());
         for tensor in tensors {
-            if let Some(buf) = {
-                let this = &rt;
-                let x = tensor.id();
-                this.leaf_placement(x).map(|pid| this.placement_data(pid))
-            } {
+            if let Some(buf) = rt.leaf_buffer(tensor.id()) {
                 let [shard] = &buf.shards[..] else {
                     todo!("multi-shard tensor in autotune launch")
                 };

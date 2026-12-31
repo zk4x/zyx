@@ -1440,7 +1440,7 @@ impl Runtime {
                 } {
                     continue;
                 }
-                let Some(buffer) = self.leaf_placement(input).map(|pid| self.placement_data(pid)) else {
+                let Some(buffer) = self.leaf_buffer(input) else {
                     continue;
                 };
                 let [Shard { pool, .. }] = &buffer.shards[..] else {
@@ -1550,19 +1550,10 @@ impl Runtime {
                 .0;
                 inputs_map.insert(slot, Leaf::Symbolic(op));
             } else {
-                if {
-                    let this = &self;
-                    this.leaf_placement(input).map(|pid| this.placement_data(pid))
-                }
-                .is_none()
-                {
+                if self.leaf_buffer(input).is_none() {
                     self.realize(&[input])?;
                 }
-                let buffer = {
-                    let this = &self;
-                    this.leaf_placement(input).map(|pid| this.placement_data(pid))
-                }
-                .unwrap();
+                let buffer = self.leaf_buffer(input).unwrap();
                 let [Shard { pool: found, .. }] = &buffer.shards[..] else {
                     todo!("multi-shard custom kernel input")
                 };

@@ -183,11 +183,7 @@ impl FrozenTape {
         for (i, t) in inputs.into_iter().enumerate() {
             if let Some(classes) = self.input_classes.get(i) {
                 for &cid in classes {
-                    if let Some(buf) = {
-                        let this = &rt;
-                        let x = t.id;
-                        this.leaf_placement(x).map(|pid| this.placement_data(pid))
-                    } {
+                    if let Some(buf) = rt.leaf_buffer(t.id) {
                         overrides.insert(cid, crate::graph::Leaf::Data(buf));
                     } else if rt.resolve_symbolic(t.id).is_some() {
                         let op = match &rt.ops[t.id].op {
@@ -198,12 +194,7 @@ impl FrozenTape {
                         overrides.insert(cid, crate::graph::Leaf::Symbolic(op));
                     } else {
                         rt.realize(&[t.id])?;
-                        let buf = {
-                            let this = &rt;
-                            let x = t.id;
-                            this.leaf_placement(x).map(|pid| this.placement_data(pid))
-                        }
-                        .expect("replay input neither buffer nor symbolic");
+                        let buf = rt.leaf_buffer(t.id).expect("replay input neither buffer nor symbolic");
                         overrides.insert(cid, crate::graph::Leaf::Data(buf));
                     }
                 }
@@ -227,7 +218,7 @@ impl FrozenTape {
         let mut res = Vec::with_capacity(self.outputs.len());
         for (cid, dims, dtype) in &self.outputs {
             let buf = Arc::clone(out.get(cid).expect("frozen output missing from replay result"));
-            let dims: Vec<OpId> = dims.iter().map(|&d| rt.export_symbolic_op(effective_inputs, d)).collect();
+            let dims: Vec<OpId> = dims.iter().map(|&d| rt.remap_symbolic_op(d, None, Some(effective_inputs))).collect();
             let shape = rt.shape_class_global(dims);
             let tid = rt.new_eager_tensor_from_parts(shape, *dtype, buf);
             res.push(Tensor { id: tid });
