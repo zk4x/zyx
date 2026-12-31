@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use crate::{DType, Map, RT, Tensor, ZyxError, dtype::Constant, graph::GraphId, kernel::OpId, slab::SlabId};
+use crate::{DType, Map, RT, Tensor, ZyxError, dtype::Constant, graph::GraphId, kernel::{Op, OpId}, slab::SlabId};
 
 /// Tape-scoped lazy graph.
 #[cfg_attr(feature = "py", pyo3::pyclass)]
@@ -104,7 +104,10 @@ impl Tape {
         let input_classes: Vec<Vec<OpId>> = input_list
             .iter()
             .map(|t| {
-                let (op, graph) = rt.cell_parts(t.id);
+                let (op, graph) = match &rt.ops[t.id].op {
+                    Op::Tensor { op, graph } => (*op, *graph),
+                    other => panic!("tensor handle {} is not an Op::Tensor cell: {other:?}", t.id),
+                };
                 if graph == graph_id {
                     let mut base = op;
                     while let crate::kernel::Op::After { x, .. } = &rt.ops[base].op {
@@ -130,7 +133,10 @@ impl Tape {
         let outputs: Vec<(OpId, Vec<OpId>, DType)> = outputs
             .into_iter()
             .map(|t| {
-                let (class_id, graph) = rt.cell_parts(t.id);
+                let (class_id, graph) = match &rt.ops[t.id].op {
+                    Op::Tensor { op, graph } => (*op, *graph),
+                    other => panic!("tensor handle {} is not an Op::Tensor cell: {other:?}", t.id),
+                };
                 if graph != graph_id {
                     panic!("non-graph tensor in freeze: tid {}", t.id);
                 }
@@ -141,10 +147,10 @@ impl Tape {
             .collect();
 
         let output_set: BTreeSet<OpId> = outputs.iter().map(|x| x.0).collect();
-        let cache_key = rt.plan_cache_key(graph_id, &output_set);
-        if !rt.plan_cache.contains_key(&cache_key) {
+        let cache_key = rt.compiler.plan_cache_key(&rt, graph_id, &output_set);
+        if !rt.compiler.plan_cache.contains_key(&cache_key) {
             let plan = rt.compile_graph(graph_id, &output_set)?;
-            rt.plan_cache.insert(cache_key, plan);
+            rt.compiler.plan_cache.insert(cache_key, plan);
         }
         // Keep the graph alive for replay via its compiled plan; the tape
         // scope ends here, leaving graph rows dead so stale use panics.
@@ -177,21 +183,34 @@ impl FrozenTape {
         for (i, t) in inputs.into_iter().enumerate() {
             if let Some(classes) = self.input_classes.get(i) {
                 for &cid in classes {
-                    if let Some(buf) = rt.leaf_buffer(t.id) {
+                    if let Some(buf) = {
+                        let this = &rt;
+                        let x = t.id;
+                        this.leaf_placement(x).map(|pid| this.placement_data(pid))
+                    } {
                         overrides.insert(cid, crate::graph::Leaf::Data(buf));
                     } else if rt.resolve_symbolic(t.id).is_some() {
-                        let op = rt.cell_parts(t.id).0;
+                        let op = match &rt.ops[t.id].op {
+                            Op::Tensor { op, graph } => (*op, *graph),
+                            other => panic!("tensor handle {} is not an Op::Tensor cell: {other:?}", t.id),
+                        }
+                        .0;
                         overrides.insert(cid, crate::graph::Leaf::Symbolic(op));
                     } else {
                         rt.realize(&[t.id])?;
-                        let buf = rt.leaf_buffer(t.id).expect("replay input neither buffer nor symbolic");
+                        let buf = {
+                            let this = &rt;
+                            let x = t.id;
+                            this.leaf_placement(x).map(|pid| this.placement_data(pid))
+                        }
+                        .expect("replay input neither buffer nor symbolic");
                         overrides.insert(cid, crate::graph::Leaf::Data(buf));
                     }
                 }
             }
         }
         {
-            let plan = rt.plan_cache.get(&self.cache_key).expect("frozen plan missing from cache");
+            let plan = rt.compiler.plan_cache.get(&self.cache_key).expect("frozen plan missing from cache");
             // Data defaults are already in the plan's base placement table;
             // only symbolic bindings are needed for output-shape export.
             for (&cid, leaf) in &plan.inputs {
@@ -201,7 +220,7 @@ impl FrozenTape {
             }
         }
         let out = {
-            let plan = rt.plan_cache.get(&self.cache_key).expect("frozen plan missing from cache");
+            let plan = rt.compiler.plan_cache.get(&self.cache_key).expect("frozen plan missing from cache");
             plan.replay(&rt, &overrides)?
         };
         let effective_inputs = &overrides;

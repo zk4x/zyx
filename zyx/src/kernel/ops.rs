@@ -71,6 +71,10 @@ pub enum Op {
     // ops that exist in both
     /// A compile-time constant scalar.
     Const(Constant),
+    /// A launch-bound variable: same layout and stored default value as
+    /// [`Op::Const`], but excluded from constant folding and bound from a
+    /// `ParamKind::Variable` graph input.
+    Variable(Constant),
     /// A kernel parameter — one of the arguments passed to the compiled GPU
     /// kernel at launch.
     ///
@@ -1272,6 +1276,7 @@ impl Op {
             Op::Detach { .. } => 43,
             Op::Placement { .. } => 44,
             Op::Tensor { .. } => 45,
+            Op::Variable(_) => 46,
         }
     }
 }
@@ -1280,6 +1285,7 @@ impl PartialEq for Op {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Op::Const(a), Op::Const(b)) => a == b,
+            (Op::Variable(a), Op::Variable(b)) => a == b,
             (
                 Op::Param { dtype: ad, kind: ak, shape: as_, id: ac, bounds: ab },
                 Op::Param { dtype: bd, kind: bk, shape: bs, id: bc, bounds: bb },
@@ -1357,7 +1363,7 @@ impl Hash for Op {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.disc().hash(state);
         match self {
-            Op::Const(c) => c.hash(state),
+            Op::Const(c) | Op::Variable(c) => c.hash(state),
             // `id` is included: it is canonicalized to head-order
             // ordinals before any cache lookup, so structurally
             // identical kernels hash identically and share programs.
@@ -1521,6 +1527,7 @@ impl Ord for Op {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         match (self, other) {
             (Op::Const(a), Op::Const(b)) => a.cmp(b),
+            (Op::Variable(a), Op::Variable(b)) => a.cmp(b),
             (
                 Op::Param { dtype: ad, kind: ak, shape: as_, id: ac, bounds: ab },
                 Op::Param { dtype: bd, kind: bk, shape: bs, id: bc, bounds: bb },
@@ -1914,6 +1921,7 @@ impl Op {
     pub(crate) fn parameters_mut(&mut self) -> ParamsMut<'_> {
         match self {
             Op::Const { .. }
+            | Op::Variable(_)
             | Op::Storage { .. }
             | Op::EndLoop
             | Op::Barrier
@@ -2058,6 +2066,7 @@ impl Op {
     fn param_at(&self, i: usize) -> Option<OpId> {
         match self {
             Op::Const { .. }
+            | Op::Variable(_)
             | Op::Storage { .. }
             | Op::EndLoop
             | Op::Barrier
@@ -2707,6 +2716,10 @@ impl SerBin for Op {
                 x.ser_bin(out);
             }
             Op::Placement { .. } | Op::Tensor { .. } => todo!("runtime-only op is not serialized"),
+            Op::Variable(v) => {
+                39u8.ser_bin(out);
+                v.ser_bin(out);
+            }
             Op::Dim { axis, len } => {
                 38u8.ser_bin(out);
                 axis.ser_bin(out);
@@ -2844,6 +2857,7 @@ impl DeBin for Op {
             36 => Op::Spirv(DeBin::de_bin(offset, bytes)?),
             37 => Op::PTX(DeBin::de_bin(offset, bytes)?),
             38 => Op::Dim { axis: DeBin::de_bin(offset, bytes)?, len: DeBin::de_bin(offset, bytes)? },
+            39 => Op::Variable(DeBin::de_bin(offset, bytes)?),
             _ => return Err(bad_tag(tag, *offset)),
         };
         Ok(op)

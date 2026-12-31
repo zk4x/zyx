@@ -90,7 +90,7 @@ impl Kernel {
                 Op::After { .. } | Op::ToDevice { .. } | Op::Contiguous { .. } | Op::Program { .. } | Op::Kernel(_) => {
                     todo!()
                 }
-                Op::Placement { .. } | Op::Tensor { .. } => todo!(),
+                Op::Placement { .. } | Op::Tensor { .. } | Op::Variable(_) => todo!(),
                 // Graph-only marker, erased at kernelization: never present.
                 Op::Detach { .. } => {
                     todo!()

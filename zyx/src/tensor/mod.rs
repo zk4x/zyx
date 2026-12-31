@@ -10,11 +10,12 @@
 use crate::backend::DTypeCapability;
 use crate::dtype::{Constant, DType};
 use crate::error::ZyxError;
-use crate::kernel::{BOp, IDX_T, OpId, UOp};
+use crate::kernel::{BOp, IDX_T, Op, OpId, UOp};
 use crate::runtime::ResolvedDim;
 use crate::scalar::{Float, Scalar};
 use crate::scalar::{bf16, f8e4m3, f8e5m2, f16};
 use crate::shape::{Dim, UAxis, into_axes, into_axis};
+use crate::slab::SlabId;
 use crate::{DebugMask, RT};
 use std::fmt::{Debug, Display};
 use std::iter::{once, repeat_n};
@@ -220,7 +221,18 @@ impl Tensor {
     /// ```
     #[must_use]
     pub fn is_realized(&self) -> bool {
-        RT.lock().is_realized(self.id)
+        let rt = RT.lock();
+        let (op, graph) = match &rt.ops[self.id].op {
+            Op::Tensor { op, graph } => (*op, *graph),
+            other => panic!("tensor handle {} is not an Op::Tensor cell: {other:?}", self.id),
+        };
+        if graph.is_null() {
+            return match &rt.ops[op].op {
+                Op::Placement { .. } => true,
+                _ => rt.resolve_op_const(op).is_some(),
+            };
+        }
+        rt.graphs.get(graph).is_some_and(|g| matches!(g.inputs.get(&op), Some(crate::graph::Leaf::Data(_))))
     }
 
     /// Return the device's capability for the given dtype.
@@ -412,8 +424,8 @@ impl Tensor {
     ///
     /// The value is bound per launch through backend variable slots (and
     /// excluded from program cache keys), but it is still a concrete value
-    /// host-side: dim expressions over variables always fold. See the
-    /// Const vs Variable mechanics documented on the symbolic `Expr` type.
+    /// host-side: dim expressions over variables always fold. See `Op::Const`
+    /// and `Op::Variable` for the op-level distinction.
     ///
     /// # Example
     ///
@@ -565,7 +577,11 @@ impl Tensor {
             let n: Dim = match &shape {
                 Some(s) => {
                     let expr = if rt.cell_is_symbolic(s.id) {
-                        rt.cell_parts(s.id).0
+                        match &rt.ops[s.id].op {
+                            Op::Tensor { op, graph } => (*op, *graph),
+                            other => panic!("tensor handle {} is not an Op::Tensor cell: {other:?}", s.id),
+                        }
+                        .0
                     } else {
                         panic!("rand: shape tid {} is not symbolic", s.id)
                     };
@@ -789,7 +805,11 @@ impl Tensor {
         let shape = Tensor::stack(&dims)?;
         let mut rt = RT.lock();
         let shape_expr = if rt.cell_is_symbolic(shape.id) {
-            rt.cell_parts(shape.id).0
+            match &rt.ops[shape.id].op {
+                Op::Tensor { op, graph } => (*op, *graph),
+                other => panic!("tensor handle {} is not an Op::Tensor cell: {other:?}", shape.id),
+            }
+            .0
         } else {
             panic!("randint: shape tid {} is not symbolic", shape.id)
         };
@@ -823,7 +843,11 @@ impl Tensor {
                 .as_ref()
                 .map(|s| {
                     let expr = if rt.cell_is_symbolic(s.id) {
-                        rt.cell_parts(s.id).0
+                        match &rt.ops[s.id].op {
+                            Op::Tensor { op, graph } => (*op, *graph),
+                            other => panic!("tensor handle {} is not an Op::Tensor cell: {other:?}", s.id),
+                        }
+                        .0
                     } else {
                         panic!("kaiming_uniform: shape tid {} is not symbolic", s.id)
                     };
@@ -866,7 +890,11 @@ impl Tensor {
                 .as_ref()
                 .map(|s| {
                     let expr = if rt.cell_is_symbolic(s.id) {
-                        rt.cell_parts(s.id).0
+                        match &rt.ops[s.id].op {
+                            Op::Tensor { op, graph } => (*op, *graph),
+                            other => panic!("tensor handle {} is not an Op::Tensor cell: {other:?}", s.id),
+                        }
+                        .0
                     } else {
                         panic!("glorot_uniform: shape tid {} is not symbolic", s.id)
                     };
@@ -4231,7 +4259,7 @@ impl Tensor {
         }
 
         // The target shape is built from the operands' dim resolution —
-        // `resolve_shape_without_variables` classifies every axis as
+        // `resolve_dims(..., true)` classifies every axis as
         // - Static(1) vs anything -> the other side's dim tensor
         // - Static vs Static -> max (equality checked above)
         // - Symbolic vs Symbolic -> the left side's dim tensor (folded values
@@ -4241,7 +4269,7 @@ impl Tensor {
         //   (folded values already agree; the check defers nothing)
         let (rdx, rdy) = {
             let rt = RT.lock();
-            (rt.resolve_shape_without_variables(x.id), rt.resolve_shape_without_variables(y.id))
+            (rt.resolve_dims(x.id, true), rt.resolve_dims(y.id, true))
         };
         let sdx = x.shape();
         let sdy = y.shape();

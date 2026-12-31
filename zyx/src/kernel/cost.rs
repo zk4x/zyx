@@ -136,7 +136,7 @@ impl Kernel {
                 | Op::Const(_)
                 | Op::Dim { .. }
                 | Op::Range { .. } => true,
-                Op::Placement { .. } | Op::Tensor { .. } => todo!("runtime-only op reached cost"),
+                Op::Placement { .. } | Op::Tensor { .. } | Op::Variable(_) => todo!("runtime-only op reached cost"),
                 Op::Store { .. } | Op::Copy { .. } | Op::TT(_) | Op::EndLoop | Op::Barrier => false,
                 // Counted loops produce the induction value; boolean
                 // loops (conditionals) produce nothing, like `If` did.
@@ -587,7 +587,7 @@ impl Kernel {
                     wi_barriers += loop_mult;
                 }
                 Op::Source(_) | Op::Spirv(_) => todo!(),
-                Op::Placement { .. } | Op::Tensor { .. } => todo!("runtime-only op reached cost"),
+                Op::Placement { .. } | Op::Tensor { .. } | Op::Variable(_) => todo!("runtime-only op reached cost"),
                 Op::GPU(ref g) => match g.as_ref() {
                     GPUOp::LocalWorkSize(_) | GPUOp::Grid(_) | GPUOp::Params(_) => todo!(),
                     // A subgroup barrier: one instruction, and a stall.

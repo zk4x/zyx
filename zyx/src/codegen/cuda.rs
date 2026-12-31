@@ -804,7 +804,9 @@ impl Kernel {
                     loop_id -= 1;
                 }
                 Op::Barrier => _ = writeln!(source, "{indent}__syncthreads();"),
-                Op::Placement { .. } | Op::Tensor { .. } => todo!("runtime-only op reached CUDA codegen"),
+                Op::Placement { .. } | Op::Tensor { .. } | Op::Variable(_) => {
+                    todo!("runtime-only op reached CUDA codegen")
+                }
             }
             op_id = self.next_op(op_id);
         }

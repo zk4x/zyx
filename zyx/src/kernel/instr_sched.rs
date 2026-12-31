@@ -358,7 +358,8 @@ impl Kernel {
                 | Op::Program { .. }
                 | Op::Kernel(_)
                 | Op::Placement { .. }
-                | Op::Tensor { .. } => {
+                | Op::Tensor { .. }
+                | Op::Variable(_) => {
                     todo!()
                 }
                 Op::GPU(g) => match g.as_ref() {

@@ -704,7 +704,8 @@ impl Kernel {
                 | Op::Program { .. }
                 | Op::Kernel(_)
                 | Op::Placement { .. }
-                | Op::Tensor { .. } => {
+                | Op::Tensor { .. }
+                | Op::Variable(_) => {
                     return Err(BackendError {
                         status: ErrorStatus::KernelCompilation,
                         context: "C codegen: ConstView/LoadView/StoreView/Move/Reduce should not appear".into(),

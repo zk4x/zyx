@@ -406,7 +406,9 @@ impl Kernel {
             let result_dtype = dtypes.get(&op_id).map(|(dt, _)| *dt);
             let storage = Cap::STORAGE;
             let cap = match op {
-                Op::Placement { .. } | Op::Tensor { .. } => todo!("runtime-only op reached required_capabilities"),
+                Op::Placement { .. } | Op::Tensor { .. } | Op::Variable(_) => {
+                    todo!("runtime-only op reached required_capabilities")
+                }
                 Op::Unary { uop, .. } => match uop {
                     UOp::Neg => Cap::NEG,
                     UOp::Not | UOp::BitNot => Cap::BITNOT,
@@ -552,6 +554,7 @@ impl Kernel {
                 | Op::Kernel(_)
                 | Op::Placement { .. }
                 | Op::Tensor { .. }
+                | Op::Variable(_)
                 | Op::TT(TTOp::Copy { .. })
                 | Op::TT(TTOp::Setadczw { .. })
                 | Op::TT(TTOp::Setadcx { .. })
@@ -1054,7 +1057,9 @@ impl Kernel {
         for _ in 0..250000 {
             match self.ops[op_id].op {
                 Op::Source(_) => todo!(),
-                Op::Placement { .. } | Op::Tensor { .. } => todo!("runtime-only op has no kernel dtype"),
+                Op::Placement { .. } | Op::Tensor { .. } | Op::Variable(_) => {
+                    todo!("runtime-only op has no kernel dtype")
+                }
                 Op::GPU(ref g) => match g.as_ref() {
                     GPUOp::LocalWorkSize(_) | GPUOp::Grid(_) | GPUOp::Params(_) => {
                         todo!("GPU launch descriptor has no result dtype")

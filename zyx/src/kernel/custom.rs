@@ -22,7 +22,7 @@ use std::sync::Arc;
 use crate::backend::{Cmd, CmdQueue, DeviceInfo, GwsDim, LaunchArg, Placement, ProgramId, Shard};
 use crate::dtype::Constant;
 use crate::error::BackendError;
-use crate::graph::{Leaf, OpNode};
+use crate::graph::{GraphId, Leaf, OpNode};
 use crate::kernel::{
     BOp, GPUOp, IDX_T, Kernel, LdMatrixDims, LdMatrixNum, LdMatrixTrans, LdMatrixType, MMADType, MMADims, MMALayout, MemScope,
     Op, OpId, PTXOp, ParamKind, RangeKind, SourceBlock, UOp, ops::TileDim,
@@ -1393,12 +1393,30 @@ impl Runtime {
         // Routing mirrors `Runtime::stack`: the graph path runs iff any
         // operand is a graph tensor of the current tape; otherwise the
         // kernel launches eagerly.
-        let any_graph = inputs.iter().any(|&input| !self.cell_parts(input).1.is_null());
+        let any_graph = inputs.iter().any(|&input| {
+            !{
+                let this = &self;
+                let tid = input;
+                match &this.ops[tid].op {
+                    Op::Tensor { op, graph } => (*op, *graph),
+                    other => panic!("tensor handle {tid:?} is not an Op::Tensor cell: {other:?}"),
+                }
+            }
+            .1
+            .is_null()
+        });
         if any_graph {
             let graph_id = inputs
                 .iter()
                 .find_map(|&input| {
-                    let (_, graph) = self.cell_parts(input);
+                    let (_, graph) = {
+                        let this = &self;
+                        let tid = input;
+                        match &this.ops[tid].op {
+                            Op::Tensor { op, graph } => (*op, *graph),
+                            other => panic!("tensor handle {tid:?} is not an Op::Tensor cell: {other:?}"),
+                        }
+                    };
                     (!graph.is_null()).then_some(graph)
                 })
                 .unwrap();
@@ -1407,10 +1425,24 @@ impl Runtime {
 
             let prog_pool = program.dev.pool();
             for &input in inputs {
-                if self.is_graph(input) {
+                if {
+                    let this = &self;
+                    !{
+                        let this = &this;
+                        let tid = input;
+                        match &this.ops[tid].op {
+                            Op::Tensor { op, graph } => (*op, *graph),
+                            other => panic!("tensor handle {tid:?} is not an Op::Tensor cell: {other:?}"),
+                        }
+                    }
+                    .1
+                    .is_null()
+                } {
                     continue;
                 }
-                let Some(buffer) = self.leaf_buffer(input) else { continue };
+                let Some(buffer) = self.leaf_placement(input).map(|pid| self.placement_data(pid)) else {
+                    continue;
+                };
                 let [Shard { pool, .. }] = &buffer.shards[..] else {
                     todo!("multi-shard custom kernel input check")
                 };
@@ -1446,8 +1478,10 @@ impl Runtime {
                 let sc = self.shape_class_global(dims);
                 if self.cell_is_symbolic(sid) {
                     self.release(sid);
+                    shape_classes.push(self.import_shape(graph_id, sc));
+                } else {
+                    shape_classes.push(sc);
                 }
-                shape_classes.push(sc);
             }
 
             let node = Op::Kernel(Box::new(super::ops::CustomKernel {
@@ -1505,13 +1539,30 @@ impl Runtime {
         for (i, &input) in inputs.iter().enumerate() {
             let slot = OpId::from(i);
             if self.resolve_symbolic(input).is_some() {
-                let op = self.cell_parts(input).0;
+                let op = {
+                    let this = &self;
+                    let tid = input;
+                    match &this.ops[tid].op {
+                        Op::Tensor { op, graph } => (*op, *graph),
+                        other => panic!("tensor handle {tid:?} is not an Op::Tensor cell: {other:?}"),
+                    }
+                }
+                .0;
                 inputs_map.insert(slot, Leaf::Symbolic(op));
             } else {
-                if self.leaf_buffer(input).is_none() {
+                if {
+                    let this = &self;
+                    this.leaf_placement(input).map(|pid| this.placement_data(pid))
+                }
+                .is_none()
+                {
                     self.realize(&[input])?;
                 }
-                let buffer = self.leaf_buffer(input).unwrap();
+                let buffer = {
+                    let this = &self;
+                    this.leaf_placement(input).map(|pid| this.placement_data(pid))
+                }
+                .unwrap();
                 let [Shard { pool: found, .. }] = &buffer.shards[..] else {
                     todo!("multi-shard custom kernel input")
                 };
@@ -1615,7 +1666,19 @@ impl Runtime {
             let buffer_id = out[&OpId::from(inputs.len() + j)].clone();
             let dim_ops: Vec<OpId> = shape.iter().map(|&d| self.push_op(Op::Const(Constant::idx(d)))).collect();
             let shape_id = self.shape_class_global(dim_ops);
-            let id = self.new_placement_tensor(buffer_id, dtype, shape_id);
+            let pid = self.ops.push(OpNode {
+                op: Op::Placement { data: buffer_id, dtype, shape: shape_id },
+                class_of: OpId::NULL,
+                next_in_class: OpId::NULL,
+            });
+            self.rcs.insert(pid, 0);
+            self.placement_retain(pid);
+            let id = self.ops.push(OpNode {
+                op: Op::Tensor { op: pid, graph: GraphId::NULL },
+                class_of: OpId::NULL,
+                next_in_class: OpId::NULL,
+            });
+            self.rcs.insert(id, 1);
             tensors.push(id);
         }
 

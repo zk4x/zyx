@@ -60,6 +60,7 @@ use crate::runtime::Runtime;
 
 mod backend;
 mod codegen;
+mod compiler;
 mod dtype;
 mod error;
 mod graph;
@@ -250,7 +251,7 @@ pub(crate) fn debug_mask() -> DebugMask {
 /// Whether on-disk cache reads are skipped and refreshed (`ZYX_REFRESH_CACHE`).
 ///
 /// Covers every disk cache: the compiled-object cache of the C backend and the
-/// autotune cache in [`Runtime::get_or_autotune`]. Existing entries are not
+/// autotune cache of the compiler. Existing entries are not
 /// read; fresh results are written back.
 pub(crate) fn cache_refresh() -> bool {
     std::env::var_os("ZYX_REFRESH_CACHE").is_some()

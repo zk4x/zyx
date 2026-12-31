@@ -469,7 +469,7 @@ impl Runtime {
             return 0;
         }
         match &self.ops[class].op {
-            Op::Const(_) => 0,
+            Op::Const(_) | Op::Variable(_) => 0,
             Op::Select { cond, if_true, if_false } => {
                 let st = self.class_rank(*if_true);
                 if st != 0 {
@@ -582,7 +582,7 @@ impl Runtime {
             return Vec::new();
         }
         match &self.ops[class].op {
-            Op::Const(_) => Vec::new(),
+            Op::Const(_) | Op::Variable(_) => Vec::new(),
             Op::Select { cond, if_true, if_false } => {
                 if self.class_rank(*if_true) != 0 {
                     return self.class_shape(*if_true);
@@ -683,7 +683,7 @@ impl Runtime {
 
     pub(crate) fn class_dtype(&self, class: OpId) -> DType {
         match &self.ops[class].op {
-            Op::Const(c) => c.dtype(),
+            Op::Const(c) | Op::Variable(c) => c.dtype(),
             Op::Index { vec, idx } => match &self.ops[*vec].op {
                 Op::Stack { ops } => self.class_dtype(ops[*idx]),
                 Op::Kernel(inner) => inner.outputs[*idx].2,

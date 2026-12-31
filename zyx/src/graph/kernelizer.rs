@@ -1668,7 +1668,8 @@ impl Kernelizer<'_> {
                 for load in &kernel.loads {
                     let stored = self.jit_kernels.values().any(|k| k.stores.contains(load));
                     let in_outputs = self.jit_kernels.values().any(|k| k.outputs.contains(load));
-                    let is_input = inputs.contains(load) || matches!(self.ops[*load].op, Op::Param { .. });
+                    let is_input =
+                        inputs.contains(load) || matches!(self.ops[*load].op, Op::Param { .. } | Op::Variable(_));
                     if !stored && !is_input {
                         panic!(
                             "DEBUG kernelize: load class {load:?} (node {:?}) of kernel {kid:?} is not stored anywhere (in_outputs={in_outputs}) and is not an input",
@@ -2099,6 +2100,15 @@ impl Kernelizer<'_> {
             let node = self.ops[c].op.clone();
             let op_id = match node {
                 Op::Const(value) => self.jit_kernels[kid].kernel.push_back(Op::Const(value)),
+                Op::Variable(value) => {
+                    let dtype = value.dtype();
+                    let op_id = self.jit_kernels[kid].kernel.variable(dtype);
+                    if dtype == IDX_T {
+                        self.jit_kernels[kid].kernel.set_param_bounds(op_id, (0, crate::shape::Dim::MAX));
+                    }
+                    self.jit_kernels[kid].loads.push(c);
+                    op_id
+                }
                 Op::Param { dtype, shape, id: cons_id, .. } => {
                     debug_assert!(shape.is_null(), "dim-variable leaf must be scalar, got shape {:?}", shape);
                     debug_assert!(dtype == IDX_T, "dim-variable leaf must be {:?}-typed, got {:?}", IDX_T, dtype);

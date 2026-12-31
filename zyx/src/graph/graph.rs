@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use crate::{
-    Map,
+    Map, Set,
     backend::Placement,
     kernel::{Op, OpId},
     slab::SlabId,
@@ -67,6 +67,8 @@ pub struct Graph {
     pub(crate) placement_ids: Map<OpId, OpId>,
     pub(crate) max_input_id: u32,
     pub(crate) outputs: Vec<OpId>,
+    /// Tensor cells currently owned by this graph.
+    pub(crate) cells: Set<OpId>,
 }
 
 impl Graph {
@@ -79,6 +81,7 @@ impl Graph {
             placement_ids: Map::default(),
             max_input_id: 0,
             outputs: Vec::new(),
+            cells: Set::default(),
         }
     }
 }

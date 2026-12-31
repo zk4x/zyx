@@ -3,7 +3,11 @@
 
 use std::ops::Neg;
 
-use crate::{Float, RT, Scalar, Tensor, error::ZyxError, kernel::UOp};
+use crate::{
+    Float, RT, Scalar, Tensor, error::ZyxError,
+    kernel::{Op, UOp},
+    slab::SlabId,
+};
 
 impl Tensor {
     #[allow(clippy::needless_pass_by_value)]
@@ -116,10 +120,18 @@ impl Tensor {
         let seed = x.sign() * t.sqrt();
         // Stop-gradient on the seed (graph tensors only): the backward
         // must never route through the seed's singularity at x = 0.
-        let mut g = if RT.lock().is_graph(seed.id) {
-            seed.detach().unwrap()
-        } else {
+        let mut g = if {
+            let rt = RT.lock();
+            match &rt.ops[seed.id].op {
+                Op::Tensor { op, graph } => (*op, *graph),
+                other => panic!("tensor handle {} is not an Op::Tensor cell: {other:?}", seed.id),
+            }
+            .1
+            .is_null()
+        } {
             seed
+        } else {
+            seed.detach().unwrap()
         };
         let c = Tensor::from(core::f32::consts::PI.sqrt() / 2.0);
         for _ in 0..2 {

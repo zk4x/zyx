@@ -71,7 +71,8 @@ impl Kernel {
                 | Op::Program { .. }
                 | Op::Kernel(_)
                 | Op::Placement { .. }
-                | Op::Tensor { .. } => {
+                | Op::Tensor { .. }
+                | Op::Variable(_) => {
                     unreachable!()
                 }
                 Op::GPU(ref g) => match g.as_ref() {
@@ -182,7 +183,8 @@ impl Kernel {
                 | Op::Program { .. }
                 | Op::Kernel(_)
                 | Op::Placement { .. }
-                | Op::Tensor { .. } => {
+                | Op::Tensor { .. }
+                | Op::Variable(_) => {
                     unreachable!()
                 }
                 Op::GPU(g) => match g.as_ref() {

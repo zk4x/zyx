@@ -106,7 +106,9 @@ impl Kernel {
                 Op::After { .. } | Op::ToDevice { .. } | Op::Contiguous { .. } | Op::Program { .. } | Op::Kernel(_) => {
                     todo!()
                 }
-                Op::Placement { .. } | Op::Tensor { .. } => todo!("runtime-only op reached constant folding"),
+                Op::Placement { .. } | Op::Tensor { .. } | Op::Variable(_) => {
+                    todo!("runtime-only op reached constant folding")
+                }
                 // Graph-only marker, erased at kernelization: never present.
                 Op::Detach { .. } => {
                     todo!()

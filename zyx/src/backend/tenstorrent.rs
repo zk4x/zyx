@@ -736,7 +736,7 @@ impl Dev {
                 dst: OpId::from(1),
                 dst_pool: self.pool(),
                 dst_dtype: dtype,
-                dst_dims: phys_dims.iter().map(|&d| rt.push_const_global(Constant::idx(d))).collect(),
+                dst_dims: phys_dims.iter().map(|&d| rt.push_op(Op::Const(Constant::idx(d)))).collect(),
             });
             let mut boundary = Map::default();
             boundary.insert(OpId::from(0), Leaf::Data(Arc::clone(src)));
@@ -754,7 +754,7 @@ impl Dev {
             dst: OpId::from(1),
             dst_pool: Pool::Host,
             dst_dtype: dtype,
-            dst_dims: shape.iter().map(|&d| rt.push_const_global(Constant::idx(d))).collect(),
+            dst_dims: shape.iter().map(|&d| rt.push_op(Op::Const(Constant::idx(d)))).collect(),
         });
         let mut boundary = Map::default();
         boundary.insert(OpId::from(0), Leaf::Data(Arc::clone(src)));
@@ -792,7 +792,7 @@ impl Dev {
             dst: OpId::from(1),
             dst_pool: self.pool(),
             dst_dtype: dtype,
-            dst_dims: phys_dims.iter().map(|&d| rt.push_const_global(Constant::idx(d))).collect(),
+            dst_dims: phys_dims.iter().map(|&d| rt.push_op(Op::Const(Constant::idx(d)))).collect(),
         });
         let mut boundary = Map::default();
         boundary.insert(OpId::from(0), Leaf::Data(staged));
@@ -849,7 +849,7 @@ impl Dev {
                 dst: OpId::from(1),
                 dst_pool,
                 dst_dtype: dtype,
-                dst_dims: phys_dims.iter().map(|&d| rt.push_const_global(Constant::idx(d))).collect(),
+                dst_dims: phys_dims.iter().map(|&d| rt.push_op(Op::Const(Constant::idx(d)))).collect(),
             });
             let mut boundary = Map::default();
             boundary.insert(OpId::from(0), Leaf::Data(Arc::clone(src)));
@@ -867,7 +867,7 @@ impl Dev {
             dst: OpId::from(1),
             dst_pool: Pool::Host,
             dst_dtype: dtype,
-            dst_dims: phys_dims.iter().map(|&d| rt.push_const_global(Constant::idx(d))).collect(),
+            dst_dims: phys_dims.iter().map(|&d| rt.push_op(Op::Const(Constant::idx(d)))).collect(),
         });
         let mut boundary = Map::default();
         boundary.insert(OpId::from(0), Leaf::Data(Arc::clone(src)));
@@ -906,7 +906,7 @@ impl Dev {
             dst: OpId::from(1),
             dst_pool,
             dst_dtype: dtype,
-            dst_dims: shape.iter().map(|&d| rt.push_const_global(Constant::idx(d))).collect(),
+            dst_dims: shape.iter().map(|&d| rt.push_op(Op::Const(Constant::idx(d)))).collect(),
         });
         let mut boundary = Map::default();
         boundary.insert(OpId::from(0), Leaf::Data(staged));
