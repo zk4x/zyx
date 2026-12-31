@@ -63,12 +63,22 @@ pub struct Graph {
     pub(crate) rc: u32,
     pub(crate) ops: Vec<OpId>,
     pub(crate) inputs: Map<OpId, Leaf>,
+    /// Placement node retaining each `Leaf::Data` input binding.
+    pub(crate) placement_ids: Map<OpId, OpId>,
     pub(crate) max_input_id: u32,
     pub(crate) outputs: Vec<OpId>,
 }
 
 impl Graph {
     pub fn new(kind: GraphKind) -> Self {
-        Self { kind, rc: 0, ops: Vec::new(), inputs: Map::default(), max_input_id: 0, outputs: Vec::new() }
+        Self {
+            kind,
+            rc: 0,
+            ops: Vec::new(),
+            inputs: Map::default(),
+            placement_ids: Map::default(),
+            max_input_id: 0,
+            outputs: Vec::new(),
+        }
     }
 }

@@ -5,24 +5,26 @@ use crate::{
     dtype::Constant,
     graph::GraphId,
     kernel::{BOp, Op, OpId, UOp},
-    runtime::{Runtime, TensorKind},
+    runtime::Runtime,
     shape::{Dim, UAxis},
-    tensor::TensorId,
     types::TinyVec,
 };
 use std::collections::BTreeSet;
 
 impl Runtime {
-    pub(crate) fn gradient(&mut self, target: TensorId, sources: Set<TensorId>, graph_id: GraphId) -> Map<TensorId, TensorId> {
-        let target_class = match self.tensors[target] {
-            TensorKind::Op { op, graph, .. } if graph == graph_id => op,
-            _ => panic!("gradient on non-graph tensor"),
-        };
+    pub(crate) fn gradient(&mut self, target: OpId, sources: Set<OpId>, graph_id: GraphId) -> Map<OpId, OpId> {
+        let (target_class, target_graph) = self.cell_parts(target);
+        if target_graph != graph_id {
+            panic!("gradient on non-graph tensor");
+        }
         let source_classes: Set<OpId> = sources
             .iter()
-            .map(|tid| match self.tensors[*tid] {
-                TensorKind::Op { op, graph, .. } if graph == graph_id => op,
-                _ => panic!("one of the sources is non-graph tensor: {tid}"),
+            .map(|tid| {
+                let (op, graph) = self.cell_parts(*tid);
+                if graph != graph_id {
+                    panic!("one of the sources is non-graph tensor: {tid}");
+                }
+                op
             })
             .collect();
 
@@ -491,7 +493,9 @@ impl Runtime {
                 | Op::Barrier
                 | Op::Wmma { .. }
                 | Op::TT { .. }
-                | Op::Dim { .. } => {
+                | Op::Dim { .. }
+                | Op::Placement { .. }
+                | Op::Tensor { .. } => {
                     unreachable!("gradient runs on graph ops, never kernel-only: {:?}", self.ops[nid].op)
                 }
             }
@@ -502,10 +506,10 @@ impl Runtime {
         let mut res = Map::default();
         for tid in sources {
             let dtype = self.dtype(tid);
-            let src_class = match self.tensors[tid] {
-                TensorKind::Op { op, .. } => op,
-                _ => panic!("gradient source {tid} is not a graph tensor"),
-            };
+            let (src_class, src_graph) = self.cell_parts(tid);
+            if src_graph != graph_id {
+                panic!("gradient source {tid} is not a graph tensor");
+            }
             let grad_class = match grads.get(&src_class) {
                 Some(&gcid) => gcid,
                 None => {
@@ -520,8 +524,7 @@ impl Runtime {
                     self.push_graph_op(graph_id, Op::Expand { x: zero_cid, shape: shape_cid })
                 }
             };
-            self.graphs[graph_id].rc += 1;
-            let grad_tid = self.tensors.push(TensorKind::Op { rc: 1, graph: graph_id, op: grad_class });
+            let grad_tid = self.new_graph_tensor(graph_id, grad_class);
             res.insert(tid, grad_tid);
         }
         res

@@ -461,7 +461,9 @@ impl Kernel {
                     | Op::Kernel(_)
                     | Op::TT(_)
                     | Op::Spirv(_)
-                    | Op::PTX(_) => false,
+                    | Op::PTX(_)
+                    | Op::Placement { .. }
+                    | Op::Tensor { .. } => false,
                     Op::GPU(g) => match g.as_ref() {
                         crate::kernel::GPUOp::Shuffle { .. } | crate::kernel::GPUOp::ShuffleXor { .. } => slot < 2,
                         crate::kernel::GPUOp::LocalWorkSize(_)

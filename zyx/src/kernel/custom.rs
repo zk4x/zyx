@@ -27,10 +27,9 @@ use crate::kernel::{
     BOp, GPUOp, IDX_T, Kernel, LdMatrixDims, LdMatrixNum, LdMatrixTrans, LdMatrixType, MMADType, MMADims, MMALayout, MemScope,
     Op, OpId, PTXOp, ParamKind, RangeKind, SourceBlock, UOp, ops::TileDim,
 };
-use crate::runtime::{Runtime, TensorKind};
+use crate::runtime::Runtime;
 use crate::shape::UAxis;
-use crate::slab::Slab;
-use crate::tensor::TensorId;
+use crate::slab::{Slab, SlabId};
 use crate::types::TinyVec;
 use crate::{DType, Tensor, ZyxError, bf16, f16, shape::Dim};
 use crate::{Dev, Map, Scalar, Set};
@@ -1349,8 +1348,8 @@ impl CompiledKernel {
         // Handles must stay alive until the locked body is done: an inline
         // temporary (e.g. `Tensor::from(1024i64)` as a shape dim) drops at the
         // end of the expression and its slab entry is freed with it.
-        let shape_tids: Vec<Vec<TensorId>> = shape_tensors.iter().map(|s| s.iter().map(|t| t.id).collect()).collect();
-        let shape_tids: Vec<&[TensorId]> = shape_tids.iter().map(|s| s.as_slice()).collect();
+        let shape_tids: Vec<Vec<OpId>> = shape_tensors.iter().map(|s| s.iter().map(|t| t.id).collect()).collect();
+        let shape_tids: Vec<&[OpId]> = shape_tids.iter().map(|s| s.as_slice()).collect();
         let ids = crate::RT.lock().forward(
             self.program,
             &inputs.iter().map(|t| t.id).collect::<Vec<_>>(),
@@ -1386,21 +1385,21 @@ impl Runtime {
     pub(crate) fn forward(
         &mut self,
         program: ProgramId,
-        inputs: &[TensorId],
+        inputs: &[OpId],
         output_dtypes: &[DType],
-        shapes: &[&[TensorId]],
+        shapes: &[&[OpId]],
         perf: Option<(u64, u64, u64)>,
-    ) -> Result<Vec<TensorId>, ZyxError> {
+    ) -> Result<Vec<OpId>, ZyxError> {
         // Routing mirrors `Runtime::stack`: the graph path runs iff any
         // operand is a graph tensor of the current tape; otherwise the
         // kernel launches eagerly.
-        let any_graph = inputs.iter().any(|&input| matches!(self.tensors[input], TensorKind::Op { .. }));
+        let any_graph = inputs.iter().any(|&input| !self.cell_parts(input).1.is_null());
         if any_graph {
             let graph_id = inputs
                 .iter()
-                .find_map(|&input| match self.tensors[input] {
-                    TensorKind::Op { graph, .. } => Some(graph),
-                    _ => None,
+                .find_map(|&input| {
+                    let (_, graph) = self.cell_parts(input);
+                    (!graph.is_null()).then_some(graph)
                 })
                 .unwrap();
 
@@ -1445,7 +1444,7 @@ impl Runtime {
                 let sid = self.stack(shape)?;
                 let dims = self.tensor_shape_exprs(sid);
                 let sc = self.shape_class_global(dims);
-                if matches!(self.tensors[sid], TensorKind::Symbolic { .. }) {
+                if self.cell_is_symbolic(sid) {
                     self.release(sid);
                 }
                 shape_classes.push(sc);
@@ -1481,8 +1480,7 @@ impl Runtime {
 
             let mut tensors = Vec::with_capacity(out_cids.len());
             for cid in out_cids {
-                self.graphs[graph_id].rc += 1;
-                let id = self.tensors.push(TensorKind::Op { rc: 1, graph: graph_id, op: cid });
+                let id = self.new_graph_tensor(graph_id, cid);
                 tensors.push(id);
             }
             return Ok(tensors);
@@ -1507,10 +1505,7 @@ impl Runtime {
         for (i, &input) in inputs.iter().enumerate() {
             let slot = OpId::from(i);
             if self.resolve_symbolic(input).is_some() {
-                let op = match &self.tensors[input] {
-                    TensorKind::Symbolic { op, .. } => *op,
-                    _ => unreachable!(),
-                };
+                let op = self.cell_parts(input).0;
                 inputs_map.insert(slot, Leaf::Symbolic(op));
             } else {
                 if self.leaf_buffer(input).is_none() {
@@ -1542,7 +1537,7 @@ impl Runtime {
             let sid = self.stack(shape)?;
             let shape_op = self.shape_class_global(self.tensor_shape_exprs(sid));
             dims.push(self.resolve_symbolic_dims(shape_op));
-            if matches!(self.tensors[sid], TensorKind::Symbolic { .. }) {
+            if self.cell_is_symbolic(sid) {
                 self.release(sid);
             }
         }
@@ -1620,7 +1615,7 @@ impl Runtime {
             let buffer_id = out[&OpId::from(inputs.len() + j)].clone();
             let dim_ops: Vec<OpId> = shape.iter().map(|&d| self.push_op(Op::Const(Constant::idx(d)))).collect();
             let shape_id = self.shape_class_global(dim_ops);
-            let id = self.tensors.push(TensorKind::Leaf { rc: 1, data: buffer_id, dtype, shape: shape_id });
+            let id = self.new_placement_tensor(buffer_id, dtype, shape_id);
             tensors.push(id);
         }
 

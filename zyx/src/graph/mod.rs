@@ -29,6 +29,7 @@ pub(crate) use kernelizer::{JitKernelId, Kernelizer};
 impl Runtime {
     /// Global hashcons: equal ops share one class id (the first node's id).
     pub fn push_op(&mut self, op: Op) -> OpId {
+        assert!(!matches!(op, Op::Placement { .. } | Op::Tensor { .. }), "runtime-only resource op must not enter ops_hash");
         if let Some(&nid) = self.ops_hash.get(&op) {
             return self.ops[nid].class_of;
         }
@@ -570,7 +571,9 @@ impl Runtime {
             | Op::Barrier
             | Op::Wmma { .. }
             | Op::TT { .. }
-            | Op::Dim { .. } => unreachable!("shape: kernel-internal op never appears in graph classes"),
+            | Op::Dim { .. }
+            | Op::Placement { .. }
+            | Op::Tensor { .. } => unreachable!("shape: kernel-internal op never appears in graph classes"),
         }
     }
 
@@ -672,7 +675,9 @@ impl Runtime {
             | Op::Barrier
             | Op::Wmma { .. }
             | Op::TT { .. }
-            | Op::Dim { .. } => unreachable!("shape: kernel-internal op never appears in graph classes"),
+            | Op::Dim { .. }
+            | Op::Placement { .. }
+            | Op::Tensor { .. } => unreachable!("shape: kernel-internal op never appears in graph classes"),
         }
     }
 
@@ -736,7 +741,9 @@ impl Runtime {
             | Op::Barrier
             | Op::Wmma { .. }
             | Op::TT { .. }
-            | Op::Dim { .. } => unreachable!("dtype: kernel-internal op never appears in graph classes"),
+            | Op::Dim { .. }
+            | Op::Placement { .. }
+            | Op::Tensor { .. } => unreachable!("dtype: kernel-internal op never appears in graph classes"),
         }
     }
 
@@ -846,7 +853,7 @@ impl Runtime {
         class_bytes: &Map<OpId, Dim>,
     ) -> Vec<OpId> {
         let order = self.topo_sort_for_extract(gid, outputs);
-        let n = self.ops.ids().count();
+        let n: usize = self.ops.max_id().into();
         let mut is_leaf: Vec<bool> = vec![false; n];
         for &cid in &order {
             is_leaf[cid.0 as usize] = self.graph_class_nodes(gid, cid).any(|nid| matches!(&self.ops[nid].op, Op::Param { .. }));

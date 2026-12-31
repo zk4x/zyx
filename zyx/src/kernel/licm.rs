@@ -69,7 +69,9 @@ impl Kernel {
                 | Op::ToDevice { .. }
                 | Op::Contiguous { .. }
                 | Op::Program { .. }
-                | Op::Kernel(_) => {
+                | Op::Kernel(_)
+                | Op::Placement { .. }
+                | Op::Tensor { .. } => {
                     unreachable!()
                 }
                 Op::GPU(ref g) => match g.as_ref() {
@@ -178,7 +180,9 @@ impl Kernel {
                 | Op::ToDevice { .. }
                 | Op::Contiguous { .. }
                 | Op::Program { .. }
-                | Op::Kernel(_) => {
+                | Op::Kernel(_)
+                | Op::Placement { .. }
+                | Op::Tensor { .. } => {
                     unreachable!()
                 }
                 Op::GPU(g) => match g.as_ref() {

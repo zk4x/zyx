@@ -511,6 +511,7 @@ impl Kernel {
                     loop_id -= 1;
                 }
                 Op::Barrier => _ = writeln!(source, "{indent}barrier(CLK_LOCAL_MEM_FENCE);"),
+                Op::Placement { .. } | Op::Tensor { .. } => todo!("runtime-only op reached OpenCL codegen"),
             }
             op_id = self.next_op(op_id);
         }

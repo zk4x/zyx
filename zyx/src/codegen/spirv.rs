@@ -2209,6 +2209,7 @@ impl Kernel {
                         let sem_id = const_pool[&Constant::U32(SEM_ACQUIRE_RELEASE | SEM_WORKGROUP_MEMORY)];
                         asm.emit(OpControlBarrier, &[scope_id, scope_id, sem_id]);
                     }
+                    Op::Placement { .. } | Op::Tensor { .. } => todo!("runtime-only op reached SPIR-V codegen"),
                 }
                 op_id = self.next_op(op_id);
             }

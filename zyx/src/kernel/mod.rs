@@ -406,6 +406,7 @@ impl Kernel {
             let result_dtype = dtypes.get(&op_id).map(|(dt, _)| *dt);
             let storage = Cap::STORAGE;
             let cap = match op {
+                Op::Placement { .. } | Op::Tensor { .. } => todo!("runtime-only op reached required_capabilities"),
                 Op::Unary { uop, .. } => match uop {
                     UOp::Neg => Cap::NEG,
                     UOp::Not | UOp::BitNot => Cap::BITNOT,
@@ -549,6 +550,8 @@ impl Kernel {
                 | Op::Contiguous { .. }
                 | Op::Program { .. }
                 | Op::Kernel(_)
+                | Op::Placement { .. }
+                | Op::Tensor { .. }
                 | Op::TT(TTOp::Copy { .. })
                 | Op::TT(TTOp::Setadczw { .. })
                 | Op::TT(TTOp::Setadcx { .. })
@@ -1051,6 +1054,7 @@ impl Kernel {
         for _ in 0..250000 {
             match self.ops[op_id].op {
                 Op::Source(_) => todo!(),
+                Op::Placement { .. } | Op::Tensor { .. } => todo!("runtime-only op has no kernel dtype"),
                 Op::GPU(ref g) => match g.as_ref() {
                     GPUOp::LocalWorkSize(_) | GPUOp::Grid(_) | GPUOp::Params(_) => {
                         todo!("GPU launch descriptor has no result dtype")
@@ -1335,7 +1339,7 @@ impl Kernel {
     /// Removes ops from `x` backwards that are no longer needed.
     /// Returns a filtered version of `loads` with entries for removed LoadViews removed.
     /// The i-th entry in `loads` corresponds to the i-th LoadView in op order.
-    /// Generic over the load payload (`TensorId` in runtime kernels,
+    /// Generic over the load payload (`OpId` in runtime kernels,
     /// `ClassId` in kernelizer jit kernels) — it is never inspected.
     pub(crate) fn remove_unused_chain<T: Copy>(&mut self, x: OpId, keep_alive: &[OpId], loads: &[T]) -> Vec<T> {
         // Both dependency walks are iterative and keep a visited set: every op

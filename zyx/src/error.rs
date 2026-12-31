@@ -3,7 +3,7 @@
 
 use std::fmt::{Display, Write};
 
-use crate::tensor::TensorId;
+use crate::kernel::OpId;
 
 /// Enumeration representing the various errors that can occur within the Zyx library.
 #[derive(Debug)]
@@ -72,7 +72,7 @@ impl ZyxError {
     /// Graph tensors must be materialized (via `Tape::realize`) before their
     /// buffers can be accessed. This error indicates the graph was never compiled.
     #[track_caller]
-    pub fn graph_tensor_not_realized(tid: TensorId) -> Self {
+    pub fn graph_tensor_not_realized(tid: OpId) -> Self {
         let location = std::panic::Location::caller();
         Self::GraphTensorNotRealized(
             format!(

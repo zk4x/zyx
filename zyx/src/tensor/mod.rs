@@ -10,12 +10,11 @@
 use crate::backend::DTypeCapability;
 use crate::dtype::{Constant, DType};
 use crate::error::ZyxError;
-use crate::kernel::{BOp, IDX_T, UOp};
-use crate::runtime::{ResolvedDim, TensorKind};
+use crate::kernel::{BOp, IDX_T, OpId, UOp};
+use crate::runtime::ResolvedDim;
 use crate::scalar::{Float, Scalar};
 use crate::scalar::{bf16, f8e4m3, f8e5m2, f16};
 use crate::shape::{Dim, UAxis, into_axes, into_axis};
-use crate::slab::SlabId;
 use crate::{DebugMask, RT};
 use std::fmt::{Debug, Display};
 use std::iter::{once, repeat_n};
@@ -36,46 +35,6 @@ mod reduce_ops;
 /// Signed axis, when we need negative axes for indexing, reduces and so on...
 pub type Axis = i32;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TensorId(pub u32);
-
-impl TensorId {
-    pub const fn null() -> Self {
-        Self(u32::MAX)
-    }
-
-    pub const fn is_null(self) -> bool {
-        self.0 == u32::MAX
-    }
-}
-
-impl From<usize> for TensorId {
-    fn from(value: usize) -> Self {
-        TensorId(value as u32)
-    }
-}
-
-impl From<TensorId> for usize {
-    fn from(value: TensorId) -> usize {
-        value.0 as usize
-    }
-}
-
-impl SlabId for TensorId {
-    const ZERO: Self = Self(0);
-    const NULL: Self = Self(u32::MAX);
-
-    fn inc(&mut self) {
-        self.0 += 1;
-    }
-}
-
-impl Display for TensorId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_fmt(format_args!("{}", self.0))
-    }
-}
-
 /// Device selector and handle. Re-exported from the backend: `Copy`, names the
 /// backend plus the hardware ordinal, resolves to a process-wide global device.
 /// The device's memory pool is always derived from the device, never the reverse.
@@ -95,11 +54,11 @@ pub use crate::backend::Dev;
 /// For initialization from various random distributions, check respective associated methods.
 #[cfg_attr(feature = "py", pyo3::pyclass(from_py_object))]
 pub struct Tensor {
-    pub(super) id: TensorId,
+    pub(super) id: OpId,
 }
 
 impl Tensor {
-    pub(crate) fn from_id(id: TensorId) -> Self {
+    pub(crate) fn from_id(id: OpId) -> Self {
         Tensor { id }
     }
 }
@@ -605,9 +564,10 @@ impl Tensor {
             let mut rt = RT.lock();
             let n: Dim = match &shape {
                 Some(s) => {
-                    let expr = match rt.tensors[s.id] {
-                        TensorKind::Symbolic { op, .. } => op,
-                        ref t => panic!("rand: shape tid {} is not symbolic: {t:?}", s.id),
+                    let expr = if rt.cell_is_symbolic(s.id) {
+                        rt.cell_parts(s.id).0
+                    } else {
+                        panic!("rand: shape tid {} is not symbolic", s.id)
                     };
                     rt.resolve_symbolic_dims(expr).into_iter().product()
                 }
@@ -615,7 +575,7 @@ impl Tensor {
             };
             let shape_id = match &shape {
                 Some(s) => s.id,
-                None => TensorId::NULL,
+                None => OpId::NULL,
             };
             if dtype.is_float() {
                 // TODO later use threefry
@@ -828,9 +788,10 @@ impl Tensor {
         }
         let shape = Tensor::stack(&dims)?;
         let mut rt = RT.lock();
-        let shape_expr = match rt.tensors[shape.id] {
-            TensorKind::Symbolic { op, .. } => op,
-            ref t => panic!("randint: shape tid {} is not symbolic: {t:?}", shape.id),
+        let shape_expr = if rt.cell_is_symbolic(shape.id) {
+            rt.cell_parts(shape.id).0
+        } else {
+            panic!("randint: shape tid {} is not symbolic", shape.id)
         };
         let n: Dim = rt.resolve_symbolic_dims(shape_expr).into_iter().product();
         let data: Vec<T> = (0..n).map(|_| rt.rng.range(range.clone())).collect();
@@ -861,9 +822,10 @@ impl Tensor {
             shape_st
                 .as_ref()
                 .map(|s| {
-                    let expr = match rt.tensors[s.id] {
-                        TensorKind::Symbolic { op, .. } => op,
-                        ref t => panic!("kaiming_uniform: shape tid {} is not symbolic: {t:?}", s.id),
+                    let expr = if rt.cell_is_symbolic(s.id) {
+                        rt.cell_parts(s.id).0
+                    } else {
+                        panic!("kaiming_uniform: shape tid {} is not symbolic", s.id)
                     };
                     rt.resolve_symbolic_dims(expr)
                 })
@@ -903,9 +865,10 @@ impl Tensor {
             let resolved: Vec<Dim> = shape_st
                 .as_ref()
                 .map(|s| {
-                    let expr = match rt.tensors[s.id] {
-                        TensorKind::Symbolic { op, .. } => op,
-                        ref t => panic!("glorot_uniform: shape tid {} is not symbolic: {t:?}", s.id),
+                    let expr = if rt.cell_is_symbolic(s.id) {
+                        rt.cell_parts(s.id).0
+                    } else {
+                        panic!("glorot_uniform: shape tid {} is not symbolic", s.id)
                     };
                     rt.resolve_symbolic_dims(expr)
                 })
@@ -943,7 +906,7 @@ impl Tensor {
         };
         let id = {
             let mut rt = RT.lock();
-            let shape_id = shape.as_ref().map(|s| s.id).unwrap_or(TensorId::NULL);
+            let shape_id = shape.as_ref().map(|s| s.id).unwrap_or(OpId::NULL);
             rt.new_full(shape_id, dtype.zero_constant())
         };
         Tensor { id }
@@ -992,7 +955,7 @@ impl Tensor {
         };
         let id = {
             let mut rt = RT.lock();
-            let shape_id = shape.as_ref().map(|s| s.id).unwrap_or(TensorId::NULL);
+            let shape_id = shape.as_ref().map(|s| s.id).unwrap_or(OpId::NULL);
             rt.new_full(shape_id, dtype.one_constant())
         };
         Tensor { id }
@@ -1045,7 +1008,7 @@ impl Tensor {
         };
         let id = {
             let mut rt = RT.lock();
-            let shape_id = shape.as_ref().map(|s| s.id).unwrap_or(TensorId::NULL);
+            let shape_id = shape.as_ref().map(|s| s.id).unwrap_or(OpId::NULL);
             rt.new_full(shape_id, Constant::new(value))
         };
         Tensor { id }
@@ -3198,7 +3161,7 @@ impl Tensor {
             let id = RT.lock().stack(std::slice::from_ref(&tensors[0].id))?;
             return Ok(Tensor { id });
         }
-        let ids: Vec<TensorId> = tensors.iter().map(|x| x.id).collect();
+        let ids: Vec<OpId> = tensors.iter().map(|x| x.id).collect();
         let mut rt = RT.lock();
         let first_shape = rt.resolve_shape(ids[0]);
         for &id in &ids {
@@ -4004,7 +3967,7 @@ impl Tensor {
         };
         let id = {
             let mut rt = RT.lock();
-            let shape_id = shape_st.as_ref().map(|s| s.id).unwrap_or(TensorId::NULL);
+            let shape_id = shape_st.as_ref().map(|s| s.id).unwrap_or(OpId::NULL);
             rt.new_disk_tensor(shape_id, dtype, path.as_ref(), offset)?
         };
         Ok(Tensor { id })
@@ -4353,7 +4316,7 @@ impl Tensor {
 
     /// Tensor id
     #[must_use]
-    pub const fn id(&self) -> TensorId {
+    pub const fn id(&self) -> OpId {
         self.id
     }
 }
@@ -4709,7 +4672,7 @@ impl From<&Tensor> for Tensor {
 impl<T: Scalar> From<T> for Tensor {
     fn from(value: T) -> Self {
         let mut rt = RT.lock();
-        let id = rt.new_host_tensor(TensorId::NULL, Box::new([value])).unwrap();
+        let id = rt.new_host_tensor(OpId::NULL, Box::new([value])).unwrap();
         Tensor { id }
     }
 }

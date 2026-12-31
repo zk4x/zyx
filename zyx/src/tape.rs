@@ -5,10 +5,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use crate::{
-    DType, Map, RT, Tensor, ZyxError, dtype::Constant, graph::GraphId, kernel::OpId, runtime::TensorKind, slab::SlabId,
-    tensor::TensorId,
-};
+use crate::{DType, Map, RT, Tensor, ZyxError, dtype::Constant, graph::GraphId, kernel::OpId, slab::SlabId};
 
 /// Tape-scoped lazy graph.
 #[cfg_attr(feature = "py", pyo3::pyclass)]
@@ -53,20 +50,20 @@ impl Tape {
     /// Returns gradients of target derived w.r.t. sources.
     #[must_use]
     pub fn gradient<'a>(&self, target: &Tensor, sources: impl IntoIterator<Item = &'a Tensor>) -> Vec<Tensor> {
-        let sources: Vec<TensorId> = sources.into_iter().map(Tensor::id).collect();
+        let sources: Vec<OpId> = sources.into_iter().map(Tensor::id).collect();
         let mut rt = RT.lock();
-        let grads: Map<TensorId, TensorId> = rt.gradient(target.id(), sources.iter().copied().collect(), self.graph_id);
+        let grads: Map<OpId, OpId> = rt.gradient(target.id(), sources.iter().copied().collect(), self.graph_id);
         sources
             .into_iter()
-            .map(|x: TensorId| {
+            .map(|x: OpId| {
                 let id = match grads.get(&x) {
                     Some(&id) => id,
                     None => {
                         let shape = rt.resolve_shape(x);
                         let dtype = rt.dtype(x);
-                        let ids: Vec<TensorId> = shape.iter().map(|&d| rt.new_constant_tensor(Constant::idx(d))).collect();
+                        let ids: Vec<OpId> = shape.iter().map(|&d| rt.new_constant_tensor(Constant::idx(d))).collect();
                         let stid = if ids.is_empty() {
-                            TensorId::NULL
+                            OpId::NULL
                         } else {
                             let s = rt.stack(&ids).unwrap();
                             for id in &ids {
@@ -87,7 +84,7 @@ impl Tape {
     pub fn realize<'a>(self, tensors: impl IntoIterator<Item = &'a Tensor>) -> Result<(), ZyxError> {
         let mut rt = RT.lock();
         let graph_id = self.graph_id;
-        let tids: Vec<TensorId> = tensors.into_iter().map(|t| t.id).collect();
+        let tids: Vec<OpId> = tensors.into_iter().map(|t| t.id).collect();
         rt.realize(&tids)?;
         rt.finish_tape(graph_id);
         std::mem::forget(self);
@@ -106,8 +103,9 @@ impl Tape {
 
         let input_classes: Vec<Vec<OpId>> = input_list
             .iter()
-            .map(|t| match rt.tensors[t.id] {
-                TensorKind::Op { graph, op, .. } if graph == graph_id => {
+            .map(|t| {
+                let (op, graph) = rt.cell_parts(t.id);
+                if graph == graph_id {
                     let mut base = op;
                     while let crate::kernel::Op::After { x, .. } = &rt.ops[base].op {
                         base = *x;
@@ -117,23 +115,25 @@ impl Tape {
                     } else {
                         op
                     }]
+                } else if graph.is_null() && !matches!(rt.ops[op].op, crate::kernel::Op::Placement { .. }) {
+                    rt.graphs[graph_id]
+                        .inputs
+                        .iter()
+                        .filter(|(_, l)| matches!(l, crate::graph::Leaf::Symbolic(o) if *o == op))
+                        .map(|(&c, _)| c)
+                        .collect()
+                } else {
+                    panic!("freeze input tid {} is not a tape tensor", t.id)
                 }
-                TensorKind::Symbolic { op, .. } => rt.graphs[graph_id]
-                    .inputs
-                    .iter()
-                    .filter(|(_, l)| matches!(l, crate::graph::Leaf::Symbolic(o) if *o == op))
-                    .map(|(&c, _)| c)
-                    .collect(),
-                _ => panic!("freeze input tid {} is not a tape tensor", t.id),
             })
             .collect();
         let outputs: Vec<(OpId, Vec<OpId>, DType)> = outputs
             .into_iter()
             .map(|t| {
-                let class_id = match rt.tensors[t.id] {
-                    TensorKind::Op { graph, op, .. } if graph == graph_id => op,
-                    _ => panic!("non-graph tensor in freeze: tid {}", t.id),
-                };
+                let (class_id, graph) = rt.cell_parts(t.id);
+                if graph != graph_id {
+                    panic!("non-graph tensor in freeze: tid {}", t.id);
+                }
                 let dims = rt.class_shape(class_id);
                 let dtype = rt.dtype(t.id);
                 (class_id, dims, dtype)
@@ -180,10 +180,7 @@ impl FrozenTape {
                     if let Some(buf) = rt.leaf_buffer(t.id) {
                         overrides.insert(cid, crate::graph::Leaf::Data(buf));
                     } else if rt.resolve_symbolic(t.id).is_some() {
-                        let op = match &rt.tensors[t.id] {
-                            TensorKind::Symbolic { op, .. } => *op,
-                            _ => unreachable!(),
-                        };
+                        let op = rt.cell_parts(t.id).0;
                         overrides.insert(cid, crate::graph::Leaf::Symbolic(op));
                     } else {
                         rt.realize(&[t.id])?;

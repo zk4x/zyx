@@ -356,7 +356,9 @@ impl Kernel {
                 | Op::ToDevice { .. }
                 | Op::Contiguous { .. }
                 | Op::Program { .. }
-                | Op::Kernel(_) => {
+                | Op::Kernel(_)
+                | Op::Placement { .. }
+                | Op::Tensor { .. } => {
                     todo!()
                 }
                 Op::GPU(g) => match g.as_ref() {

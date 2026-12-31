@@ -64,6 +64,7 @@ impl Kernel {
             let mut scan = self.head;
             while !scan.is_null() {
                 match self.at(scan) {
+                    Op::Placement { .. } | Op::Tensor { .. } => todo!("runtime-only op reached kernel verify"),
                     // No compile-time NaN may enter the IR: a folded NaN is
                     // always a bug (invalid folding or invalid input data).
                     Op::Const(c) => {
@@ -278,6 +279,7 @@ impl Kernel {
         let (shapes, _) = self.compute_dtypes_and_rcs();
         while !op_id.is_null() {
             match self.ops[op_id].op {
+                Op::Placement { .. } | Op::Tensor { .. } => todo!("runtime-only op reached kernel verify"),
                 Op::Store { dst, dst_idx, src: x } => {
                     check(op_id, dst, &stack);
                     check(op_id, x, &stack);

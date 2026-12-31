@@ -1,11 +1,13 @@
 // Copyright (C) 2025 zk4x
 // SPDX-License-Identifier: LGPL-3.0-only WITH Classpath-exception-2.0
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use nanoserde::{DeBin, DeBinErr, SerBin};
 
-use crate::backend::{Dev, GwsDim, ProgramId};
+use crate::backend::{Dev, GwsDim, Placement, ProgramId};
 use crate::dtype::Constant;
+use crate::graph::GraphId;
 use crate::kernel::MemScope;
 use crate::shape::{Dim, UAxis};
 use crate::slab::SlabId;
@@ -389,6 +391,27 @@ pub enum Op {
         device: Dev,
         /// Measured launch timing (ignored by `Eq`/`Hash`).
         time: u64,
+    },
+    /// A placed buffer leaf: the concrete backing store, dtype and shape of
+    /// a realized tensor. Excluded from `ops_hash`; its lifetime is tracked
+    /// by `Runtime::rcs` and live graphs/tensors retain it.
+    Placement {
+        /// Backing store. Shared by reshaped/copied views of one buffer.
+        data: Arc<Placement>,
+        /// Buffer element dtype.
+        dtype: DType,
+        /// Buffer shape (null means scalar shape, rank 0).
+        shape: OpId,
+    },
+    /// A tensor handle cell. Not hashconsed and never an operand of a value
+    /// op: it is the mutable shared state behind `Tensor(OpId)`. `op` is the
+    /// current value (placement leaf, symbolic op, or graph class) and
+    /// `graph` is the owning graph, or `GraphId::NULL` for a non-graph tensor.
+    Tensor {
+        /// Current value op.
+        op: OpId,
+        /// Owning graph, or `GraphId::NULL`.
+        graph: GraphId,
     },
     /// Fusion-break hint: forces `x` to materialize as a separate kernel
     /// output. The kernelizer never fuses through it.
@@ -1247,6 +1270,8 @@ impl Op {
             Op::Dim { .. } => 41,
             Op::Select { .. } => 42,
             Op::Detach { .. } => 43,
+            Op::Placement { .. } => 44,
+            Op::Tensor { .. } => 45,
         }
     }
 }
@@ -1315,6 +1340,10 @@ impl PartialEq for Op {
                 a == b && aa == ba && as_ == bs && al == bl
             }
             (Op::Dim { axis: aa, len: al }, Op::Dim { axis: ba, len: bl }) => aa == ba && al == bl,
+            (Op::Placement { data: ad, dtype: at, shape: as_ }, Op::Placement { data: bd, dtype: bt, shape: bs }) => {
+                Arc::ptr_eq(ad, bd) && at == bt && as_ == bs
+            }
+            (Op::Tensor { op: ao, graph: ag }, Op::Tensor { op: bo, graph: bg }) => ao == bo && ag == bg,
             // Different variants are never equal (Hash carries no
             // discriminant, so cross-variant collisions land here).
             _ => false,
@@ -1421,6 +1450,15 @@ impl Hash for Op {
             Op::ToDevice { x, device, .. } => {
                 x.hash(state);
                 device.hash(state);
+            }
+            Op::Placement { data, dtype, shape } => {
+                (Arc::as_ptr(data) as usize).hash(state);
+                dtype.hash(state);
+                shape.hash(state);
+            }
+            Op::Tensor { op, graph } => {
+                op.hash(state);
+                graph.hash(state);
             }
             Op::Contiguous { x } => x.hash(state),
             Op::Detach { x } => x.hash(state),
@@ -1539,6 +1577,10 @@ impl Ord for Op {
             (Op::Narrow { x: a, axis: aa, start: as_, len: al }, Op::Narrow { x: b, axis: ba, start: bs, len: bl }) => {
                 (a, aa, as_, al).cmp(&(b, ba, bs, bl))
             }
+            (Op::Placement { data: ad, dtype: at, shape: as_ }, Op::Placement { data: bd, dtype: bt, shape: bs }) => {
+                (Arc::as_ptr(ad) as usize, at, as_).cmp(&(Arc::as_ptr(bd) as usize, bt, bs))
+            }
+            (Op::Tensor { op: ao, graph: ag }, Op::Tensor { op: bo, graph: bg }) => (ao, ag).cmp(&(bo, bg)),
             // Only different-variant pairs reach here: order by discriminant.
             (a, b) => a.disc().cmp(&b.disc()),
         }
@@ -1880,6 +1922,8 @@ impl Op {
             | Op::Kernel(_)
             | Op::Program { .. } => ParamsMut::Empty,
             Op::Dim { len, .. } => ParamsMut::One(std::iter::once(len)),
+            Op::Placement { shape, .. } => ParamsMut::One(std::iter::once(shape)),
+            Op::Tensor { .. } => ParamsMut::Empty,
             Op::GPU(g) => match g.as_mut() {
                 GPUOp::LocalWorkSize(_) | GPUOp::Grid(_) | GPUOp::Params(_) | GPUOp::SubgroupSync => ParamsMut::Empty,
                 GPUOp::Shuffle { value, lane } => ParamsMut::Two(std::iter::once(value).chain(std::iter::once(lane))),
@@ -2022,6 +2066,8 @@ impl Op {
             | Op::Kernel(_)
             | Op::Program { .. } => None,
             Op::Dim { len, .. } => [*len].get(i).copied(),
+            Op::Placement { shape, .. } => [*shape].get(i).copied(),
+            Op::Tensor { .. } => None,
             Op::GPU(g) => match g.as_ref() {
                 GPUOp::LocalWorkSize(_) | GPUOp::Grid(_) | GPUOp::Params(_) | GPUOp::SubgroupSync => None,
                 GPUOp::Shuffle { value, lane } => [*value, *lane].get(i).copied(),
@@ -2660,6 +2706,7 @@ impl SerBin for Op {
                 29u8.ser_bin(out);
                 x.ser_bin(out);
             }
+            Op::Placement { .. } | Op::Tensor { .. } => todo!("runtime-only op is not serialized"),
             Op::Dim { axis, len } => {
                 38u8.ser_bin(out);
                 axis.ser_bin(out);
