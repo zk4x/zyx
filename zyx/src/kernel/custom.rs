@@ -1357,7 +1357,7 @@ impl CompiledKernel {
             &shape_tids,
             self.perf,
         )?;
-        Ok(ids.into_iter().map(Tensor::from_id).collect())
+        Ok(ids.into_iter().map(|id| Tensor { id }).collect())
     }
 
     /// Execute the compiled kernel with new input tensors, taking the

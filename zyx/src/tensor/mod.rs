@@ -58,12 +58,6 @@ pub struct Tensor {
     pub(super) id: OpId,
 }
 
-impl Tensor {
-    pub(crate) fn from_id(id: OpId) -> Self {
-        Tensor { id }
-    }
-}
-
 impl Clone for Tensor {
     fn clone(&self) -> Self {
         RT.lock().retain(self.id);
